@@ -96,7 +96,11 @@ impl Gb300ModelRunner {
         let k = tokens.len();
         let max_k = self.max_prefill_chunk();
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
-        let has_img = encoded_images.is_some_and(|imgs| !imgs.is_empty());
+        let chunk_end = start_pos.saturating_add(k);
+        let has_img = encoded_images.is_some_and(|imgs| {
+            imgs.iter()
+                .any(|im| im.start < chunk_end && im.start.saturating_add(im.data.span_len) > start_pos)
+        });
         // Keep short prompts (k < 64) on the warm B<=16 CUDA-Graph path for lowest short-TTFT
         // and hot-swap warmup; dispatch large chunks (or any chunk with image spans) to PrefillScratch.
         if (k >= 64 || has_img) && self.prefill_scratch.is_some() {
@@ -163,7 +167,12 @@ impl Gb300ModelRunner {
             None
         };
 
-        if seed_dspark {
+        if is_final {
+            // `forward_real_step` already overlaps DSpark KV seeding for all b in 1..=16 (H6/LOW-1).
+            if self.tp.rank == 0 && self.dspark.is_some() && seq_slot >= 0 {
+                self.mark_slot_mtp_seeded(idx_usize(seq_slot), start_pos, start_pos + k);
+            }
+        } else if seed_dspark {
             self.dspark_seed_kv(seq_slot, count_i32(start_pos), k)?;
         }
         Ok((pred_tok, cur_h))
@@ -402,16 +411,8 @@ impl Gb300ModelRunner {
         let dspark_tail_m = k.min(PREFILL_DSPARK_TAIL_M.min(strip_m));
         let dspark_tail_off = k - dspark_tail_m;
 
-        // Lossless CED TerminalPrefill: in DeepSeek-V4.1-Flash, only layers 2, 8, 14, 20 write
-        // compressed MLA KV (`compress_kv`); layers 21..39 are sliding-window 128 only.
-        // For any non-terminal chunk >= WINDOW_RING_CAP (256) tokens before prompt_len,
-        // layers 21..39 are 100% mathematically dead and can be skipped bit-exactly!
-        let encoder_only_chunk = !is_final
-            && shared_target.is_none()
-            && start_pos + k + WINDOW_RING_CAP <= prompt_len
-            && n_layers > 21;
         let existing_blocks = self.slot_total_win_blocks(seq_slot_u);
-        let block_ids = if self.is_probe_mode || self.in_warmup || encoder_only_chunk {
+        let block_ids = if self.is_probe_mode || self.in_warmup {
             Vec::new()
         } else {
             prefill_completed_window_blocks(
@@ -494,6 +495,16 @@ impl Gb300ModelRunner {
                 if bank.in_flight {
                     bank.done_ev.sync()?;
                     bank.in_flight = false;
+                    bank.in_flight_images.clear();
+                }
+                bank.in_flight_images.clear();
+                if let Some(imgs) = encoded_images {
+                    let chunk_end = start_pos.saturating_add(k);
+                    for im in imgs {
+                        if im.start < chunk_end && im.start.saturating_add(im.data.span_len) > start_pos {
+                            bank.in_flight_images.push(im.clone());
+                        }
+                    }
                 }
                 bank.d_token_ids.as_mut_slice()[..k].copy_from_slice(tokens);
                 let pos_sl = bank.d_pos_ids.as_mut_slice();
@@ -690,7 +701,7 @@ impl Gb300ModelRunner {
                     });
                 }
 
-            let active_layers = if encoder_only_chunk { 21 } else { n_layers };
+            let active_layers = n_layers;
             let prof_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && k == 4096;
             for lid in 0..active_layers {
             let prof_lid = prof_stages && (lid == 0 || lid == 20);
@@ -2257,6 +2268,7 @@ impl Gb300ModelRunner {
             if let Some((nb_idx, _, _, nt, n_hash)) = next_prefetch_plan
                 && next_prefetched_ok.load(std::sync::atomic::Ordering::Acquire) {
                     ps.input_banks[nb_idx].in_flight = false;
+                    ps.input_banks[nb_idx].in_flight_images.clear();
                     ps.prefetched_engram = Some(PrefetchedEngram {
                         bank_idx: nb_idx,
                         seq_slot,
@@ -2275,6 +2287,7 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
             if let Some(ref mut ps) = self.prefill_scratch {
                 ps.input_banks[in_bank_idx].in_flight = false;
+                ps.input_banks[in_bank_idx].in_flight_images.clear();
             }
             flight.set_subop(FlightSubop::WinBounceDrain);
             self.flush_pending_win_blocks()?;
@@ -2321,6 +2334,9 @@ impl Gb300ModelRunner {
             let _ = self.stream.is_idle();
         }
 
+        if need_dspark_seed && self.tp.rank == 0 {
+            self.mark_slot_mtp_seeded(seq_slot_u, start_pos + dspark_tail_off, start_pos + k);
+        }
         self.step_arena.reset();
         Ok((pred_tok, cur_h))
     }

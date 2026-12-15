@@ -162,19 +162,22 @@ impl ResponsesRequest {
         Ok(None)
     }
 
-    /// Collect all `input_image` / `image_url` strings in reading order across all message items.
+    /// Collect all `input_image` / `image_url` strings in reading order across message items
+    /// whose roles are emitted by `template.rs` (`user`, `system`, `developer`, `assistant`).
     pub fn collect_image_urls(&self) -> Vec<String> {
         let mut urls = Vec::new();
         if let ResponsesInput::Items(items) = &self.input {
             for item in items {
-                if let ResponseInputItem::Message { content, .. } = item
-                    && let ResponseMessageContent::Parts(parts) = content {
-                        for p in parts {
-                            if let Some(u) = p.image_url_str() {
-                                urls.push(u.to_owned());
-                            }
+                if let ResponseInputItem::Message { role, content } = item
+                    && matches!(role.as_str(), "user" | "system" | "developer" | "assistant")
+                    && let ResponseMessageContent::Parts(parts) = content
+                {
+                    for p in parts {
+                        if let Some(u) = p.image_url_str() {
+                            urls.push(u.to_owned());
                         }
                     }
+                }
             }
         }
         urls

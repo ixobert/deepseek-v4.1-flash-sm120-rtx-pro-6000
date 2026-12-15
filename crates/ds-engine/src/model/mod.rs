@@ -813,6 +813,8 @@ pub struct PrefillInputBank {
     pub done_ev: CudaEvent,
     /// Reports whether this bank currently holds an in-flight prefill.
     pub in_flight: bool,
+    /// `EncodedImage` UVA handles retained until `done_ev`/`stream` sync completes (CRIT-2).
+    pub in_flight_images: Vec<crate::vision::EncodedImage>,
 }
 
 impl PrefillInputBank {
@@ -827,6 +829,7 @@ impl PrefillInputBank {
             ],
             done_ev: CudaEvent::new()?,
             in_flight: false,
+            in_flight_images: Vec::new(),
         })
     }
 }
@@ -1777,6 +1780,13 @@ struct PrefixSnapshot {
     mtp_window_kv: Option<Vec<u16>>, // [3, 256, 512]
     /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
     window_blocks: Vec<Arc<WindowBlock>>,
+    /// Earliest prompt position whose KV in `window_kv` (256-slot tail ring) is valid and contiguous
+    /// through `prefix_tokens.len()`. Prevents partial-restore -> short-prefill -> save -> tail-restore
+    /// from reading stale or future ring entries (C1).
+    tail_valid_from: usize,
+    /// Earliest prompt position whose KV in `mtp_window_kv` is valid and contiguous through
+    /// `prefix_tokens.len()` (`usize::MAX` when `mtp_window_kv` is `None`).
+    mtp_tail_valid_from: usize,
     compress_kv: Vec<Vec<u16>>,      // 4 x [comp_len, 512]
     index_k: Vec<Vec<u16>>,          // 4 x [comp_len, 128]
     comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
@@ -1820,6 +1830,7 @@ pub(crate) fn prefill_chunk_needs_dspark_seed(
 /// Whether the entire 128-token `WindowBlock` `[end_pos - 128 .. end_pos)` has valid `DSpark` KV
 /// seeded in `dsp.window_kv` (so `capture_prefill_window_block` never copies unseeded state and
 /// skips wasted `cudaHostAlloc` + D2H traffic on unseeded blocks).
+#[cfg(test)]
 #[expect(
     clippy::fn_params_excessive_bools,
     reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
@@ -1970,7 +1981,11 @@ pub struct Gb300ModelRunner {
     prefix_cache_clock: u64,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
-    /// Pre-allocated 2-bank pinned bounce pool for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
+    /// Per-slot earliest prompt position with valid contiguous KV in `scratch.window_kv`.
+    slot_win_valid_from: Vec<usize>,
+    /// Per-slot `(valid_from, valid_end)` contiguous seeded range in `dspark.window_kv` (`(usize::MAX, 0)` when invalid).
+    slot_mtp_valid_range: Vec<(usize, usize)>,
+    /// Pre-allocated 2-bank pinned bounce pool (`MAX_WIN_BOUNCE_SLOTS=64` -> ~335.5 MiB/bank, ~671 MiB total) for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
     /// Pre-allocated ~11.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
     /// (`window_kv` 10 MiB + `mtp_window_kv` 0.75 MiB + `6 x comp_state` 0.38 MiB; 0 HBM).
@@ -3237,6 +3252,8 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            slot_win_valid_from: vec![0; max_batch],
+            slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             win_bounce: None,
             prefix_bounce_u16: None,
             prefill_async_in_flight: false,
@@ -3725,14 +3742,14 @@ impl Gb300ModelRunner {
         };
 
         // Compute physical GDDR7 KV pool capacity (3,200 B/tok/GPU for compress_kv + index_k)
-        // from post-load free GDDR7 + prefaulted KV pages, reserving 512 MiB for CUDA runtime.
+        // from post-load free GDDR7 + prefaulted KV pages, reserving 2 GiB for CUDA graphs/workspaces (M1).
         let kv_bytes_per_tok: usize = 3_200;
         let prefaulted_kv_bytes = max_batch
             .saturating_mul(gpu_prefault_toks)
             .saturating_mul(kv_bytes_per_tok);
         let free_after_vision = device.mem_info().map_or(0, |(free_b, _)| free_b);
         let usable_kv_bytes = prefaulted_kv_bytes
-            .saturating_add(free_after_vision.saturating_sub(512 * 1024 * 1024));
+            .saturating_add(free_after_vision.saturating_sub(2 * 1024 * 1024 * 1024));
         let kv_vram_capacity_blocks =
             (usable_kv_bytes / (kv_bytes_per_tok * crate::kv_cache::KV_BLOCK_TOKENS)).max(1);
 
@@ -3784,6 +3801,8 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
+            slot_win_valid_from: vec![0; max_batch],
+            slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             win_bounce,
             prefix_bounce_u16,
             prefill_async_in_flight: false,
@@ -3825,6 +3844,7 @@ impl Gb300ModelRunner {
         if let Some(ref mut ps) = self.prefill_scratch {
             for bank in &mut ps.input_banks {
                 bank.in_flight = false;
+                bank.in_flight_images.clear();
             }
         }
         fg.set_subop(FlightSubop::WinBounceDrain);

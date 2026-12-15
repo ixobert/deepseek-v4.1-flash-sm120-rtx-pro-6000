@@ -46,7 +46,7 @@ use crate::metrics::{EngineMetrics, RequestCompletion};
 use crate::nums::{count_i32, idx_usize, size_f64, total_u64, wide_f64};
 use crate::model::{
     DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
-    WINDOW_RING_CAP, init_rng_state, prefill_block_has_dspark_seed,
+    init_rng_state,
 };
 
 static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
@@ -303,6 +303,7 @@ struct ActiveSeq {
     scripted_chunks: Option<VecDeque<String>>,
     encoded_images: Vec<crate::vision::EncodedImage>,
     images_encoded_done: bool,
+    prefix_checked: bool,
     constraint: Option<crate::structured::StructuredConstraint>,
 }
 
@@ -448,12 +449,17 @@ impl EngineHandle {
                 };
                 let mut r = Gb300ModelRunner::load_full_with_engram(
                     &store,
-                    engram_hasher,
+                    engram_hasher.clone(),
                     max_batch,
                     &mut on_phase,
                 )?;
                 on_phase("Warming SM103 B=1..16 real-KV + Engram CUDA Graphs");
                 r.warmup_real_b1()?;
+                // Re-issue WILLNEED prefetch on the 5.72 GiB Engram scales AFTER 40L weight loading
+                // so they are not evicted from Linux page cache by the ~285 GiB weight stream (H2).
+                if let Some(ref eh) = engram_hasher {
+                    eh.prefetch_scales_willneed(&store);
+                }
                 Some(r)
             }
             EngineMode::Gb300Probe => {
@@ -566,6 +572,7 @@ impl EngineHandle {
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
                 let mut slot_dspark_synced = [false; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
+                let mut slot_dspark_drafts = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
@@ -664,6 +671,10 @@ impl EngineHandle {
                         &mut kv,
                         &mut free_slots,
                         &mut reserved_decode_blocks,
+                        Some(&metrics_thread),
+                        &slot_dspark_steps,
+                        &slot_dspark_drafts,
+                        &slot_dspark_accepted,
                     );
 
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
@@ -687,11 +698,14 @@ impl EngineHandle {
                     // decode at B=1 + interleaved batched decode for continuous batching!
                     if mode == EngineMode::Gb300Full
                         && let Some(ref mut r) = runner {
-                            // 1. Try restoring any newly admitted sequence (prefill_idx == 0) from Grace-UVA prefix cache
+                            // 1. Try restoring any newly admitted sequence (once per admission via `prefix_checked`,
+                            //    avoiding repeated `flush_async_prefill()` stalls on every tick while a peer prefills, H6).
                             for seq in &mut active {
-                                if seq.prefill_idx == 0 && seq.pos == 0 {
+                                if !seq.prefix_checked && seq.prefill_idx == 0 && seq.pos == 0 {
+                                    seq.prefix_checked = true;
                                     slot_dspark_synced[seq.seq_slot] = false;
                                     slot_dspark_steps[seq.seq_slot] = 0;
+                                    slot_dspark_drafts[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
                                     slot_dspark_us[seq.seq_slot] = [0; 3];
                                     let trace_pr_t0 = if crate::trace_dump::is_trace_active() {
@@ -780,6 +794,13 @@ impl EngineHandle {
                                         Err(e) => {
                                             let msg = format!("{e:#}");
                                             let seq = active.remove(p_idx);
+                                            record_aborted_seq(
+                                                &seq,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_drafts,
+                                                &slot_dspark_accepted,
+                                                &metrics_thread,
+                                            );
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
@@ -802,29 +823,35 @@ impl EngineHandle {
                                         active[p_idx].constraint = Some(c);
                                     }
                                 }
-                                let prefill_mask: Option<Vec<u32>> = active[p_idx]
-                                    .constraint
-                                    .as_mut()
-                                    .and_then(|c| c.compute_mask().ok().flatten())
-                                    .map(<[u32]>::to_vec);
-                                r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
-                                let seq = &active[p_idx];
-                                let plen = seq.req.prompt_tokens.len();
-                                let cur = seq.prefill_idx;
+                                let seq_plen = active[p_idx].req.prompt_tokens.len();
+                                let cur = active[p_idx].prefill_idx;
                                 let max_prefill_chunk = r.max_prefill_chunk();
-                                let mut stop_at = target.unwrap_or(plen);
+                                let mut stop_at = target.unwrap_or(seq_plen);
                                 // When using the small-chunk (k<=16) path, stop on 128-token
                                 // boundaries so `capture_prefill_window_block` snapshots cleanly.
                                 // Large-chunk prefill (k>=32) captures all crossed 128-token
                                 // WindowBlocks internally from its 1024-slot per-layer ring.
                                 if max_prefill_chunk <= 16 || stop_at.saturating_sub(cur) < 64 {
                                     let next_128 = ((cur / 128) + 1) * 128;
-                                    if next_128 < plen && next_128 < stop_at {
+                                    if next_128 < seq_plen && next_128 < stop_at {
                                         stop_at = next_128;
                                     }
                                 }
                                 let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
-                                let is_final = cur + k >= plen;
+                                let is_final = cur + k >= seq_plen;
+                                // Only compute & stage llguidance logit mask on the final prefill chunk (M4).
+                                let prefill_mask: Option<Vec<u32>> = if is_final {
+                                    active[p_idx]
+                                        .constraint
+                                        .as_mut()
+                                        .and_then(|c| c.compute_mask().ok().flatten())
+                                        .map(<[u32]>::to_vec)
+                                } else {
+                                    None
+                                };
+                                r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
+                                let seq = &active[p_idx];
+                                let plen = seq_plen;
                                 let next_tokens = if is_final {
                                     None
                                 } else {
@@ -906,13 +933,8 @@ impl EngineHandle {
                                         active[p_idx].engram_hist = new_hist;
                                         metrics_thread.add_prompt_tokens(k, 0);
                                         if k <= 16 && new_pos.is_multiple_of(128) && new_pos < plen {
-                                            let capture_mtp = prefill_block_has_dspark_seed(
-                                                new_pos,
-                                                plen,
-                                                target,
-                                                active[p_idx].cached_tokens,
-                                                slot_dspark_synced[slot_u],
-                                            );
+                                            let capture_mtp =
+                                                r.is_slot_mtp_synced_at(slot_u, new_pos);
                                             let _ = r.capture_prefill_window_block(
                                                 slot_u,
                                                 new_pos,
@@ -921,10 +943,8 @@ impl EngineHandle {
                                         }
                                         if target == Some(new_pos) && new_pos >= 64 {
                                             let snap_len = new_pos;
-                                            let save_mtp = slot_dspark_synced[slot_u]
-                                                || active[p_idx].cached_tokens == 0
-                                                || snap_len.saturating_sub(active[p_idx].cached_tokens)
-                                                    >= WINDOW_RING_CAP;
+                                            let save_mtp =
+                                                r.is_slot_mtp_synced_at(slot_u, snap_len);
                                             let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
                                                 Some(Instant::now())
                                             } else {
@@ -984,28 +1004,30 @@ impl EngineHandle {
                                                             prev_idx + 1,
                                                         )
                                                     {
+                                                        let delta = rlen.saturating_sub(prev_idx);
                                                         active[j].prefill_idx = rlen;
                                                         active[j].pos = rlen;
                                                         active[j].engram_hist = rhist;
-                                                        active[j].cached_tokens = rlen;
+                                                        active[j].cached_tokens = active[j]
+                                                            .cached_tokens
+                                                            .saturating_add(delta);
                                                         slot_dspark_synced[o_slot] = dspark_ok;
-                                                        let delta = rlen.saturating_sub(prev_idx);
                                                         metrics_thread.add_prompt_tokens(delta, delta);
                                                     }
                                                 }
                                             }
                                         }
                                         if is_final {
+                                            // Release pooled pinned vision staging buffers immediately once prefill finishes (H3).
+                                            active[p_idx].encoded_images.clear();
                                             let pred_tok = pred_tok_opt.expect(
                                                 "final prefill chunk must return predicted token",
                                             );
                                             if let Some(ref mut c) = active[p_idx].constraint {
                                                 let _ = c.on_token(pred_tok);
                                             }
-                                            slot_dspark_synced[slot_u] = slot_dspark_synced[slot_u]
-                                                || active[p_idx].cached_tokens == 0
-                                                || plen.saturating_sub(active[p_idx].cached_tokens)
-                                                    >= ds41::SLIDING_WINDOW;
+                                            slot_dspark_synced[slot_u] =
+                                                r.is_slot_mtp_synced_at(slot_u, plen);
                                             emit_gb300_tokens_and_retire(
                                                 &mut active,
                                                 p_idx,
@@ -1014,6 +1036,7 @@ impl EngineHandle {
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
                                                 &slot_dspark_steps,
+                                                &slot_dspark_drafts,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
@@ -1022,9 +1045,17 @@ impl EngineHandle {
                                         }
                                     }
                                     Err(e) => {
+                                        let _ = r.flush_async_prefill();
                                         let msg = format!("{e:#}");
                                         error!(error = %msg, "GPU chunked prefill failed");
                                         for seq in active.drain(..) {
+                                            record_aborted_seq(
+                                                &seq,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_drafts,
+                                                &slot_dspark_accepted,
+                                                &metrics_thread,
+                                            );
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
@@ -1135,6 +1166,7 @@ impl EngineHandle {
                                                 active[d_idx].pos += emitted.len();
                                                 active[d_idx].engram_hist = new_hist;
                                                 slot_dspark_steps[slot_u] += 1;
+                                                slot_dspark_drafts[slot_u] += 5;
                                                 slot_dspark_accepted[slot_u] += n_acc;
                                                 slot_dspark_us[slot_u][0] += step_us[0];
                                                 slot_dspark_us[slot_u][1] += step_us[1];
@@ -1147,6 +1179,7 @@ impl EngineHandle {
                                                     &mut free_slots,
                                                     &mut reserved_decode_blocks,
                                                     &slot_dspark_steps,
+                                                    &slot_dspark_drafts,
                                                     &slot_dspark_accepted,
                                                     &slot_dspark_us,
                                                     &stats_tx_thread,
@@ -1157,6 +1190,13 @@ impl EngineHandle {
                                                 let msg = format!("{e:#}");
                                                 error!(error = %msg, "GPU DSpark-5 decode step failed");
                                                 for seq in active.drain(..) {
+                                                    record_aborted_seq(
+                                                        &seq,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
+                                                        &slot_dspark_accepted,
+                                                        &metrics_thread,
+                                                    );
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
@@ -1245,7 +1285,9 @@ impl EngineHandle {
                                                             kind: match nb {
                                                                 2 => "decode_dspark_b2",
                                                                 3 => "decode_dspark_b3",
-                                                                _ => "decode_dspark_b4",
+                                                                4 => "decode_dspark_b4",
+                                                                5 => "decode_dspark_b5",
+                                                                _ => "decode_dspark_b6",
                                                             },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
@@ -1276,6 +1318,7 @@ impl EngineHandle {
                                                     active[d_idx].pos += emitted.len();
                                                     active[d_idx].engram_hist = new_hist;
                                                     slot_dspark_steps[slot_u] += 1;
+                                                    slot_dspark_drafts[slot_u] += k_drafts;
                                                     slot_dspark_accepted[slot_u] += n_acc;
                                                     slot_dspark_us[slot_u][0] += step_us[0];
                                                     slot_dspark_us[slot_u][1] += step_us[1];
@@ -1288,6 +1331,7 @@ impl EngineHandle {
                                                         &mut free_slots,
                                                         &mut reserved_decode_blocks,
                                                         &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
                                                         &slot_dspark_accepted,
                                                         &slot_dspark_us,
                                                         &stats_tx_thread,
@@ -1302,6 +1346,13 @@ impl EngineHandle {
                                                     "GPU batched DSpark decode step failed"
                                                 );
                                                 for seq in active.drain(..) {
+                                                    record_aborted_seq(
+                                                        &seq,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
+                                                        &slot_dspark_accepted,
+                                                        &metrics_thread,
+                                                    );
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
@@ -1327,8 +1378,8 @@ impl EngineHandle {
                                     None
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
-                                } else if nb > 3 {
-                                    Some("batch_gt_3")
+                                } else if nb > 6 {
+                                    Some("batch_gt_6")
                                 } else if trace_dspark_synced < nb {
                                     Some("not_synced")
                                 } else {
@@ -1351,8 +1402,8 @@ impl EngineHandle {
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
                                     batch_rngs.push(seq.rng_state);
-                                    // overlap_dspark_seed runs for b in {1, 2, 3, 4, 6, 12, 15} behind LM head!
-                                    if !r.has_dspark() || nb > 4 {
+                                    // overlap_dspark_seed runs for all b in 1..=16 behind Layer 39 LM head (H6)!
+                                    if !r.has_dspark() || nb > 16 {
                                         slot_dspark_synced[seq.seq_slot] = false;
                                     }
                                 }
@@ -1454,6 +1505,7 @@ impl EngineHandle {
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
                                                 &slot_dspark_steps,
+                                                &slot_dspark_drafts,
                                                 &slot_dspark_accepted,
                                                 &slot_dspark_us,
                                                 &stats_tx_thread,
@@ -1462,9 +1514,17 @@ impl EngineHandle {
                                         }
                                     }
                                     Err(e) => {
+                                        let _ = r.flush_async_prefill();
                                         let msg = format!("{e:#}");
                                         error!(error = %msg, "GPU batched decode step failed");
                                         for seq in active.drain(..) {
+                                            record_aborted_seq(
+                                                &seq,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_drafts,
+                                                &slot_dspark_accepted,
+                                                &metrics_thread,
+                                            );
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
@@ -1939,6 +1999,7 @@ fn admit_waiting_sequences(
             scripted_chunks: scripted,
             encoded_images: Vec::new(),
             images_encoded_done: false,
+            prefix_checked: false,
             constraint: None,
         });
     }
@@ -1954,16 +2015,70 @@ fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
     waiting.retain(|job| !job.tx.is_disconnected());
 }
 
+fn record_aborted_seq(
+    seq: &ActiveSeq,
+    slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_drafts: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
+    metrics: &EngineMetrics,
+) {
+    let fin_now = Instant::now();
+    let e2e_secs = fin_now.saturating_duration_since(seq.queued_at).as_secs_f64();
+    let queue_secs = seq
+        .started_at
+        .saturating_duration_since(seq.queued_at)
+        .as_secs_f64();
+    let first_at = seq.first_token_at.unwrap_or(fin_now);
+    let prefill_secs = first_at
+        .saturating_duration_since(seq.started_at)
+        .as_secs_f64();
+    let ttft_secs = first_at
+        .saturating_duration_since(seq.queued_at)
+        .as_secs_f64();
+    let decode_secs = fin_now.saturating_duration_since(first_at).as_secs_f64();
+    metrics.record_request_finished_live(&RequestCompletion {
+        prompt_tokens: seq.req.prompt_tokens.len(),
+        cached_tokens: seq.cached_tokens,
+        output_tokens: seq.generated,
+        finish_reason: "abort",
+        queue_secs,
+        prefill_secs,
+        ttft_secs,
+        decode_secs,
+        e2e_secs,
+        dspark_steps: slot_dspark_steps[seq.seq_slot],
+        dspark_draft_tokens: slot_dspark_drafts[seq.seq_slot],
+        dspark_accepted: slot_dspark_accepted[seq.seq_slot],
+    });
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cancellation cleanup updates active list, KV pool, slots, and abort telemetry"
+)]
 fn prune_cancelled_active(
     active: &mut Vec<ActiveSeq>,
     kv: &mut PagedKvAllocator,
     free_slots: &mut VecDeque<usize>,
     reserved_decode_blocks: &mut usize,
+    metrics: Option<&EngineMetrics>,
+    slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_drafts: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
 ) {
     let mut i = 0usize;
     while i < active.len() {
         if active[i].tx.is_disconnected() {
             let cancelled = active.swap_remove(i);
+            if let Some(m) = metrics {
+                record_aborted_seq(
+                    &cancelled,
+                    slot_dspark_steps,
+                    slot_dspark_drafts,
+                    slot_dspark_accepted,
+                    m,
+                );
+            }
             kv.release_blocks(&cancelled.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(cancelled.reserved_decode_blocks);
@@ -2277,6 +2392,7 @@ fn emit_gb300_tokens_and_retire(
     free_slots: &mut VecDeque<usize>,
     reserved_decode_blocks: &mut usize,
     slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
+    slot_dspark_drafts: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_accepted: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_us: &[[u64; 3]; MAX_RUNNER_TOKENS],
     stats_tx: &StatsBus,
@@ -2354,6 +2470,13 @@ fn emit_gb300_tokens_and_retire(
 
     if decode_oom {
         let failed = active.swap_remove(idx);
+        record_aborted_seq(
+            &failed,
+            slot_dspark_steps,
+            slot_dspark_drafts,
+            slot_dspark_accepted,
+            metrics,
+        );
         kv.release_blocks(&failed.kv_blocks);
         *reserved_decode_blocks =
             reserved_decode_blocks.saturating_sub(failed.reserved_decode_blocks);
@@ -2382,7 +2505,7 @@ fn emit_gb300_tokens_and_retire(
             .as_secs_f64();
         let ds_steps = slot_dspark_steps[done.seq_slot];
         let ds_acc = slot_dspark_accepted[done.seq_slot];
-        let ds_draft_tokens = ds_steps * 5;
+        let ds_draft_tokens = slot_dspark_drafts[done.seq_slot];
         metrics.record_request_finished_live(&RequestCompletion {
             prompt_tokens: done.req.prompt_tokens.len(),
             cached_tokens: done.cached_tokens,
@@ -2576,6 +2699,7 @@ mod tests {
             scripted_chunks: None,
             encoded_images: Vec::new(),
             images_encoded_done: false,
+            prefix_checked: false,
             image_keys: Vec::new(),
 
             constraint: None,
@@ -2635,6 +2759,10 @@ mod tests {
             &mut kv,
             &mut free_slots,
             &mut reserved_decode_blocks,
+            None,
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
         );
         assert!(active.is_empty());
         assert_eq!(free_slots.into_iter().collect::<Vec<_>>(), vec![0]);
@@ -2691,6 +2819,7 @@ mod tests {
                 scripted_chunks: None,
             encoded_images: Vec::new(),
             images_encoded_done: false,
+            prefix_checked: false,
             image_keys: Vec::new(),
 
             constraint: None,
@@ -2729,6 +2858,7 @@ mod tests {
                 scripted_chunks: None,
             encoded_images: Vec::new(),
             images_encoded_done: false,
+            prefix_checked: false,
             image_keys: Vec::new(),
 
             constraint: None,
@@ -2893,6 +3023,10 @@ mod tests {
             &mut kv,
             &mut free_slots,
             &mut reserved_decode_blocks,
+            None,
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
         );
         assert!(active.is_empty());
         assert_eq!(kv.free_blocks(), 4);
@@ -2980,6 +3114,7 @@ mod tests {
             scripted_chunks: None,
             encoded_images: Vec::new(),
             images_encoded_done: false,
+            prefix_checked: false,
             image_keys: Vec::new(),
 
             constraint: None,

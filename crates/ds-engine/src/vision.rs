@@ -18,7 +18,119 @@ use crate::alined::alined_slice;
 use crate::nums::{count_i32, size_f32};
 
 const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 2048;
-const DEFAULT_VISION_CACHE_MAX_MIB: usize = 20 * 1024; // 20 GiB pinned-UVA budget
+const DEFAULT_VISION_CACHE_MAX_MIB: usize = 20 * 1024; // 20 GiB pageable host RAM budget (0 pinned mlock!)
+const VISION_STAGING_POOL_CAP: usize = 16; // <= 160.3 MiB reusable portable pinned staging pool
+const VISION_STAGING_BUF_U16S: usize = ds41::VISION_MAX_IMAGE_TOKENS * ds41::HIDDEN_SIZE; // 5,242,880 u16s = 10 MiB
+const VISION_STAGING_SPAN_CAP: usize = 4096; // covers max image span (<=2050 tokens): 4 KiB types + 16 KiB idxs
+
+/// Pageable host-RAM cached image embeddings (`0 bytes` pinned/mlocked RAM, H3).
+struct CachedImageData {
+    span_len: usize,
+    aligner: Vec<u16>,
+    types: Vec<u8>,
+    img_idxs: Vec<i32>,
+}
+
+/// One pooled set of portable pinned UVA buffers for a single in-flight image (0 `cudaHostAlloc` on cache hit!).
+#[derive(Debug)]
+struct VisionStagingSlot {
+    aligner: UvaPinnedBuf<u16>,
+    types: UvaPinnedBuf<u8>,
+    img_idxs: UvaPinnedBuf<i32>,
+}
+
+/// RAII portable pinned UVA staging buffers returned to `VisionState`'s reusable pool on drop.
+#[derive(Debug)]
+pub struct PooledVisionUva {
+    slot: Option<VisionStagingSlot>,
+    pool: Option<Arc<parking_lot::Mutex<Vec<VisionStagingSlot>>>>,
+}
+
+impl PooledVisionUva {
+    fn acquire(
+        pool: &Arc<parking_lot::Mutex<Vec<VisionStagingSlot>>>,
+        needed_u16s: usize,
+        needed_span: usize,
+    ) -> Result<Self> {
+        if needed_u16s <= VISION_STAGING_BUF_U16S && needed_span <= VISION_STAGING_SPAN_CAP {
+            let slot = match pool.lock().pop() {
+                Some(s) => s,
+                None => VisionStagingSlot {
+                    aligner: UvaPinnedBuf::<u16>::alloc(VISION_STAGING_BUF_U16S)?,
+                    types: UvaPinnedBuf::<u8>::alloc(VISION_STAGING_SPAN_CAP)?,
+                    img_idxs: UvaPinnedBuf::<i32>::alloc(VISION_STAGING_SPAN_CAP)?,
+                },
+            };
+            Ok(Self {
+                slot: Some(slot),
+                pool: Some(Arc::clone(pool)),
+            })
+        } else {
+            Ok(Self {
+                slot: Some(VisionStagingSlot {
+                    aligner: UvaPinnedBuf::<u16>::alloc(needed_u16s)?,
+                    types: UvaPinnedBuf::<u8>::alloc(needed_span)?,
+                    img_idxs: UvaPinnedBuf::<i32>::alloc(needed_span)?,
+                }),
+                pool: None,
+            })
+        }
+    }
+
+    /// Pointer to the portable pinned BF16 aligner embeddings.
+    #[inline]
+    pub fn aligner_ptr(&self) -> *const u16 {
+        self.slot.as_ref().expect("live pooled UVA slot").aligner.as_ptr()
+    }
+
+    /// Pointer to the portable pinned per-span token kind codes.
+    #[inline]
+    pub fn types_ptr(&self) -> *const u8 {
+        self.slot.as_ref().expect("live pooled UVA slot").types.as_ptr()
+    }
+
+    /// Pointer to the portable pinned per-span source row indices.
+    #[inline]
+    pub fn img_idxs_ptr(&self) -> *const i32 {
+        self.slot.as_ref().expect("live pooled UVA slot").img_idxs.as_ptr()
+    }
+
+    #[inline]
+    fn aligner_mut_ptr(&mut self) -> *mut u16 {
+        self.slot.as_mut().expect("live pooled UVA slot").aligner.as_mut_ptr()
+    }
+
+    #[inline]
+    fn aligner_slice(&self) -> &[u16] {
+        self.slot.as_ref().expect("live pooled UVA slot").aligner.as_slice()
+    }
+
+    #[inline]
+    fn aligner_mut_slice(&mut self) -> &mut [u16] {
+        self.slot.as_mut().expect("live pooled UVA slot").aligner.as_mut_slice()
+    }
+
+    #[inline]
+    fn types_mut_slice(&mut self) -> &mut [u8] {
+        self.slot.as_mut().expect("live pooled UVA slot").types.as_mut_slice()
+    }
+
+    #[inline]
+    fn img_idxs_mut_slice(&mut self) -> &mut [i32] {
+        self.slot.as_mut().expect("live pooled UVA slot").img_idxs.as_mut_slice()
+    }
+}
+
+impl Drop for PooledVisionUva {
+    fn drop(&mut self) {
+        if let (Some(pool), Some(slot)) = (self.pool.take(), self.slot.take()) {
+            let mut guard = pool.lock();
+            if guard.len() < VISION_STAGING_POOL_CAP {
+                guard.push(slot);
+            }
+        }
+    }
+}
 
 /// Compact content-addressed image span key stored in `PrefixSnapshot` and `ActiveSeq`
 /// so multimodal prefix-cache matching is O(num_images) and 100% collision-free across images.
@@ -156,7 +268,7 @@ pub fn multimodal_common_prefix_len(
 }
 
 struct VisionLruCache {
-    entries: VecDeque<([u64; 2], Arc<EncodedImageData>, usize)>,
+    entries: VecDeque<([u64; 2], Arc<CachedImageData>, usize)>,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -182,7 +294,7 @@ impl VisionLruCache {
         }
     }
 
-    fn get(&mut self, key: [u64; 2]) -> Option<Arc<EncodedImageData>> {
+    fn get(&mut self, key: [u64; 2]) -> Option<Arc<CachedImageData>> {
         let pos = self.entries.iter().position(|(k, _, _)| *k == key)?;
         let (k, data, bytes) = self.entries.remove(pos)?;
         let out = Arc::clone(&data);
@@ -190,7 +302,7 @@ impl VisionLruCache {
         Some(out)
     }
 
-    fn insert(&mut self, key: [u64; 2], data: Arc<EncodedImageData>, bytes: usize) {
+    fn insert(&mut self, key: [u64; 2], data: Arc<CachedImageData>, bytes: usize) {
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key)
             && let Some((_, _, old_bytes)) = self.entries.remove(pos)
         {
@@ -284,7 +396,9 @@ pub struct VisionState {
     pub image_newline: Arc<UvaPinnedBuf<u16>>,
     /// Reusable bump arena for the transient `ViT` and Aligner buffers in GPU 0 GDDR7.
     arena: parking_lot::Mutex<VisionScratchArena>,
-    /// Bounded LRU cache of encoded image embeddings in portable pinned UVA (default 2048 entries / 20 GiB).
+    /// Small reusable portable pinned staging pool (<=160.3 MiB) for active in-flight images (H3/HIGH-1).
+    staging_pool: Arc<parking_lot::Mutex<Vec<VisionStagingSlot>>>,
+    /// Bounded LRU cache of encoded image embeddings in pageable host RAM (default 2048 entries / 20 GiB).
     cache: parking_lot::Mutex<VisionLruCache>,
 }
 
@@ -304,12 +418,8 @@ impl std::fmt::Debug for VisionState {
 pub struct EncodedImageData {
     /// Tokens the image occupies in the prompt.
     pub span_len: usize,
-    /// Aligned embeddings `[n_llm_h * n_llm_w, 5120]` BF16, injected over the span.
-    pub aligner_uva: UvaPinnedBuf<u16>,
-    /// Per-span-token kind code `[span_len]` (start, body, end, newline).
-    pub types_uva: UvaPinnedBuf<u8>,
-    /// Per-span-token source row `[span_len]` into `aligner_uva`.
-    pub img_idxs_uva: UvaPinnedBuf<i32>,
+    /// Pooled portable pinned UVA staging buffers (`aligner`, `types`, `img_idxs`).
+    pub staging: PooledVisionUva,
     /// Shared `[5120]` BF16 image_start delimiter (portable pinned UVA, usable on all TP ranks).
     pub image_start: Arc<UvaPinnedBuf<u16>>,
     /// Shared `[5120]` BF16 image_end delimiter (portable pinned UVA, usable on all TP ranks).
@@ -411,6 +521,9 @@ impl VisionState {
             image_end,
             image_newline,
             arena: parking_lot::Mutex::new(VisionScratchArena::alloc()?),
+            staging_pool: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(
+                VISION_STAGING_POOL_CAP,
+            ))),
             cache: parking_lot::Mutex::new(VisionLruCache::new()),
         }))
     }
@@ -437,10 +550,21 @@ impl VisionState {
     )]
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
         let key = image_content_hash(img);
-        if let Some(data) = self.cache.lock().get(key) {
+        if let Some(cached) = self.cache.lock().get(key) {
+            let mut staging =
+                PooledVisionUva::acquire(&self.staging_pool, cached.aligner.len(), cached.span_len)?;
+            staging.aligner_mut_slice()[..cached.aligner.len()].copy_from_slice(&cached.aligner);
+            staging.types_mut_slice()[..cached.span_len].copy_from_slice(&cached.types);
+            staging.img_idxs_mut_slice()[..cached.span_len].copy_from_slice(&cached.img_idxs);
             return Ok(EncodedImage {
                 start: img.start,
-                data,
+                data: Arc::new(EncodedImageData {
+                    span_len: cached.span_len,
+                    staging,
+                    image_start: Arc::clone(&self.image_start),
+                    image_end: Arc::clone(&self.image_end),
+                    image_newline: Arc::clone(&self.image_newline),
+                }),
             });
         }
         let n_h = img.n_vit_h;
@@ -764,7 +888,9 @@ impl VisionState {
         let unfold_ptr = arena.bump(n_llm * ds41::VISION_ALIGNER_IN_DIM)?;
         let align1_ptr = arena.bump(n_llm * llm_d)?;
         let align2_ptr = arena.bump(n_llm * llm_d)?;
-        let mut aligner_uva = UvaPinnedBuf::<u16>::alloc(n_llm * llm_d)?;
+        let out_elems = n_llm * llm_d;
+        let span_len = img.types.len();
+        let mut staging = PooledVisionUva::acquire(&self.staging_pool, out_elems, span_len)?;
 
         check_cuda(
             // SAFETY: every pointer `ds_vision_unfold_3x3_bf16` takes lives in the vision arena or
@@ -861,12 +987,12 @@ impl VisionState {
         let out_bytes = n_llm * llm_d * std::mem::size_of::<u16>();
         if out_bytes > 0 {
             check_cuda(
-                // SAFETY: `aligner_uva` is pinned host memory of `out_bytes`, `align2_ptr` is a
-                // valid GDDR7 slice of `out_bytes`, and `stream.sync()` completes before dropping
-                // `arena` or exposing `aligner_uva`.
+                // SAFETY: `staging.aligner` is pinned host memory of >= `out_bytes`, `align2_ptr` is
+                // a valid GDDR7 slice of `out_bytes`, and `stream.sync()` completes before dropping
+                // `arena` or exposing `staging`.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
-                        aligner_uva.as_mut_ptr().cast(),
+                        staging.aligner_mut_ptr().cast(),
                         align2_ptr.cast(),
                         out_bytes,
                         s,
@@ -878,25 +1004,27 @@ impl VisionState {
         stream.sync()?;
         drop(arena);
 
-        let span_len = img.types.len();
-        let mut types_uva = UvaPinnedBuf::<u8>::alloc(span_len)?;
-        types_uva.as_mut_slice().copy_from_slice(&img.types);
-        let mut img_idxs_uva = UvaPinnedBuf::<i32>::alloc(span_len)?;
-        img_idxs_uva.as_mut_slice().copy_from_slice(&img.img_idxs);
+        staging.types_mut_slice()[..span_len].copy_from_slice(&img.types);
+        staging.img_idxs_mut_slice()[..span_len].copy_from_slice(&img.img_idxs);
 
         let entry_bytes = out_bytes
             .saturating_add(span_len)
             .saturating_add(span_len.saturating_mul(std::mem::size_of::<i32>()));
+        let cached = Arc::new(CachedImageData {
+            span_len,
+            aligner: staging.aligner_slice()[..out_elems].to_vec(),
+            types: img.types.clone(),
+            img_idxs: img.img_idxs.clone(),
+        });
+        self.cache.lock().insert(key, cached, entry_bytes);
+
         let data = Arc::new(EncodedImageData {
             span_len,
-            aligner_uva,
-            types_uva,
-            img_idxs_uva,
+            staging,
             image_start: Arc::clone(&self.image_start),
             image_end: Arc::clone(&self.image_end),
             image_newline: Arc::clone(&self.image_newline),
         });
-        self.cache.lock().insert(key, Arc::clone(&data), entry_bytes);
 
         Ok(EncodedImage {
             start: img.start,
@@ -958,18 +1086,17 @@ pub unsafe fn inject_images_into_chunk(
         let local_off = ov_start - img.start;
         let chunk_off = ov_start - chunk_start;
         let len = ov_end - ov_start;
-        // SAFETY: `local_off < img.data.span_len`, so the offset stays inside `types_uva`'s own
-        // `[span_len]` allocation.
-        let types_ptr = unsafe { img.data.types_uva.as_ptr().add(local_off) };
-        // SAFETY: the same bound holds for the parallel `img_idxs_uva` `[span_len]` allocation.
-        let idxs_ptr = unsafe { img.data.img_idxs_uva.as_ptr().add(local_off) };
+        // SAFETY: `local_off < img.data.span_len`, so the offset stays inside `staging.types`.
+        let types_ptr = unsafe { img.data.staging.types_ptr().add(local_off) };
+        // SAFETY: the same bound holds for the parallel `staging.img_idxs` `[span_len]` allocation.
+        let idxs_ptr = unsafe { img.data.staging.img_idxs_ptr().add(local_off) };
         check_cuda(
             // SAFETY: every pointer `ds_vision_inject_hc_bf16` takes lives in portable pinned
             // UVA memory owned by `img.data` for the duration of the stream-ordered launch.
             unsafe {
                 ffi::ds_vision_inject_hc_bf16(
                     h_hc,
-                    img.data.aligner_uva.as_ptr(),
+                    img.data.staging.aligner_ptr(),
                     img.data.image_start.as_ptr(),
                     img.data.image_end.as_ptr(),
                     img.data.image_newline.as_ptr(),

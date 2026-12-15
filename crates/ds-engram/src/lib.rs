@@ -446,6 +446,40 @@ impl EngramHasher {
         }
     }
 
+    /// Advisory Linux `POSIX_FADV_WILLNEED` prefetch of the 5.72 GiB `F8_E8M0` Engram scale tables.
+    /// Safe to re-invoke after heavy 40-layer weight loading to re-warm scales in page cache (H2).
+    pub fn prefetch_scales_willneed(&self, store: &SafetensorsStore) {
+        if self.uring.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::io::AsRawFd;
+            for name in [
+                "layers.1.engram.embed.scale",
+                "layers.14.engram.embed.scale",
+            ] {
+                if let Ok((path, off, len)) = store.tensor_disk_location(name)
+                    && let Ok(f) = std::fs::File::open(path)
+                {
+                    let off_i64 = i64::try_from(off).unwrap_or(0);
+                    let len_i64 = i64::try_from(len).unwrap_or(0);
+                    // SAFETY: advisory kernel readahead hint on live fd for the 2.86 GiB scale range.
+                    unsafe {
+                        libc::posix_fadvise(
+                            f.as_raw_fd(),
+                            off_i64,
+                            len_i64,
+                            libc::POSIX_FADV_WILLNEED,
+                        );
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = store;
+    }
+
     /// Initialize the Engram storage backend from `DS_ENGRAM_BACKEND` (`mmap` default, or `uring`
     /// opt-in for batched `io_uring` `O_DIRECT` + pinned scales + `DS_ENGRAM_CACHE_GIB` CLOCK cache).
     ///
@@ -456,31 +490,7 @@ impl EngramHasher {
         let mode = std::env::var("DS_ENGRAM_BACKEND").unwrap_or_else(|_| "mmap".to_string());
         if !mode.eq_ignore_ascii_case("uring") {
             self.uring = None;
-            #[cfg(target_os = "linux")]
-            {
-                use std::os::unix::io::AsRawFd;
-                for name in [
-                    "layers.1.engram.embed.scale",
-                    "layers.14.engram.embed.scale",
-                ] {
-                    if let Ok((path, off, len)) = store.tensor_disk_location(name)
-                        && let Ok(f) = std::fs::File::open(path)
-                    {
-                        let off_i64 = i64::try_from(off).unwrap_or(0);
-                        let len_i64 = i64::try_from(len).unwrap_or(0);
-                        // SAFETY: advisory kernel readahead hint on live fd for the 2.86 GiB scale range.
-                        unsafe {
-                            libc::posix_fadvise(
-                                f.as_raw_fd(),
-                                off_i64,
-                                len_i64,
-                                libc::POSIX_FADV_WILLNEED,
-                            );
-                        }
-                    }
-                }
-            }
-            tracing::info!("Engram backend: parallel mmap (5.72 GiB scales WILLNEED prefetched)");
+            tracing::info!("Engram backend: parallel mmap (5.72 GiB scales will be WILLNEED prefetched after model load)");
             return;
         }
         let cache_gib = std::env::var("DS_ENGRAM_CACHE_GIB")

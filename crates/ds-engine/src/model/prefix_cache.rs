@@ -35,11 +35,11 @@ fn prefix_cache_unique_bytes(
 /// 1. `pos % 2 == 0` (ratio-2 compressor pairs complete, zero live `comp_{kv,sc}_state`),
 /// 2. `pos` never lands strictly inside any image span of either snapshot or target prompt
 ///    (even across adjacent odd-boundary images),
-/// 3. Either `[pos - 128 .. pos)` is covered by the snapshot's trailing 256-token ring, OR
-///    `pos <= blk_cov` (covered by `snap.window_blocks`).
+/// 3. Either `[pos - 128 .. pos)` lies strictly inside the snapshot's valid tail-ring range
+///    `[tail_valid_from .. slen)`, OR `pos <= blk_cov` (covered by `snap.window_blocks`).
 pub(crate) fn compute_partial_prefix_restore_len(
     lcp: usize,
-    slen: usize,
+    tail_valid_from: usize,
     blk_cov: usize,
     snap_images: &[ImageSpanKey],
     prompt_images: &[ImageSpanKey],
@@ -51,8 +51,7 @@ pub(crate) fn compute_partial_prefix_restore_len(
         pos = clamp_outside_image_spans(pos, snap_images);
         pos = clamp_outside_image_spans(pos, prompt_images);
         pos &= !1;
-        let in_tail_ring =
-            pos.saturating_sub(PREFIX_WIN_BLOCK) >= slen.saturating_sub(WINDOW_RING_CAP);
+        let in_tail_ring = pos.saturating_sub(PREFIX_WIN_BLOCK) >= tail_valid_from;
         if !in_tail_ring && pos > blk_cov {
             pos = blk_cov;
         }
@@ -63,6 +62,32 @@ pub(crate) fn compute_partial_prefix_restore_len(
 }
 
 impl Gb300ModelRunner {
+    /// Record a contiguous range `[seed_start .. seed_end)` of valid `DSpark` MTP KV for `seq_slot`.
+    #[inline]
+    pub(super) fn mark_slot_mtp_seeded(&mut self, seq_slot: usize, seed_start: usize, seed_end: usize) {
+        if seed_end <= seed_start || self.in_warmup {
+            return;
+        }
+        if let Some(range) = self.slot_mtp_valid_range.get_mut(seq_slot) {
+            if range.0 <= seed_start && range.1 >= seed_start {
+                range.1 = range.1.max(seed_end);
+            } else {
+                *range = (seed_start, seed_end);
+            }
+        }
+    }
+
+    /// Reports whether `seq_slot` has contiguous valid `DSpark` MTP KV covering the full sliding
+    /// window `[pos.saturating_sub(ds41::SLIDING_WINDOW) .. pos)` (CRIT-3).
+    #[inline]
+    pub fn is_slot_mtp_synced_at(&self, seq_slot: usize, pos: usize) -> bool {
+        if self.dspark.is_none() || pos == 0 {
+            return false;
+        }
+        self.slot_mtp_valid_range
+            .get(seq_slot)
+            .is_some_and(|&(lo, hi)| hi >= pos && lo <= pos.saturating_sub(ds41::SLIDING_WINDOW))
+    }
     /// Reports whether this runner carries `DSpark-5` speculative-decoding weights.
     pub fn has_dspark(&self) -> bool {        self.dspark.is_some()
     }
@@ -95,6 +120,12 @@ impl Gb300ModelRunner {
     /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if let Some(v) = self.slot_win_valid_from.get_mut(seq_slot) {
+            *v = 0;
+        }
+        if let Some(r) = self.slot_mtp_valid_range.get_mut(seq_slot) {
+            *r = (usize::MAX, 0);
+        }
         if let Some(ref mut pool) = self.win_bounce {
             pool.discard_slot(seq_slot);
             if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
@@ -316,7 +347,26 @@ impl Gb300ModelRunner {
                 "prefix_save_win_kv",
             )?;
         }
-        let has_mtp = save_mtp && self.dspark.is_some();
+        let mtp_range = self
+            .slot_mtp_valid_range
+            .get(seq_slot)
+            .copied()
+            .unwrap_or((usize::MAX, 0));
+        let has_mtp = save_mtp
+            && self.dspark.is_some()
+            && mtp_range.1 >= len
+            && mtp_range.0 <= len.saturating_sub(PREFIX_WIN_BLOCK);
+        let tail_valid_from = self
+            .slot_win_valid_from
+            .get(seq_slot)
+            .copied()
+            .unwrap_or(0)
+            .max(len.saturating_sub(WINDOW_RING_CAP));
+        let mtp_tail_valid_from = if has_mtp {
+            mtp_range.0.max(len.saturating_sub(WINDOW_RING_CAP))
+        } else {
+            usize::MAX
+        };
         if has_mtp {
             let dsp = self.dspark.as_ref().expect("dspark loaded for the snapshot path");            for m_lid in 0..ds41::NUM_MTP_LAYERS {
                 let src_off = (m_lid * max_b + seq_slot) * win_elems;
@@ -537,6 +587,8 @@ impl Gb300ModelRunner {
                     window_kv,
                     mtp_window_kv,
                     window_blocks,
+                    tail_valid_from,
+                    mtp_tail_valid_from,
                     compress_kv,
                     index_k,
                     comp_kv_state,
@@ -633,7 +685,7 @@ impl Gb300ModelRunner {
                 let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
                 let even_lcp = compute_partial_prefix_restore_len(
                     lcp,
-                    slen,
+                    snap.tail_valid_from,
                     blk_cov,
                     &snap.image_spans,
                     image_keys,
@@ -671,19 +723,6 @@ impl Gb300ModelRunner {
             entry.1 = clock;
             Arc::clone(&entry.0)
         };
-        let slen = snap.prefix_tokens.len();
-
-        // Seed `slot_win_blocks[seq_slot]` via zero-copy `Arc::clone` from `snap.window_blocks`
-        // so multi-turn `restore -> prefill -> save` chains retain contiguous 128-token block
-        // history for future partial-prefix reuse!
-        if let Some(slot_blks) = self.slot_win_blocks.get_mut(seq_slot) {
-            let n_full = (best_len / PREFIX_WIN_BLOCK).min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP);
-            if snap.window_blocks.len() >= n_full {
-                slot_blks.extend(snap.window_blocks[..n_full].iter().cloned());
-            } else if snap.window_blocks.len() == MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
-                slot_blks.extend(snap.window_blocks.iter().cloned());
-            }
-        }
 
         let hist = if best_exact {
             snap.engram_hist
@@ -700,8 +739,7 @@ impl Gb300ModelRunner {
         };
 
         let use_tail_ring = best_exact
-            || best_len.saturating_sub(PREFIX_WIN_BLOCK)
-                >= slen.saturating_sub(WINDOW_RING_CAP);
+            || best_len.saturating_sub(PREFIX_WIN_BLOCK) >= snap.tail_valid_from;
 
         let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
         let t_rest0 = if prof { Some(Instant::now()) } else { None };
@@ -767,7 +805,9 @@ impl Gb300ModelRunner {
             .as_mut_slice();
         if use_tail_ring {
             par_copy_u16(&mut bounce_sl[..win_total], &snap.window_kv);
-            if let Some(ref mtp_buf) = snap.mtp_window_kv {
+            let mtp_valid_for_pos = best_len.saturating_sub(PREFIX_WIN_BLOCK)
+                >= snap.mtp_tail_valid_from;
+            if mtp_valid_for_pos && let Some(ref mtp_buf) = snap.mtp_window_kv {
                 bounce_sl[win_total..win_total + mtp_total].copy_from_slice(mtp_buf);
             } else {
                 dspark_restored = false;
@@ -1035,13 +1075,39 @@ impl Gb300ModelRunner {
             }
         }
 
-        // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) so any further
-        // prefill on this slot seamlessly extends the 128-token block chain.
-        let keep_blocks = (best_len / PREFIX_WIN_BLOCK).min(snap.window_blocks.len());
-        let inherited: Vec<Arc<WindowBlock>> =
-            snap.window_blocks[..keep_blocks].to_vec();
-        if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
-            *slot_v = inherited;
+        // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) and valid tail
+        // bounds ONLY on rank 0 — TP followers never save snapshots or receive `reset_slot_prefix_blocks`,
+        // so keeping `Arc<WindowBlock>` on followers would pin evicted snapshots indefinitely (H1).
+        if self.tp.rank == 0 {
+            let keep_blocks = (best_len / PREFIX_WIN_BLOCK)
+                .min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP)
+                .min(snap.window_blocks.len());
+            let inherited: Vec<Arc<WindowBlock>> =
+                snap.window_blocks[..keep_blocks].to_vec();
+            if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
+                *slot_v = inherited;
+            }
+            let slen = snap.prefix_tokens.len();
+            if let Some(wf) = self.slot_win_valid_from.get_mut(seq_slot) {
+                *wf = if use_tail_ring {
+                    snap.tail_valid_from.max(slen.saturating_sub(WINDOW_RING_CAP))
+                } else {
+                    best_len.saturating_sub(PREFIX_WIN_BLOCK)
+                };
+            }
+            if let Some(mr) = self.slot_mtp_valid_range.get_mut(seq_slot) {
+                *mr = if dspark_restored {
+                    let m_from = if use_tail_ring {
+                        snap.mtp_tail_valid_from
+                            .max(slen.saturating_sub(WINDOW_RING_CAP))
+                    } else {
+                        best_len.saturating_sub(PREFIX_WIN_BLOCK)
+                    };
+                    (m_from, best_len)
+                } else {
+                    (usize::MAX, 0)
+                };
+            }
         }
 
         self.stream.sync()?;
@@ -1164,6 +1230,7 @@ impl Gb300ModelRunner {
         if let Some(ref mut ps) = self.prefill_scratch {
             for bank in &mut ps.input_banks {
                 bank.in_flight = false;
+                bank.in_flight_images.clear();
             }
             ps.input_bank_idx = 0;
             ps.prefetched_engram = None;

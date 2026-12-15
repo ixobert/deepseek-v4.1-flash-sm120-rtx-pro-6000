@@ -1,4 +1,4 @@
-use crate::nums::{count_i32, id_usize, size_f32};
+use crate::nums::{count_i32, id_usize, idx_usize, size_f32};
 
 use super::{Context, CudaGraphExec, CudaStream, DsparkState, Gb300ModelRunner, Result, WINDOW_RING_CAP, bail, check_cuda, ds41, ensure, ffi, next_uniform_f32, tp4};
 
@@ -114,6 +114,10 @@ impl Gb300ModelRunner {
         }
         if let Some(ref followers) = self.tp_followers {
             followers.wait_all()?;
+        }
+        if self.tp.rank == 0 && seq_slot >= 0 && start_pos >= 0 {
+            let s0 = idx_usize(start_pos);
+            self.mark_slot_mtp_seeded(idx_usize(seq_slot), s0, s0.saturating_add(n_tokens));
         }
         Ok(())
     }

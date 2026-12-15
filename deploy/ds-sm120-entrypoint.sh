@@ -37,30 +37,39 @@ done
 cd /opt/ds-sm120
 export CUDA_DEVICE_ORDER="${CUDA_DEVICE_ORDER:-PCI_BUS_ID}"
 if [ -n "${DS_GPU_ORDER:-}" ]; then
-  if [ "${DS_GPU_ORDER}" = "auto" ] && command -v nvidia-smi >/dev/null 2>&1; then
-    ALLOWED="${CUDA_VISIBLE_DEVICES:-}"
-    AUTO_ORDER="$(nvidia-smi --query-gpu=index,temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
-      | awk -F',' -v allow="$ALLOWED" '
-          BEGIN {
-            n_allow = split(allow, a, ",");
-            for (i = 1; i <= n_allow; i++) { gsub(/ /, "", a[i]); if (a[i] != "") ok[a[i]] = 1; }
-          }
-          {
-            idx = $1; temp = $2; gsub(/ /, "", idx); gsub(/ /, "", temp);
-            if (allow == "" || (idx in ok)) printf "%04d %s\n", temp + 0, idx;
-          }' \
-      | sort -n | awk '{print $2}' | paste -sd, -)"
-    if [ -n "$AUTO_ORDER" ]; then
-      export CUDA_VISIBLE_DEVICES="$AUTO_ORDER"
+  if [ "${DS_GPU_ORDER}" = "auto" ]; then
+    if command -v nvidia-smi >/dev/null 2>&1; then
+      ALLOWED="${CUDA_VISIBLE_DEVICES:-}"
+      AUTO_ORDER="$(nvidia-smi --query-gpu=index,uuid,temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
+        | awk -F',' -v allow="$ALLOWED" '
+            BEGIN {
+              n_allow = split(allow, a, ",");
+              for (i = 1; i <= n_allow; i++) {
+                gsub(/ /, "", a[i]);
+                if (a[i] != "") { ok[a[i]] = 1; has_allow = 1; }
+              }
+            }
+            {
+              idx = $1; uuid = $2; temp = $3;
+              gsub(/ /, "", idx); gsub(/ /, "", uuid); gsub(/ /, "", temp);
+              if (!has_allow || (idx in ok) || (uuid in ok)) {
+                out_id = (uuid in ok) ? uuid : idx;
+                printf "%04d %s\n", temp + 0, out_id;
+              }
+            }' \
+        | sort -n | awk '{print $2}' | paste -sd, -)"
+      if [ -n "$AUTO_ORDER" ]; then
+        export CUDA_VISIBLE_DEVICES="$AUTO_ORDER"
+      fi
     fi
   else
-    # Only apply explicit DS_GPU_ORDER when CUDA_VISIBLE_DEVICES is unset or matches the same GPU count.
+    # Only apply explicit DS_GPU_ORDER when CUDA_VISIBLE_DEVICES is unset or an exact set permutation (H7).
     if [ -z "${CUDA_VISIBLE_DEVICES:-}" ]; then
       export CUDA_VISIBLE_DEVICES="${DS_GPU_ORDER}"
     else
-      N_CUR="$(awk -F',' '{print NF}' <<< "${CUDA_VISIBLE_DEVICES}")"
-      N_ORD="$(awk -F',' '{print NF}' <<< "${DS_GPU_ORDER}")"
-      if [ "$N_CUR" = "$N_ORD" ]; then
+      CUR_SORTED="$({ tr ',' '\n' <<< "${CUDA_VISIBLE_DEVICES}" | tr -d ' ' | grep -v '^$' || true; } | sort | paste -sd, -)"
+      ORD_SORTED="$({ tr ',' '\n' <<< "${DS_GPU_ORDER}" | tr -d ' ' | grep -v '^$' || true; } | sort | paste -sd, -)"
+      if [ -n "$CUR_SORTED" ] && [ "$CUR_SORTED" = "$ORD_SORTED" ]; then
         export CUDA_VISIBLE_DEVICES="${DS_GPU_ORDER}"
       fi
     fi

@@ -234,6 +234,22 @@ fn expand_images(
         })?;
         prepared_images.push(img);
     }
+    let placeholder_count = prompt_tokens
+        .iter()
+        .filter(|&&tok| tok == ds_frontend::vision::IMAGE_TOKEN_ID)
+        .count();
+    if placeholder_count != prepared_images.len() {
+        return Err(error_response(
+            400,
+            format!(
+                "image placeholder count mismatch: prompt has {placeholder_count} image placeholders for {} image(s)",
+                prepared_images.len()
+            ),
+            "invalid_request_error",
+            Some("input"),
+            "invalid_image",
+        ));
+    }
     let mut expanded = Vec::with_capacity(prompt_tokens.len() + prepared_images.len() * 256);
     let mut img_cursor = 0usize;
     for tok in prompt_tokens.drain(..) {

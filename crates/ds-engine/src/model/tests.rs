@@ -548,16 +548,16 @@
         use crate::vision::ImageSpanKey;
         use super::prefix_cache::compute_partial_prefix_restore_len;
 
-        // Case 1: Image clamp pushes `pos` from inside tail-ring (398 in slen=500) down to 200
+        // Case 1: Image clamp pushes `pos` from inside tail-ring (398, tail_valid_from=244) down to 200
         // (outside tail-ring!) when blk_cov == 0 -> must clamp to 0 instead of panicking on empty blocks.
         let img = ImageSpanKey { start: 200, end: 400, hash: [1, 2] };
         assert_eq!(
-            compute_partial_prefix_restore_len(398, 500, 0, &[img], &[img]),
+            compute_partial_prefix_restore_len(398, 244, 0, &[img], &[img]),
             0
         );
         // With blk_cov = 256 (>= 200), 200 is even, outside image, and covered by window_blocks -> 200.
         assert_eq!(
-            compute_partial_prefix_restore_len(398, 500, 256, &[img], &[img]),
+            compute_partial_prefix_restore_len(398, 244, 256, &[img], &[img]),
             200
         );
 
@@ -566,7 +566,20 @@
         let img1 = ImageSpanKey { start: 100, end: 151, hash: [3, 4] };
         let img2 = ImageSpanKey { start: 151, end: 200, hash: [5, 6] };
         assert_eq!(
-            compute_partial_prefix_restore_len(170, 500, 512, &[img1, img2], &[img1, img2]),
+            compute_partial_prefix_restore_len(170, 244, 512, &[img1, img2], &[img1, img2]),
             100
+        );
+
+        // Case 3 (C1 Scenario A/B): Snapshot saved at slen=576 after block-restore at 512 has
+        // tail_valid_from = 384 (NOT 576-256=320). A Turn 3 match at lcp=480 needs [352..480),
+        // which is < 384 -> must NOT use tail ring and must clamp to blk_cov=384!
+        assert_eq!(
+            compute_partial_prefix_restore_len(480, 384, 384, &[], &[]),
+            384
+        );
+        // Match at lcp=520 needs [392..520), and 392 >= 384 -> safe to use tail ring -> 520!
+        assert_eq!(
+            compute_partial_prefix_restore_len(520, 384, 384, &[], &[]),
+            520
         );
     }
