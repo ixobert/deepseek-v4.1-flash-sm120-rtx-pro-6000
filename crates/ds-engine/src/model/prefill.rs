@@ -41,16 +41,22 @@ impl Gb300ModelRunner {
     pub fn encode_images(
         &self,
         images: &[ds_frontend::PreparedImage],
+        min_pos: usize,
     ) -> Result<Vec<crate::vision::EncodedImage>> {
-        if images.is_empty() {
+        let needed: Vec<&ds_frontend::PreparedImage> = images
+            .iter()
+            .filter(|img| img.start.saturating_add(img.types.len()) > min_pos)
+            .collect();
+        if needed.is_empty() {
             return Ok(Vec::new());
         }
         let vis = self
             .vision
             .as_ref()
             .context("vision encoder not loaded in this engine")?;
-        let mut out = Vec::with_capacity(images.len());
-        for img in images {
+        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::VisionEncode, needed.len());
+        let mut out = Vec::with_capacity(needed.len());
+        for img in needed {
             out.push(vis.encode_image(img, &self.stream)?);
         }
         Ok(out)

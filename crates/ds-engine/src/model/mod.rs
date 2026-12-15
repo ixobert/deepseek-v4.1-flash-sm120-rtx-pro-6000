@@ -1281,6 +1281,9 @@ pub(crate) fn prefill_completed_window_blocks(
         if b_start < start_pos.saturating_sub(ds41::SLIDING_WINDOW) {
             break;
         }
+        if blocks.len() >= MAX_WIN_BOUNCE_SLOTS {
+            break;
+        }
         blocks.push(b_idx);
         b_idx += 1;
     }
@@ -1767,6 +1770,8 @@ fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
 #[derive(Debug)]
 struct PrefixSnapshot {
     prefix_tokens: Vec<u32>,
+    /// Sorted content-addressed image spans strictly contained in `[0 .. prefix_tokens.len())`.
+    image_spans: Vec<crate::vision::ImageSpanKey>,
     engram_hist: [i64; 3],
     window_kv: Vec<u16>,             // [40, 256, 512] (exact tail ring at prefix_tokens.len())
     mtp_window_kv: Option<Vec<u16>>, // [3, 256, 512]
@@ -1776,12 +1781,15 @@ struct PrefixSnapshot {
     index_k: Vec<Vec<u16>>,          // 4 x [comp_len, 128]
     comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
+    /// Private (non-shared) RAM bytes excluding `Arc<WindowBlock>`s, for exact deduped LRU accounting.
+    non_block_bytes: usize,
+    #[allow(dead_code)]
     approx_bytes: usize,
     #[allow(dead_code)]
     last_used: u64,
 }
 
-const MAX_PREFIX_SNAPSHOTS: usize = 64;
+const MAX_PREFIX_SNAPSHOTS: usize = 128;
 const MAX_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB Grace UVA LRU cap
 
 /// Whether a prefill chunk `[cur .. cur + k)` must seed `DSpark`'s 128-token sliding-window KV cache.
@@ -1990,6 +1998,8 @@ pub struct Gb300ModelRunner {
     pub loaded_hbm_experts: usize,
     /// Routed experts resident in Grace `UVa` after the load-time tiering.
     pub loaded_uva_experts: usize,
+    /// Physical GDDR7 KV cache pool capacity expressed in `KV_BLOCK_TOKENS` (16-token) blocks.
+    pub kv_vram_capacity_blocks: usize,
 }
 
 const HOT_EXPERT_CACHE_MAGIC: &[u8; 8] = b"DSHOTEX1";
@@ -3239,6 +3249,8 @@ impl Gb300ModelRunner {
             cumulative_expert_hits: Vec::new(),
             loaded_hbm_experts: hbm_exp,
             loaded_uva_experts: uva_exp,
+            kv_vram_capacity_blocks: max_batch.max(1)
+                * (GB300_ACTUAL_MAX_CONTEXT_TOKENS / crate::kv_cache::KV_BLOCK_TOKENS),
         })
     }
 
@@ -3696,6 +3708,34 @@ impl Gb300ModelRunner {
             swap_events.push(CudaEvent::new()?);
         }
 
+        let vision = if tp.rank == 0 {
+            match crate::vision::VisionState::load(store, &stream) {
+                Ok(Some(v)) => {
+                    info!("Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (GPU 0 GDDR7 VRAM, ~1.36 GiB)");
+                    Some(v)
+                }
+                Ok(None) => None,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Vision encoder load skipped; running text-only");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        // Compute physical GDDR7 KV pool capacity (3,200 B/tok/GPU for compress_kv + index_k)
+        // from post-load free GDDR7 + prefaulted KV pages, reserving 512 MiB for CUDA runtime.
+        let kv_bytes_per_tok: usize = 3_200;
+        let prefaulted_kv_bytes = max_batch
+            .saturating_mul(gpu_prefault_toks)
+            .saturating_mul(kv_bytes_per_tok);
+        let free_after_vision = device.mem_info().map_or(0, |(free_b, _)| free_b);
+        let usable_kv_bytes = prefaulted_kv_bytes
+            .saturating_add(free_after_vision.saturating_sub(512 * 1024 * 1024));
+        let kv_vram_capacity_blocks =
+            (usable_kv_bytes / (kv_bytes_per_tok * crate::kv_cache::KV_BLOCK_TOKENS)).max(1);
+
         Ok(Self {
             tp,
             device,
@@ -3740,21 +3780,7 @@ impl Gb300ModelRunner {
             engram_external_feeder,
             tp_followers: None,
             dspark,
-            vision: if tp.rank == 0 {
-                match crate::vision::VisionState::load(store) {
-                    Ok(Some(v)) => {
-                        info!("Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (UVA, 0 VRAM)");
-                        Some(v)
-                    }
-                    Ok(None) => None,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Vision encoder load skipped; running text-only");
-                        None
-                    }
-                }
-            } else {
-                None
-            },
+            vision,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             slot_win_blocks: vec![Vec::new(); max_batch],
@@ -3771,6 +3797,7 @@ impl Gb300ModelRunner {
                 .unwrap_or_else(|| vec![vec![0u64; ds41::N_ROUTED_EXPERTS]; ds41::NUM_HIDDEN_LAYERS]),
             loaded_hbm_experts: hbm_total,
             loaded_uva_experts: uva_total,
+            kv_vram_capacity_blocks,
         })
     }
 

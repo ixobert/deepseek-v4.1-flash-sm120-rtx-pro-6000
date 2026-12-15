@@ -34,6 +34,8 @@ pub enum FlightPhase {
     PrefixRestore = 6,
     /// A prefix prefill running asynchronously on the aux stream.
     FlushAsyncPrefill = 7,
+    /// Encoding multimodal image(s) through the ViT + Aligner on GPU 0.
+    VisionEncode = 8,
 }
 
 impl FlightPhase {
@@ -47,6 +49,7 @@ impl FlightPhase {
             5 => Self::PrefixSave,
             6 => Self::PrefixRestore,
             7 => Self::FlushAsyncPrefill,
+            8 => Self::VisionEncode,
             _ => Self::Idle,
         }
     }
@@ -72,6 +75,7 @@ impl FlightPhase {
             Self::PrefixSave => "prefix_save",
             Self::PrefixRestore => "prefix_restore",
             Self::FlushAsyncPrefill => "flush_async_prefill",
+            Self::VisionEncode => "vision_encode",
         }
     }
 }
@@ -632,9 +636,47 @@ impl EngineMetrics {
         }
     }
 
+    /// Increments `vllm:generation_tokens_total` live on each decode step so scrapers compute
+    /// real-time `tok/s` while long requests are still streaming.
+    #[inline]
+    pub fn add_generation_tokens(&self, n: usize) {
+        if n > 0 {
+            self.generation_tokens_total
+                .fetch_add(count_u64(n), Ordering::Relaxed);
+        }
+    }
+
+    /// Increments `vllm:prompt_tokens_total`, `vllm:prefix_cache_queries_total`, and
+    /// `vllm:prefix_cache_hits_total` live during prefill chunks and prefix restores.
+    #[inline]
+    pub fn add_prompt_tokens(&self, n: usize, cached: usize) {
+        if n > 0 {
+            let u = count_u64(n);
+            self.prompt_tokens_total.fetch_add(u, Ordering::Relaxed);
+            self.prefix_cache_queries_total
+                .fetch_add(u, Ordering::Relaxed);
+        }
+        if cached > 0 {
+            self.prefix_cache_hits_total
+                .fetch_add(count_u64(cached), Ordering::Relaxed);
+        }
+    }
+
     /// Records one finished request's tokens, finish reason, latencies and DSpark-5 totals.
     #[inline]
     pub fn record_request_finished(&self, done: &RequestCompletion<'_>) {
+        self.record_request_finished_inner(done, true);
+    }
+
+    /// Records one finished request whose prompt/cached/generation token counters were already
+    /// incremented live during prefill and decode steps.
+    #[inline]
+    pub fn record_request_finished_live(&self, done: &RequestCompletion<'_>) {
+        self.record_request_finished_inner(done, false);
+    }
+
+    #[inline]
+    fn record_request_finished_inner(&self, done: &RequestCompletion<'_>, add_token_totals: bool) {
         let RequestCompletion {
             prompt_tokens,
             cached_tokens,
@@ -649,14 +691,16 @@ impl EngineMetrics {
             dspark_draft_tokens,
             dspark_accepted,
         } = *done;
-        self.prompt_tokens_total
-            .fetch_add(count_u64(prompt_tokens), Ordering::Relaxed);
-        self.generation_tokens_total
-            .fetch_add(count_u64(output_tokens), Ordering::Relaxed);
-        self.prefix_cache_queries_total
-            .fetch_add(count_u64(prompt_tokens), Ordering::Relaxed);
-        self.prefix_cache_hits_total
-            .fetch_add(count_u64(cached_tokens.min(prompt_tokens)), Ordering::Relaxed);
+        if add_token_totals {
+            self.prompt_tokens_total
+                .fetch_add(count_u64(prompt_tokens), Ordering::Relaxed);
+            self.generation_tokens_total
+                .fetch_add(count_u64(output_tokens), Ordering::Relaxed);
+            self.prefix_cache_queries_total
+                .fetch_add(count_u64(prompt_tokens), Ordering::Relaxed);
+            self.prefix_cache_hits_total
+                .fetch_add(count_u64(cached_tokens.min(prompt_tokens)), Ordering::Relaxed);
+        }
 
         match finish_reason {
             "stop" => {
@@ -744,7 +788,7 @@ impl EngineMetrics {
         };
 
         // --- Live scheduler & KV cache gauges ---
-        Self::render_scheduler_gauges(&mut out, &labels, running, waiting, kv_perc);
+        Self::render_scheduler_gauges(&mut out, &labels, running, waiting, kv_perc, kv_total);
         // --- Prefix cache hit rate & counters ---
         Self::render_prefix_cache_counters(&mut out, &labels, snapshots, cache_queries, cache_hits, cache_hit_rate);
         // --- Token & request counters ---
@@ -764,7 +808,27 @@ impl EngineMetrics {
     }
 
     /// Renderers the "Live scheduler & KV cache gauges" group into `out`.
-    fn render_scheduler_gauges(out: &mut String, labels: &str, running: usize, waiting: usize, kv_perc: f64) {
+    fn render_scheduler_gauges(
+        out: &mut String,
+        labels: &str,
+        running: usize,
+        waiting: usize,
+        kv_perc: f64,
+        kv_total: usize,
+    ) {
+        if kv_total > 0 {
+            let _ = writeln!(
+                out,
+                "# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig"
+            );
+            let _ = writeln!(out, "# TYPE vllm:cache_config_info gauge");
+            let _ = writeln!(
+                out,
+                "vllm:cache_config_info{{{labels},block_size=\"{}\",cache_dtype=\"bf16\",enable_prefix_caching=\"True\",num_gpu_blocks=\"{kv_total}\"}} 1.0",
+                crate::kv_cache::KV_BLOCK_TOKENS
+            );
+        }
+
         let _ = writeln!(
             out,
             "# HELP vllm:num_requests_running Number of requests in model execution batches."
@@ -839,6 +903,16 @@ impl EngineMetrics {
         let _ = writeln!(
             out,
             "vllm:gpu_prefix_cache_hits_total{{{labels}}} {cache_hits}"
+        );
+
+        let _ = writeln!(
+            out,
+            "# HELP vllm:prompt_tokens_cached_total Number of prompt tokens served from prefix cache."
+        );
+        let _ = writeln!(out, "# TYPE vllm:prompt_tokens_cached_total counter");
+        let _ = writeln!(
+            out,
+            "vllm:prompt_tokens_cached_total{{{labels}}} {cache_hits}"
         );
 
         let _ = writeln!(
@@ -1156,7 +1230,7 @@ impl EngineMetrics {
         );
         let _ = writeln!(
             out,
-            "# HELP ds_engine_step_phase Active engine step phase enum (0=idle,1=prefill_large,2=prefill_small,3=decode_batched,4=decode_dspark,5=prefix_save,6=prefix_restore,7=flush_async_prefill)."
+            "# HELP ds_engine_step_phase Active engine step phase enum (0=idle,1=prefill_large,2=prefill_small,3=decode_batched,4=decode_dspark,5=prefix_save,6=prefix_restore,7=flush_async_prefill,8=vision_encode)."
         );
         let _ = writeln!(out, "# TYPE ds_engine_step_phase gauge");
         let _ = writeln!(

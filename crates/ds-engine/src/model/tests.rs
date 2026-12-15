@@ -542,3 +542,31 @@
             String::from_utf8_lossy(&out.stderr)
         );
     }
+
+    #[test]
+    fn partial_prefix_restore_len_respects_tail_ring_and_adjacent_odd_images() {
+        use crate::vision::ImageSpanKey;
+        use super::prefix_cache::compute_partial_prefix_restore_len;
+
+        // Case 1: Image clamp pushes `pos` from inside tail-ring (398 in slen=500) down to 200
+        // (outside tail-ring!) when blk_cov == 0 -> must clamp to 0 instead of panicking on empty blocks.
+        let img = ImageSpanKey { start: 200, end: 400, hash: [1, 2] };
+        assert_eq!(
+            compute_partial_prefix_restore_len(398, 500, 0, &[img], &[img]),
+            0
+        );
+        // With blk_cov = 256 (>= 200), 200 is even, outside image, and covered by window_blocks -> 200.
+        assert_eq!(
+            compute_partial_prefix_restore_len(398, 500, 256, &[img], &[img]),
+            200
+        );
+
+        // Case 2: Adjacent images with odd boundary [100..151) and [151..200).
+        // Clamping lcp=170 hits 151 (odd) -> & !1 = 150 (inside img1!) -> fixed-point clamps to 100!
+        let img1 = ImageSpanKey { start: 100, end: 151, hash: [3, 4] };
+        let img2 = ImageSpanKey { start: 151, end: 200, hash: [5, 6] };
+        assert_eq!(
+            compute_partial_prefix_restore_len(170, 500, 512, &[img1, img2], &[img1, img2]),
+            100
+        );
+    }

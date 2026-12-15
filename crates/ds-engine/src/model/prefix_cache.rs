@@ -1,7 +1,66 @@
+use std::collections::HashSet;
+
 use crate::alined::{alined_slice, alined_slice_mut};
-use crate::nums::{count_i32};
+use crate::nums::count_i32;
+use crate::vision::{ImageSpanKey, clamp_outside_image_spans, multimodal_common_prefix_len};
 
 use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_SNAPSHOT_BYTES, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4};
+
+/// Exact resident host RAM bytes of `cache` plus a candidate snapshot, deduplicating shared
+/// `Arc<WindowBlock>` allocations so multi-turn conversations aren't evicted prematurely.
+fn prefix_cache_unique_bytes(
+    cache: &[(Arc<PrefixSnapshot>, u64)],
+    extra_non_block_bytes: usize,
+    extra_blocks: &[Arc<WindowBlock>],
+) -> usize {
+    let mut total = extra_non_block_bytes;
+    let mut seen_blocks: HashSet<usize> = HashSet::with_capacity(256);
+    for blk in extra_blocks {
+        if seen_blocks.insert(Arc::as_ptr(blk) as usize) {
+            total = total.saturating_add(blk.approx_bytes);
+        }
+    }
+    for (sn, _) in cache {
+        total = total.saturating_add(sn.non_block_bytes);
+        for blk in &sn.window_blocks {
+            if seen_blocks.insert(Arc::as_ptr(blk) as usize) {
+                total = total.saturating_add(blk.approx_bytes);
+            }
+        }
+    }
+    total
+}
+
+/// Compute the largest valid partial-prefix restore length `<= lcp` satisfying all invariants:
+/// 1. `pos % 2 == 0` (ratio-2 compressor pairs complete, zero live `comp_{kv,sc}_state`),
+/// 2. `pos` never lands strictly inside any image span of either snapshot or target prompt
+///    (even across adjacent odd-boundary images),
+/// 3. Either `[pos - 128 .. pos)` is covered by the snapshot's trailing 256-token ring, OR
+///    `pos <= blk_cov` (covered by `snap.window_blocks`).
+pub(crate) fn compute_partial_prefix_restore_len(
+    lcp: usize,
+    slen: usize,
+    blk_cov: usize,
+    snap_images: &[ImageSpanKey],
+    prompt_images: &[ImageSpanKey],
+) -> usize {
+    let mut pos = lcp;
+    loop {
+        let prev = pos;
+        pos &= !1;
+        pos = clamp_outside_image_spans(pos, snap_images);
+        pos = clamp_outside_image_spans(pos, prompt_images);
+        pos &= !1;
+        let in_tail_ring =
+            pos.saturating_sub(PREFIX_WIN_BLOCK) >= slen.saturating_sub(WINDOW_RING_CAP);
+        if !in_tail_ring && pos > blk_cov {
+            pos = blk_cov;
+        }
+        if pos == prev {
+            return pos;
+        }
+    }
+}
 
 impl Gb300ModelRunner {
     /// Reports whether this runner carries `DSpark-5` speculative-decoding weights.
@@ -191,6 +250,7 @@ impl Gb300ModelRunner {
         &mut self,
         seq_slot: usize,
         prefix_tokens: &[u32],
+        image_keys: &[ImageSpanKey],
         engram_hist: [i64; 3],
         save_mtp: bool,
     ) -> Result<()> {
@@ -198,11 +258,23 @@ impl Gb300ModelRunner {
         if len < 64 || self.is_probe_mode {
             return Ok(());
         }
+        // Never save a snapshot whose boundary slices through the middle of an image span.
+        if clamp_outside_image_spans(len, image_keys) != len {
+            return Ok(());
+        }
+        let snap_images: Vec<ImageSpanKey> = image_keys
+            .iter()
+            .copied()
+            .filter(|s| s.end <= len)
+            .collect();
         self.flush_async_prefill()?;
         let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
         let t_save0 = if prof { Some(Instant::now()) } else { None };
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
-        if self.prefix_cache.iter().any(|(s, _)| s.prefix_tokens.as_slice() == prefix_tokens) {
+        if self.prefix_cache.iter().any(|(s, _)| {
+            s.prefix_tokens.as_slice() == prefix_tokens
+                && s.image_spans.as_slice() == snap_images.as_slice()
+        }) {
             return Ok(());
         }
         // Ensure all asynchronously captured WindowBlocks and GPU ATS KV writes are visible to Grace CPU.
@@ -433,6 +505,7 @@ impl Gb300ModelRunner {
                     v.clone()
                 }
             });
+        let non_block_bytes = approx_bytes;
         for blk in &window_blocks {
             approx_bytes = approx_bytes.saturating_add(blk.approx_bytes);
         }
@@ -440,12 +513,7 @@ impl Gb300ModelRunner {
         self.prefix_cache_clock += 1;
         while !self.prefix_cache.is_empty()
             && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
-                || self
-                    .prefix_cache
-                    .iter()
-                    .map(|(sn, _)| sn.approx_bytes)
-                    .sum::<usize>()
-                    .saturating_add(approx_bytes)
+                || prefix_cache_unique_bytes(&self.prefix_cache, non_block_bytes, &window_blocks)
                     > MAX_PREFIX_SNAPSHOT_BYTES)
         {
             if let Some((lru_idx, _)) = self
@@ -460,10 +528,11 @@ impl Gb300ModelRunner {
                 }
             }
         }
-        if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
+        if prefix_cache_unique_bytes(&[], non_block_bytes, &window_blocks) <= MAX_PREFIX_SNAPSHOT_BYTES {
             self.prefix_cache.push((
                 Arc::new(PrefixSnapshot {
                     prefix_tokens: prefix_tokens.to_vec(),
+                    image_spans: snap_images,
                     engram_hist,
                     window_kv,
                     mtp_window_kv,
@@ -472,6 +541,7 @@ impl Gb300ModelRunner {
                     index_k,
                     comp_kv_state,
                     comp_sc_state,
+                    non_block_bytes,
                     approx_bytes,
                     last_used: self.prefix_cache_clock,
                 }),
@@ -517,12 +587,17 @@ impl Gb300ModelRunner {
     ///
     /// Panics when `seq_slot` leaves `max_num_seqs`, or when the bounce buffer was not allocated for
     /// this runner.
-    pub fn restore_prefix_snapshot(        &mut self,
+    pub fn restore_prefix_snapshot(
+        &mut self,
         seq_slot: usize,
         prompt_tokens: &[u32],
+        image_keys: &[ImageSpanKey],
+        min_restore_len: usize,
     ) -> Result<Option<(usize, [i64; 3], bool)>> {
-        self.reset_slot_prefix_blocks(seq_slot);
         if self.is_probe_mode || self.prefix_cache.is_empty() || prompt_tokens.len() <= 1 {
+            if min_restore_len == 0 {
+                self.reset_slot_prefix_blocks(seq_slot);
+            }
             return Ok(None);
         }
         self.flush_async_prefill()?;
@@ -532,38 +607,38 @@ impl Gb300ModelRunner {
             prompt_tokens.len(),
         );
         let max_strict = prompt_tokens.len() - 1;
+        let min_needed = min_restore_len.max(64);
         let mut best_idx: Option<usize> = None;
         let mut best_len = 0usize;
         let mut best_exact = false;
 
         for (i, (snap, _)) in self.prefix_cache.iter().enumerate() {
             let slen = snap.prefix_tokens.len();
-            let lcp = snap
-                .prefix_tokens
-                .iter()
-                .zip(prompt_tokens.iter())
-                .take(max_strict)
-                .take_while(|(a, b)| a == b)
-                .count();
-            if lcp < 64 {
+            let raw_lcp = multimodal_common_prefix_len(
+                &snap.prefix_tokens,
+                &snap.image_spans,
+                prompt_tokens,
+                image_keys,
+            );
+            let lcp = clamp_outside_image_spans(
+                clamp_outside_image_spans(raw_lcp.min(max_strict), &snap.image_spans),
+                image_keys,
+            );
+            if lcp < min_needed {
                 continue;
             }
             let (cand_len, is_exact) = if lcp == slen {
                 (slen, true)
             } else {
-                // Arbitrary partial prefix must stop on an EVEN position so ratio-2 compressor
-                // pairs `[0 .. cand_len)` are complete and `comp_{kv,sc}_state` has zero live state.
-                let mut even_lcp = lcp & !1;
-                if even_lcp < 64 {
-                    continue;
-                }
-                let in_tail_ring = even_lcp.saturating_sub(PREFIX_WIN_BLOCK)
-                    >= slen.saturating_sub(WINDOW_RING_CAP);
                 let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
-                if !in_tail_ring && even_lcp > blk_cov {
-                    even_lcp = blk_cov;
-                }
-                if even_lcp < 64 {
+                let even_lcp = compute_partial_prefix_restore_len(
+                    lcp,
+                    slen,
+                    blk_cov,
+                    &snap.image_spans,
+                    image_keys,
+                );
+                if even_lcp < min_needed {
                     continue;
                 }
                 (even_lcp, false)
@@ -575,8 +650,13 @@ impl Gb300ModelRunner {
             }
         }
         let Some(idx) = best_idx else {
+            if min_restore_len == 0 {
+                self.reset_slot_prefix_blocks(seq_slot);
+            }
             return Ok(None);
         };
+        // Only reset slot_win_blocks once a strictly improving snapshot is confirmed!
+        self.reset_slot_prefix_blocks(seq_slot);
 
         self.prefix_cache_clock += 1;
         let clock = self.prefix_cache_clock;
@@ -592,6 +672,18 @@ impl Gb300ModelRunner {
             Arc::clone(&entry.0)
         };
         let slen = snap.prefix_tokens.len();
+
+        // Seed `slot_win_blocks[seq_slot]` via zero-copy `Arc::clone` from `snap.window_blocks`
+        // so multi-turn `restore -> prefill -> save` chains retain contiguous 128-token block
+        // history for future partial-prefix reuse!
+        if let Some(slot_blks) = self.slot_win_blocks.get_mut(seq_slot) {
+            let n_full = (best_len / PREFIX_WIN_BLOCK).min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP);
+            if snap.window_blocks.len() >= n_full {
+                slot_blks.extend(snap.window_blocks[..n_full].iter().cloned());
+            } else if snap.window_blocks.len() == MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+                slot_blks.extend(snap.window_blocks.iter().cloned());
+            }
+        }
 
         let hist = if best_exact {
             snap.engram_hist

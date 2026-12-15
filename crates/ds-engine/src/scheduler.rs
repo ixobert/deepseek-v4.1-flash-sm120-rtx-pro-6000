@@ -276,12 +276,14 @@ pub struct RequestStats {
 
 struct PendingJob {
     req: GenerationRequest,
+    image_keys: Vec<crate::vision::ImageSpanKey>,
     tx: flume::Sender<StreamEvent>,
     queued_at: Instant,
 }
 
 struct ActiveSeq {
     req: GenerationRequest,
+    image_keys: Vec<crate::vision::ImageSpanKey>,
     tx: flume::Sender<StreamEvent>,
     kv_blocks: Vec<usize>,
     reserved_decode_blocks: usize,
@@ -300,6 +302,7 @@ struct ActiveSeq {
     prompt_stats_sent: bool,
     scripted_chunks: Option<VecDeque<String>>,
     encoded_images: Vec<crate::vision::EncodedImage>,
+    images_encoded_done: bool,
     constraint: Option<crate::structured::StructuredConstraint>,
 }
 
@@ -574,11 +577,14 @@ impl EngineHandle {
 
                 loop {
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
+                    let kv_cap_blocks = runner.as_ref().map_or(kv.num_blocks(), |r| {
+                        r.kv_vram_capacity_blocks.min(kv.num_blocks()).max(1)
+                    });
                     metrics_thread.update_scheduler_gauges(
                         active.len(),
                         waiting.len(),
                         kv.num_blocks().saturating_sub(kv.free_blocks()),
-                        kv.num_blocks(),
+                        kv_cap_blocks,
                         snaps,
                     );
                     // Drain newly submitted requests without blocking if active work exists.
@@ -661,11 +667,14 @@ impl EngineHandle {
                     );
 
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
+                    let kv_cap_blocks = runner.as_ref().map_or(kv.num_blocks(), |r| {
+                        r.kv_vram_capacity_blocks.min(kv.num_blocks()).max(1)
+                    });
                     metrics_thread.update_scheduler_gauges(
                         active.len(),
                         waiting.len(),
                         kv.num_blocks().saturating_sub(kv.free_blocks()),
-                        kv.num_blocks(),
+                        kv_cap_blocks,
                         snaps,
                     );
 
@@ -690,15 +699,20 @@ impl EngineHandle {
                                     } else {
                                         None
                                     };
-                                    if seq.req.images.is_empty()
-                                        && let Ok(Some((restored_len, hist, dspark_restored))) =
-                                            r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
+                                    if let Ok(Some((restored_len, hist, dspark_restored))) =
+                                        r.restore_prefix_snapshot(
+                                            seq.seq_slot,
+                                            &seq.req.prompt_tokens,
+                                            &seq.image_keys,
+                                            0,
+                                        )
                                     {
                                         seq.prefill_idx = restored_len;
                                         seq.pos = restored_len;
                                         seq.engram_hist = hist;
                                         seq.cached_tokens = restored_len;
                                         slot_dspark_synced[seq.seq_slot] = dspark_restored;
+                                        metrics_thread.add_prompt_tokens(restored_len, restored_len);
                                         if let Some(t0) = trace_pr_t0 {
                                             crate::trace_dump::record_engine_step(&
                                                 crate::trace_dump::StepTraceEvent {
@@ -754,14 +768,22 @@ impl EngineHandle {
                                     // the lane state ever disagrees with the active list.
                                     .map_or(0, |(i, _)| i);
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
-                                if active[p_idx].encoded_images.is_empty()
+                                if !active[p_idx].images_encoded_done
                                     && !active[p_idx].req.images.is_empty()
                                 {
-                                    match r.encode_images(&active[p_idx].req.images) {
-                                        Ok(enc) => active[p_idx].encoded_images = enc,
+                                    let min_pos = active[p_idx].prefill_idx;
+                                    match r.encode_images(&active[p_idx].req.images, min_pos) {
+                                        Ok(enc) => {
+                                            active[p_idx].encoded_images = enc;
+                                            active[p_idx].images_encoded_done = true;
+                                        }
                                         Err(e) => {
                                             let msg = format!("{e:#}");
                                             let seq = active.remove(p_idx);
+                                            kv.release_blocks(&seq.kv_blocks);
+                                            reserved_decode_blocks = reserved_decode_blocks
+                                                .saturating_sub(seq.reserved_decode_blocks);
+                                            free_slots.push_front(seq.seq_slot);
                                             let _ = seq.tx.send(StreamEvent::Error(msg));
                                             continue;
                                         }
@@ -882,6 +904,7 @@ impl EngineHandle {
                                         active[p_idx].prefill_idx = new_pos;
                                         active[p_idx].pos = new_pos;
                                         active[p_idx].engram_hist = new_hist;
+                                        metrics_thread.add_prompt_tokens(k, 0);
                                         if k <= 16 && new_pos.is_multiple_of(128) && new_pos < plen {
                                             let capture_mtp = prefill_block_has_dspark_seed(
                                                 new_pos,
@@ -896,10 +919,7 @@ impl EngineHandle {
                                                 capture_mtp,
                                             );
                                         }
-                                        if target == Some(new_pos)
-                                            && new_pos >= 64
-                                            && active[p_idx].req.images.is_empty()
-                                        {
+                                        if target == Some(new_pos) && new_pos >= 64 {
                                             let snap_len = new_pos;
                                             let save_mtp = slot_dspark_synced[slot_u]
                                                 || active[p_idx].cached_tokens == 0
@@ -913,6 +933,7 @@ impl EngineHandle {
                                             let _ = r.save_prefix_snapshot(
                                                 slot_u,
                                                 &active[p_idx].req.prompt_tokens[..snap_len],
+                                                &active[p_idx].image_keys,
                                                 new_hist,
                                                 save_mtp,
                                             );
@@ -944,17 +965,23 @@ impl EngineHandle {
                                                 if j == p_idx {
                                                     continue;
                                                 }
-                                                let can_upgrade = active[j].req.images.is_empty()
-                                                    && active[j].prefill_idx < snap_len
+                                                let can_upgrade = active[j].prefill_idx < snap_len
                                                     && active[j].req.prompt_tokens.len() > snap_len
-                                                    && active[j].req.prompt_tokens[..snap_len]
-                                                        == active[p_idx].req.prompt_tokens[..snap_len];
+                                                    && crate::vision::multimodal_common_prefix_len(
+                                                        &active[j].req.prompt_tokens,
+                                                        &active[j].image_keys,
+                                                        &active[p_idx].req.prompt_tokens,
+                                                        &active[p_idx].image_keys,
+                                                    ) >= snap_len;
                                                 if can_upgrade {
                                                     let o_slot = active[j].seq_slot;
+                                                    let prev_idx = active[j].prefill_idx;
                                                     if let Ok(Some((rlen, rhist, dspark_ok))) =
                                                         r.restore_prefix_snapshot(
                                                             o_slot,
                                                             &active[j].req.prompt_tokens,
+                                                            &active[j].image_keys,
+                                                            prev_idx + 1,
                                                         )
                                                     {
                                                         active[j].prefill_idx = rlen;
@@ -962,6 +989,8 @@ impl EngineHandle {
                                                         active[j].engram_hist = rhist;
                                                         active[j].cached_tokens = rlen;
                                                         slot_dspark_synced[o_slot] = dspark_ok;
+                                                        let delta = rlen.saturating_sub(prev_idx);
+                                                        metrics_thread.add_prompt_tokens(delta, delta);
                                                     }
                                                 }
                                             }
@@ -1615,6 +1644,7 @@ impl EngineHandle {
             self.core.metrics.record_admission_rejection(&msg);
             anyhow::bail!(msg);
         }
+        let image_keys = crate::vision::image_span_keys(&req.images);
         let (tx, rx) = flume::unbounded();
         self.core
             .submit_tx
@@ -1622,6 +1652,7 @@ impl EngineHandle {
             .ok_or_else(|| anyhow::anyhow!("engine scheduler shut down"))?
             .send(PendingJob {
                 req,
+                image_keys,
                 tx,
                 queued_at: Instant::now(),
             })
@@ -1894,6 +1925,7 @@ fn admit_waiting_sequences(
             last_token: last_tok,
             rng_state: seq_rng,
             req: job.req,
+            image_keys: job.image_keys,
             tx: job.tx,
             kv_blocks: blocks,
             reserved_decode_blocks: decode_blocks_needed,
@@ -1906,6 +1938,7 @@ fn admit_waiting_sequences(
             prompt_stats_sent: false,
             scripted_chunks: scripted,
             encoded_images: Vec::new(),
+            images_encoded_done: false,
             constraint: None,
         });
     }
@@ -2151,10 +2184,6 @@ fn deliver_step_and_retire(
     }
 }
 
-fn longest_common_prefix(a: &[u32], b: &[u32]) -> usize {
-    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
-}
-
 fn highest_pow2_chunk(rem: usize, max_chunk: usize) -> usize {
     let cap = rem.min(max_chunk);
     if cap == 0 {
@@ -2193,23 +2222,43 @@ fn compute_shared_prefix_target(
         if j == seq_idx {
             continue;
         }
-        let lcp = longest_common_prefix(&seq.req.prompt_tokens, &other.req.prompt_tokens)
+        let lcp = crate::vision::clamp_outside_image_spans(
+            crate::vision::multimodal_common_prefix_len(
+                &seq.req.prompt_tokens,
+                &seq.image_keys,
+                &other.req.prompt_tokens,
+                &other.image_keys,
+            )
             .min(plen - 1)
-            .min(other.req.prompt_tokens.len().saturating_sub(1));
+            .min(other.req.prompt_tokens.len().saturating_sub(1)),
+            &seq.image_keys,
+        );
         if lcp >= 64 && lcp > cur && other.prefill_idx < lcp {
             best_shared = Some(best_shared.map_or(lcp, |prev| prev.min(lcp)));
         }
     }
     for job in waiting {
-        let lcp = longest_common_prefix(&seq.req.prompt_tokens, &job.req.prompt_tokens)
+        let lcp = crate::vision::clamp_outside_image_spans(
+            crate::vision::multimodal_common_prefix_len(
+                &seq.req.prompt_tokens,
+                &seq.image_keys,
+                &job.req.prompt_tokens,
+                &job.image_keys,
+            )
             .min(plen - 1)
-            .min(job.req.prompt_tokens.len().saturating_sub(1));
+            .min(job.req.prompt_tokens.len().saturating_sub(1)),
+            &seq.image_keys,
+        );
         if lcp >= 64 && lcp > cur {
             best_shared = Some(best_shared.map_or(lcp, |prev| prev.min(lcp)));
         }
     }
-    let newly_prefilled = (plen - 1).saturating_sub(seq.cached_tokens);
-    best_shared.or_else(|| (seq.cached_tokens == 0 || newly_prefilled >= 256).then_some(plen - 1))
+    let default_target = crate::vision::clamp_outside_image_spans(plen - 1, &seq.image_keys);
+    let newly_prefilled = default_target.saturating_sub(seq.cached_tokens);
+    best_shared.or_else(|| {
+        (default_target >= 64 && default_target > cur && (seq.cached_tokens == 0 || newly_prefilled >= 256))
+            .then_some(default_target)
+    })
 }
 
 #[expect(
@@ -2256,9 +2305,11 @@ fn emit_gb300_tokens_and_retire(
     }
     let mut finished_reason: Option<&'static str> = None;
     let mut generated_any = false;
+    let mut step_generated = 0usize;
     for &next_tok in emitted_tokens {
         seq.last_token = next_tok;
         seq.generated += 1;
+        step_generated += 1;
         generated_any = true;
         let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
         if is_eos {
@@ -2281,6 +2332,7 @@ fn emit_gb300_tokens_and_retire(
             break;
         }
     }
+    metrics.add_generation_tokens(step_generated);
 
     let mut decode_oom = false;
     if generated_any && finished_reason.is_none() {
@@ -2331,7 +2383,7 @@ fn emit_gb300_tokens_and_retire(
         let ds_steps = slot_dspark_steps[done.seq_slot];
         let ds_acc = slot_dspark_accepted[done.seq_slot];
         let ds_draft_tokens = ds_steps * 5;
-        metrics.record_request_finished(&RequestCompletion {
+        metrics.record_request_finished_live(&RequestCompletion {
             prompt_tokens: done.req.prompt_tokens.len(),
             cached_tokens: done.cached_tokens,
             output_tokens: done.generated,
@@ -2523,6 +2575,8 @@ mod tests {
             prompt_stats_sent: false,
             scripted_chunks: None,
             encoded_images: Vec::new(),
+            images_encoded_done: false,
+            image_keys: Vec::new(),
 
             constraint: None,
         }];
@@ -2546,6 +2600,7 @@ mod tests {
                 structured_output: None,
             },
             tx: wait_drop_tx,
+            image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
         waiting.push_back(PendingJob {
@@ -2564,6 +2619,7 @@ mod tests {
                 structured_output: None,
             },
             tx: wait_live_tx,
+            image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
 
@@ -2634,6 +2690,8 @@ mod tests {
                 prompt_stats_sent: false,
                 scripted_chunks: None,
             encoded_images: Vec::new(),
+            images_encoded_done: false,
+            image_keys: Vec::new(),
 
             constraint: None,
             },
@@ -2670,6 +2728,8 @@ mod tests {
                 prompt_stats_sent: false,
                 scripted_chunks: None,
             encoded_images: Vec::new(),
+            images_encoded_done: false,
+            image_keys: Vec::new(),
 
             constraint: None,
             },
@@ -2764,6 +2824,7 @@ mod tests {
                 structured_output: None,
                     },
                     tx,
+                    image_keys: Vec::new(),
                     queued_at: Instant::now(),
                 },
                 rx,
@@ -2918,6 +2979,8 @@ mod tests {
             prompt_stats_sent: false,
             scripted_chunks: None,
             encoded_images: Vec::new(),
+            images_encoded_done: false,
+            image_keys: Vec::new(),
 
             constraint: None,
         }];
@@ -2966,6 +3029,7 @@ mod tests {
                 structured_output: None,
             },
             tx: tx_zero,
+            image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
         waiting.push_back(PendingJob {
@@ -2984,6 +3048,7 @@ mod tests {
                 structured_output: None,
             },
             tx: tx_peer,
+            image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
 
@@ -3040,6 +3105,7 @@ mod tests {
                 structured_output: None,
                     },
                     tx,
+                    image_keys: Vec::new(),
                     queued_at: Instant::now(),
                 },
                 rx,

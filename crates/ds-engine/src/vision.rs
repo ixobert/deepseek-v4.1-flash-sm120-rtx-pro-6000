@@ -1,43 +1,238 @@
-//! Native GB300 SM103 DeepSeek-V4.1 `ViT` + 3x3 Aligner vision encoder.
+//! Native DeepSeek-V4.1 `ViT` + 3x3 Aligner vision encoder.
 //!
-//! All 259 BF16 weights (~0.95 GiB) live in ATS-coherent Grace UVA (`UvaPinnedBuf<u16>`),
-//! costing **0 bytes of GB300 `HBM3e`** when idle and leaving hot-expert residency untouched.
+//! All 259 BF16 weights (~0.95 GiB) and the reusable scratch arena (420 MiB) live in GPU 0
+//! GDDR7 VRAM (`DeviceBuf<u16>`) to avoid PCIe UVA bottlenecks on discrete x86 GPUs. Only the
+//! compact final aligned image embeddings (`aligner_uva`, <=10 MiB) and delimiter vectors live
+//! in portable pinned UVA (`UvaPinnedBuf`) so all TP ranks can inject them at Layer 0.
 
 use std::collections::VecDeque;
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use ds_config::ds41;
-use ds_cuda::{CudaStream, UvaPinnedBuf, check_cuda, ffi};
+use ds_cuda::{CudaStream, DeviceBuf, UvaPinnedBuf, check_cuda, ffi};
 use ds_frontend::PreparedImage;
 use ds_weights::SafetensorsStore;
 
 use crate::alined::alined_slice;
 use crate::nums::{count_i32, size_f32};
 
-struct VisionBlockWeights {
-    norm1: UvaPinnedBuf<u16>,
-    wqkv_w: UvaPinnedBuf<u16>,
-    wqkv_b: UvaPinnedBuf<u16>,
-    wo_w: UvaPinnedBuf<u16>,
-    wo_b: UvaPinnedBuf<u16>,
-    norm2: UvaPinnedBuf<u16>,
-    mlp_w1: UvaPinnedBuf<u16>,
-    mlp_w2: UvaPinnedBuf<u16>,
+const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 2048;
+const DEFAULT_VISION_CACHE_MAX_MIB: usize = 20 * 1024; // 20 GiB pinned-UVA budget
+
+/// Compact content-addressed image span key stored in `PrefixSnapshot` and `ActiveSeq`
+/// so multimodal prefix-cache matching is O(num_images) and 100% collision-free across images.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageSpanKey {
+    /// Inclusive prompt token start of the image span (`IMAGE_START`).
+    pub start: usize,
+    /// Exclusive prompt token end of the image span (`start + types.len()`).
+    pub end: usize,
+    /// Deterministic 128-bit content hash of `(n_vit_h, n_vit_w, n_llm_h, n_llm_w, patches, types, img_idxs)`.
+    pub hash: [u64; 2],
 }
 
-/// Reusable Grace-UVA bump arena for transient `ViT` + Aligner activations (0 bytes `HBM3e`, 0 per-image cudaMalloc!).
+/// Deterministic 128-bit content hash over a `PreparedImage`'s geometry, patches, and span layout.
+#[must_use]
+pub fn image_content_hash(img: &PreparedImage) -> [u64; 2] {
+    #[inline]
+    fn mix64(mut x: u64) -> u64 {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    }
+    let mut h0: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut h1: u64 = 0x8422_2325_cbf2_9ce4;
+    let mut feed = |v: u64| {
+        h0 = (h0 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        h1 = mix64(h1.rotate_left(17) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    };
+    feed(img.n_vit_h as u64);
+    feed(img.n_vit_w as u64);
+    feed(img.n_llm_h as u64);
+    feed(img.n_llm_w as u64);
+    feed(img.patches_bf16.len() as u64);
+    feed(img.types.len() as u64);
+    feed(img.img_idxs.len() as u64);
+    for chunk in img.patches_bf16.chunks(4) {
+        let mut word = 0u64;
+        for (i, &u) in chunk.iter().enumerate() {
+            word |= u64::from(u) << (i * 16);
+        }
+        feed(word);
+    }
+    for chunk in img.types.chunks(8) {
+        let mut word = 0u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (i * 8);
+        }
+        feed(word);
+    }
+    for chunk in img.img_idxs.chunks(2) {
+        let lo = u64::from(chunk[0].cast_unsigned());
+        let hi = chunk.get(1).map_or(0u64, |v| u64::from(v.cast_unsigned()));
+        feed(lo | (hi << 32));
+    }
+    [mix64(h0), mix64(h1 ^ h0.rotate_left(29))]
+}
+
+/// Precompute sorted `ImageSpanKey`s for all images in a prompt.
+#[must_use]
+pub fn image_span_keys(images: &[PreparedImage]) -> Vec<ImageSpanKey> {
+    let mut keys: Vec<ImageSpanKey> = images
+        .iter()
+        .map(|img| ImageSpanKey {
+            start: img.start,
+            end: img.start.saturating_add(img.types.len()),
+            hash: image_content_hash(img),
+        })
+        .collect();
+    keys.sort_unstable_by_key(|k| (k.start, k.end));
+    keys
+}
+
+/// Clamp `pos` so it never falls strictly inside any image span (`span.start < pos < span.end`).
+#[must_use]
+pub fn clamp_outside_image_spans(mut pos: usize, imgs: &[ImageSpanKey]) -> usize {
+    for span in imgs {
+        if span.start < pos && pos < span.end {
+            pos = span.start;
+        }
+    }
+    pos
+}
+
+/// Longest bit-exact common prefix length across two prompts that may contain interleaved images.
+///
+/// Guarantees:
+/// - Every token in `[0..lcp)` is identical.
+/// - Every image span overlapping `[0..lcp)` has identical `(start, end, 128-bit content hash)`
+///   in both prompts and ends at or before `lcp` (never slicing inside an image span).
+/// - Any mismatched image clamps the common prefix strictly to `<= first_mismatch.start`.
+#[must_use]
+pub fn multimodal_common_prefix_len(
+    toks_a: &[u32],
+    imgs_a: &[ImageSpanKey],
+    toks_b: &[u32],
+    imgs_b: &[ImageSpanKey],
+) -> usize {
+    let mut lcp = toks_a
+        .iter()
+        .zip(toks_b.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if imgs_a.is_empty() && imgs_b.is_empty() {
+        return lcp;
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    loop {
+        let a_opt = imgs_a.get(ia).filter(|s| s.start < lcp);
+        let b_opt = imgs_b.get(ib).filter(|s| s.start < lcp);
+        match (a_opt, b_opt) {
+            (None, None) => break,
+            (Some(a), None) => {
+                lcp = lcp.min(a.start);
+                break;
+            }
+            (None, Some(b)) => {
+                lcp = lcp.min(b.start);
+                break;
+            }
+            (Some(a), Some(b)) => {
+                if a == b && a.end <= lcp {
+                    ia += 1;
+                    ib += 1;
+                } else {
+                    lcp = lcp.min(a.start.min(b.start));
+                    break;
+                }
+            }
+        }
+    }
+    clamp_outside_image_spans(clamp_outside_image_spans(lcp, imgs_a), imgs_b)
+}
+
+struct VisionLruCache {
+    entries: VecDeque<([u64; 2], Arc<EncodedImageData>, usize)>,
+    total_bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl VisionLruCache {
+    fn new() -> Self {
+        let max_entries = std::env::var("DS_VISION_CACHE_MAX_ENTRIES")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_VISION_CACHE_MAX_ENTRIES);
+        let max_mib = std::env::var("DS_VISION_CACHE_MAX_MIB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_VISION_CACHE_MAX_MIB);
+        Self {
+            entries: VecDeque::with_capacity(max_entries.min(2048)),
+            total_bytes: 0,
+            max_entries,
+            max_bytes: max_mib.saturating_mul(1024 * 1024),
+        }
+    }
+
+    fn get(&mut self, key: [u64; 2]) -> Option<Arc<EncodedImageData>> {
+        let pos = self.entries.iter().position(|(k, _, _)| *k == key)?;
+        let (k, data, bytes) = self.entries.remove(pos)?;
+        let out = Arc::clone(&data);
+        self.entries.push_back((k, data, bytes));
+        Some(out)
+    }
+
+    fn insert(&mut self, key: [u64; 2], data: Arc<EncodedImageData>, bytes: usize) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key)
+            && let Some((_, _, old_bytes)) = self.entries.remove(pos)
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || self.total_bytes.saturating_add(bytes) > self.max_bytes)
+        {
+            if let Some((_, _, old_bytes)) = self.entries.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            }
+        }
+        if bytes <= self.max_bytes {
+            self.total_bytes = self.total_bytes.saturating_add(bytes);
+            self.entries.push_back((key, data, bytes));
+        }
+    }
+}
+
+struct VisionBlockWeights {
+    norm1: DeviceBuf<u16>,
+    wqkv_w: DeviceBuf<u16>,
+    wqkv_b: DeviceBuf<u16>,
+    wo_w: DeviceBuf<u16>,
+    wo_b: DeviceBuf<u16>,
+    norm2: DeviceBuf<u16>,
+    mlp_w1: DeviceBuf<u16>,
+    mlp_w2: DeviceBuf<u16>,
+}
+
+/// Reusable GDDR7 device bump arena for transient `ViT` + Aligner activations (0 per-image cudaMalloc!).
 struct VisionScratchArena {
-    slab: UvaPinnedBuf<u16>,
+    slab: DeviceBuf<u16>,
     cursor: usize,
 }
 
 impl VisionScratchArena {
-    /// 400 MiB Grace UVA slab covers max 1024-token images (~9216 `ViT` patches, ~366 MiB peak) with zero HBM cost.
+    /// 420 MiB GDDR7 slab covers max 1024-token images (~9216 `ViT` patches, ~376 MiB peak including aligner output).
     fn alloc() -> Result<Self> {
         Ok(Self {
-            slab: UvaPinnedBuf::<u16>::alloc(200 * 1024 * 1024)?, // 400 MiB
+            slab: DeviceBuf::<u16>::alloc(210 * 1024 * 1024)?, // 420 MiB
             cursor: 0,
         })
     }
@@ -56,48 +251,50 @@ impl VisionScratchArena {
             "VisionScratchArena overflow: need {end} u16s > {}",
             self.slab.len()
         );
-        // SAFETY: the block touches only buffers whose residency this function owns.
+        // SAFETY: the block touches only device buffers whose residency this function owns.
         let ptr = unsafe { self.slab.as_mut_ptr().add(self.cursor) };
         self.cursor = end;
         Ok(ptr)
     }
 }
 
-/// Grace-UVA-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
+/// GDDR7-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
 pub struct VisionState {
     /// Patch-embed projection `[1024, 588]` BF16.
-    patch_w: UvaPinnedBuf<u16>,
+    patch_w: DeviceBuf<u16>,
     /// Patch-embed bias `[1024]` BF16.
-    patch_b: UvaPinnedBuf<u16>,
+    patch_b: DeviceBuf<u16>,
     /// The 32 `ViT` blocks weights, in layer order.
     blocks: Vec<VisionBlockWeights>,
     /// Final `ViT` RMS norm weight `[1024]` BF16.
-    norm: UvaPinnedBuf<u16>,
+    norm: DeviceBuf<u16>,
     /// Aligner stage-1 projection `[9216, 5120]` BF16.
-    aligner_w1_w: UvaPinnedBuf<u16>,
+    aligner_w1_w: DeviceBuf<u16>,
     /// Aligner stage-1 bias `[5120]` BF16.
-    aligner_w1_b: UvaPinnedBuf<u16>,
+    aligner_w1_b: DeviceBuf<u16>,
     /// Aligner stage-2 projection `[5120, 5120]` BF16.
-    aligner_w2_w: UvaPinnedBuf<u16>,
+    aligner_w2_w: DeviceBuf<u16>,
     /// Aligner stage-2 bias `[5120]` BF16.
-    aligner_w2_b: UvaPinnedBuf<u16>,
-    /// `[5120]` BF16 embedding written at an image's first span token.
+    aligner_w2_b: DeviceBuf<u16>,
+    /// `[5120]` BF16 embedding written at an image's first span token (portable pinned UVA for all TP ranks).
     pub image_start: Arc<UvaPinnedBuf<u16>>,
-    /// `[5120]` BF16 embedding written at an image's last span token.
+    /// `[5120]` BF16 embedding written at an image's last span token (portable pinned UVA for all TP ranks).
     pub image_end: Arc<UvaPinnedBuf<u16>>,
-    /// `[5120]` BF16 embedding written at each image newline row.
+    /// `[5120]` BF16 embedding written at each image newline row (portable pinned UVA for all TP ranks).
     pub image_newline: Arc<UvaPinnedBuf<u16>>,
-    /// Reusable bump arena for the transient `ViT` and Aligner buffers (Grace UVA, 0 HBM).
+    /// Reusable bump arena for the transient `ViT` and Aligner buffers in GPU 0 GDDR7.
     arena: parking_lot::Mutex<VisionScratchArena>,
-    /// Bounded 16-entry LRU cache of encoded image embeddings in Grace UVA (0ms hit on multi-turn!).
-    cache: parking_lot::Mutex<VecDeque<(u64, Arc<EncodedImageData>)>>,
+    /// Bounded LRU cache of encoded image embeddings in portable pinned UVA (default 2048 entries / 20 GiB).
+    cache: parking_lot::Mutex<VisionLruCache>,
 }
 
 impl std::fmt::Debug for VisionState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let c = self.cache.lock();
         f.debug_struct("VisionState")
             .field("blocks", &self.blocks.len())
-            .field("cached_images", &self.cache.lock().len())
+            .field("cached_images", &c.entries.len())
+            .field("cached_mib", &(c.total_bytes / (1024 * 1024)))
             .finish_non_exhaustive()
     }
 }
@@ -130,14 +327,6 @@ pub struct EncodedImage {
     pub data: Arc<EncodedImageData>,
 }
 
-fn hash_prepared_image(img: &PreparedImage) -> u64 {
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    img.n_vit_h.hash(&mut h);
-    img.n_vit_w.hash(&mut h);
-    img.patches_bf16.hash(&mut h);
-    h.finish()
-}
-
 fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u16>> {
     let raw = store
         .tensor_bytes(name)
@@ -155,38 +344,56 @@ fn load_bf16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u1
     UvaPinnedBuf::from_slice(bf16_sl)
 }
 
+fn load_bf16_device(
+    store: &SafetensorsStore,
+    name: &str,
+    stream: &CudaStream,
+) -> Result<DeviceBuf<u16>> {
+    let raw = store
+        .tensor_bytes(name)
+        .with_context(|| format!("missing vision tensor {name}"))?;
+    ensure!(
+        raw.len().is_multiple_of(2),
+        "odd byte count for the BF16 vision tensor {name}"
+    );
+    let bf16_sl: &[u16] = alined_slice(raw).with_context(|| format!("vision tensor {name}"))?;
+    DeviceBuf::from_slice(bf16_sl, stream)
+}
+
 impl VisionState {
-    /// Load all 259 BF16 vision + aligner + delimiter tensors into Grace UVA (0 bytes `HBM3e`).
+    /// Load all 259 BF16 vision + aligner tensors into GPU 0 GDDR7 (~0.95 GiB) and delimiter
+    /// embeddings into portable pinned UVA so all TP ranks can inject them at Layer 0.
     ///
     /// # Errors
     ///
-    /// Returns the checkpoint's missing/partial vision tensors and any Grace-UVA allocation
+    /// Returns the checkpoint's missing/partial vision tensors and any device or UVA allocation
     /// failure; a checkpoint without vision leaves the state `None` instead of erroring.
-    pub fn load(store: &SafetensorsStore) -> Result<Option<Self>> {
+    pub fn load(store: &SafetensorsStore, stream: &CudaStream) -> Result<Option<Self>> {
         if store.tensor_bytes("vision.patch_embed.proj.weight").is_err() {
             return Ok(None);
         }
-        let patch_w = load_bf16_uva(store, "vision.patch_embed.proj.weight")?;
-        let patch_b = load_bf16_uva(store, "vision.patch_embed.proj.bias")?;
+        let patch_w = load_bf16_device(store, "vision.patch_embed.proj.weight", stream)?;
+        let patch_b = load_bf16_device(store, "vision.patch_embed.proj.bias", stream)?;
         let mut blocks = Vec::with_capacity(ds41::VISION_NUM_LAYERS);
         for i in 0..ds41::VISION_NUM_LAYERS {
             let p = format!("vision.blocks.{i}");
             blocks.push(VisionBlockWeights {
-                norm1: load_bf16_uva(store, &format!("{p}.norm1.weight"))?,
-                wqkv_w: load_bf16_uva(store, &format!("{p}.attn.wqkv.weight"))?,
-                wqkv_b: load_bf16_uva(store, &format!("{p}.attn.wqkv.bias"))?,
-                wo_w: load_bf16_uva(store, &format!("{p}.attn.wo.weight"))?,
-                wo_b: load_bf16_uva(store, &format!("{p}.attn.wo.bias"))?,
-                norm2: load_bf16_uva(store, &format!("{p}.norm2.weight"))?,
-                mlp_w1: load_bf16_uva(store, &format!("{p}.mlp.w1.weight"))?,
-                mlp_w2: load_bf16_uva(store, &format!("{p}.mlp.w2.weight"))?,
+                norm1: load_bf16_device(store, &format!("{p}.norm1.weight"), stream)?,
+                wqkv_w: load_bf16_device(store, &format!("{p}.attn.wqkv.weight"), stream)?,
+                wqkv_b: load_bf16_device(store, &format!("{p}.attn.wqkv.bias"), stream)?,
+                wo_w: load_bf16_device(store, &format!("{p}.attn.wo.weight"), stream)?,
+                wo_b: load_bf16_device(store, &format!("{p}.attn.wo.bias"), stream)?,
+                norm2: load_bf16_device(store, &format!("{p}.norm2.weight"), stream)?,
+                mlp_w1: load_bf16_device(store, &format!("{p}.mlp.w1.weight"), stream)?,
+                mlp_w2: load_bf16_device(store, &format!("{p}.mlp.w2.weight"), stream)?,
             });
         }
-        let norm = load_bf16_uva(store, "vision.norm.weight")?;
-        let aligner_w1_w = load_bf16_uva(store, "aligner.w1.weight")?;
-        let aligner_w1_b = load_bf16_uva(store, "aligner.w1.bias")?;
-        let aligner_w2_w = load_bf16_uva(store, "aligner.w2.weight")?;
-        let aligner_w2_b = load_bf16_uva(store, "aligner.w2.bias")?;
+        let norm = load_bf16_device(store, "vision.norm.weight", stream)?;
+        let aligner_w1_w = load_bf16_device(store, "aligner.w1.weight", stream)?;
+        let aligner_w1_b = load_bf16_device(store, "aligner.w1.bias", stream)?;
+        let aligner_w2_w = load_bf16_device(store, "aligner.w2.weight", stream)?;
+        let aligner_w2_b = load_bf16_device(store, "aligner.w2.bias", stream)?;
+        stream.sync()?;
         let image_start = Arc::new(load_bf16_uva(store, "image_start")?);
         let image_end = Arc::new(load_bf16_uva(store, "image_end")?);
         let image_newline = Arc::new(load_bf16_uva(store, "image_newline")?);
@@ -204,7 +411,7 @@ impl VisionState {
             image_end,
             image_newline,
             arena: parking_lot::Mutex::new(VisionScratchArena::alloc()?),
-            cache: parking_lot::Mutex::new(VecDeque::with_capacity(16)),
+            cache: parking_lot::Mutex::new(VisionLruCache::new()),
         }))
     }
 
@@ -229,19 +436,12 @@ impl VisionState {
         reason = "one linear SM103 ViT+aligner kernel pipeline whose only state is the image and the arena cursor"
     )]
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
-        let key = hash_prepared_image(img);
-        {
-            let mut cache = self.cache.lock();
-            if let Some(pos) = cache.iter().position(|(k, _)| *k == key)
-                && let Some((k, data)) = cache.remove(pos)
-            {
-                let out = EncodedImage {
-                    start: img.start,
-                    data: Arc::clone(&data),
-                };
-                cache.push_back((k, data));
-                return Ok(out);
-            }
+        let key = image_content_hash(img);
+        if let Some(data) = self.cache.lock().get(key) {
+            return Ok(EncodedImage {
+                start: img.start,
+                data,
+            });
         }
         let n_h = img.n_vit_h;
         let n_w = img.n_vit_w;
@@ -254,18 +454,27 @@ impl VisionState {
         let n_llm = img.n_llm_h * img.n_llm_w;
         let s = stream.raw();
 
-        // O(1) bump-allocate all transient ViT + Aligner buffers from reusable Grace-UVA VisionScratchArena
-        // (0 bytes GB300 HBM3e, 0 per-image cudaMalloc/cudaFree!).
+        // O(1) bump-allocate all transient ViT + Aligner buffers from reusable GPU 0 GDDR7
+        // VisionScratchArena (0 per-image cudaMalloc/cudaFree, 0 PCIe UVA traffic inside ViT!).
         let mut arena = self.arena.lock();
         arena.reset();
         let patches_ptr = arena.bump(img.patches_bf16.len())?;
-        // SAFETY: the block touches only buffers whose residency this function owns.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                img.patches_bf16.as_ptr(),
-                patches_ptr,
-                img.patches_bf16.len(),
-            );
+        let patch_bytes = std::mem::size_of_val(img.patches_bf16.as_slice());
+        if patch_bytes > 0 {
+            check_cuda(
+                // SAFETY: `patches_ptr` is a valid device slice of `patch_bytes` inside `arena`,
+                // `img.patches_bf16` stays alive past `stream.sync()` below, and the copy is
+                // ordered on `s` before `vision_patch_embed`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        patches_ptr.cast(),
+                        img.patches_bf16.as_ptr().cast(),
+                        patch_bytes,
+                        s,
+                    )
+                },
+                "vision_patches_h2d",
+            )?;
         }
         let x_ptr = arena.bump(n * d)?;
         let norm_ptr = arena.bump(n * d)?;
@@ -554,6 +763,7 @@ impl VisionState {
         // 4. 3x3 Aligner: unfold [n_h, n_w, 1024] -> [n_llm, 9216] -> w1 + bias -> GELU -> w2 + bias -> [n_llm, 5120]
         let unfold_ptr = arena.bump(n_llm * ds41::VISION_ALIGNER_IN_DIM)?;
         let align1_ptr = arena.bump(n_llm * llm_d)?;
+        let align2_ptr = arena.bump(n_llm * llm_d)?;
         let mut aligner_uva = UvaPinnedBuf::<u16>::alloc(n_llm * llm_d)?;
 
         check_cuda(
@@ -619,14 +829,13 @@ impl VisionState {
             "vision_aligner_gelu",
         )?;
         check_cuda(
-            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
-            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-            // launch on `s` orders it before the kernel that reads the output.
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the GPU 0 GDDR7
+            // vision arena or device weight buffer owned by this `VisionState` for the whole image.
             unsafe {
                 ffi::ds_cublaslt_bf16_gemm_bf16(
                     align1_ptr,
                     self.aligner_w2_w.as_ptr(),
-                    aligner_uva.as_mut_ptr(),
+                    align2_ptr,
                     count_i32(n_llm),
                     count_i32(llm_d),
                     count_i32(llm_d),
@@ -636,12 +845,11 @@ impl VisionState {
             "vision_aligner_w2",
         )?;
         check_cuda(
-            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
-            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-            // launch on `s` orders it before the kernel that reads the output.
+            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the GPU 0 GDDR7
+            // vision arena or device weight buffer owned by this `VisionState` for the whole image.
             unsafe {
                 ffi::ds_vision_add_bias_bf16(
-                    aligner_uva.as_mut_ptr(),
+                    align2_ptr,
                     self.aligner_w2_b.as_ptr(),
                     count_i32(n_llm),
                     count_i32(llm_d),
@@ -650,6 +858,23 @@ impl VisionState {
             },
             "vision_aligner_w2_bias",
         )?;
+        let out_bytes = n_llm * llm_d * std::mem::size_of::<u16>();
+        if out_bytes > 0 {
+            check_cuda(
+                // SAFETY: `aligner_uva` is pinned host memory of `out_bytes`, `align2_ptr` is a
+                // valid GDDR7 slice of `out_bytes`, and `stream.sync()` completes before dropping
+                // `arena` or exposing `aligner_uva`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        aligner_uva.as_mut_ptr().cast(),
+                        align2_ptr.cast(),
+                        out_bytes,
+                        s,
+                    )
+                },
+                "vision_aligner_d2h",
+            )?;
+        }
         stream.sync()?;
         drop(arena);
 
@@ -659,6 +884,9 @@ impl VisionState {
         let mut img_idxs_uva = UvaPinnedBuf::<i32>::alloc(span_len)?;
         img_idxs_uva.as_mut_slice().copy_from_slice(&img.img_idxs);
 
+        let entry_bytes = out_bytes
+            .saturating_add(span_len)
+            .saturating_add(span_len.saturating_mul(std::mem::size_of::<i32>()));
         let data = Arc::new(EncodedImageData {
             span_len,
             aligner_uva,
@@ -668,13 +896,7 @@ impl VisionState {
             image_end: Arc::clone(&self.image_end),
             image_newline: Arc::clone(&self.image_newline),
         });
-        {
-            let mut cache = self.cache.lock();
-            if cache.len() >= 16 {
-                cache.pop_front();
-            }
-            cache.push_back((key, Arc::clone(&data)));
-        }
+        self.cache.lock().insert(key, Arc::clone(&data), entry_bytes);
 
         Ok(EncodedImage {
             start: img.start,
@@ -856,5 +1078,42 @@ mod tests {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn multimodal_prefix_len_handles_interleaved_and_mismatched_images() {
+        use super::{ImageSpanKey, clamp_outside_image_spans, multimodal_common_prefix_len};
+
+        let toks: Vec<u32> = (0..500).collect();
+        let img_a = ImageSpanKey { start: 100, end: 150, hash: [1, 2] };
+        let img_b = ImageSpanKey { start: 100, end: 150, hash: [9, 9] };
+        let img_c = ImageSpanKey { start: 250, end: 320, hash: [3, 4] };
+        let img_d = ImageSpanKey { start: 250, end: 320, hash: [5, 6] };
+
+        // 1. Identical tokens + different image at [100..150] -> must stop at 100
+        assert_eq!(multimodal_common_prefix_len(&toks, &[img_a], &toks, &[img_b]), 100);
+        // 2. Identical text + identical img_a + identical text + different img_c vs img_d -> stops at 250
+        assert_eq!(
+            multimodal_common_prefix_len(&toks, &[img_a, img_c], &toks, &[img_a, img_d]),
+            250
+        );
+        // 3. Identical text + both images identical -> full 500
+        assert_eq!(
+            multimodal_common_prefix_len(&toks, &[img_a, img_c], &toks, &[img_a, img_c]),
+            500
+        );
+        // 4. Text diverges inside img_c at token 280 -> must clamp back to 250 (never mid-image!)
+        let mut toks2 = toks.clone();
+        toks2[280] = 9999;
+        assert_eq!(
+            multimodal_common_prefix_len(&toks, &[img_a, img_c], &toks2, &[img_a, img_c]),
+            250
+        );
+        // 5. One prompt has image at 100, other is text-only -> stops at 100
+        assert_eq!(multimodal_common_prefix_len(&toks, &[img_a], &toks, &[]), 100);
+        // 6. Clamping outside image spans
+        assert_eq!(clamp_outside_image_spans(120, &[img_a, img_c]), 100);
+        assert_eq!(clamp_outside_image_spans(150, &[img_a, img_c]), 150);
+        assert_eq!(clamp_outside_image_spans(319, &[img_a, img_c]), 250);
     }
 }
