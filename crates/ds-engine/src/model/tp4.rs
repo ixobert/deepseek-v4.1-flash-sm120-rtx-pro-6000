@@ -86,6 +86,10 @@ pub(super) enum TpCmd {
         start_pos: i32,
         first_tok: u32,
     },
+    DsparkDraftBatchGreedy {
+        items: Vec<(i32, i32, u32)>,
+        k_steps: usize,
+    },
     DsparkDraftKProb {
         seq_slot: i32,
         start_pos: i32,
@@ -307,6 +311,9 @@ impl TpFollowers {
                                 start_pos,
                                 first_tok,
                             } => runner.dspark_draft_5(seq_slot, start_pos, first_tok).map(|_| ()),
+                            TpCmd::DsparkDraftBatchGreedy { items, k_steps } => runner
+                                .dspark_draft_batch_greedy(&items, k_steps)
+                                .map(|_| ()),
                             TpCmd::DsparkDraftKProb {
                                 seq_slot,
                                 start_pos,

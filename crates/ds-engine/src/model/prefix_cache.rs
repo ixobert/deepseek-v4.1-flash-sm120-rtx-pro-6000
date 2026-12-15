@@ -846,11 +846,18 @@ impl Gb300ModelRunner {
 
         // Queue remaining CUDA graphs & prefill strip cuBLASLt shapes for post-boot idle warming!
         self.idle_warmup_queue.clear();
-        if self.dspark.is_some() {
+        if let Some(ref dsp) = self.dspark {
             for &sb in &[2usize, 3, 4, 5, 8, 16] {
                 if sb <= max_b {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DsparkSeed(sb));
+                }
+            }
+            let max_ds = dsp.max_draft_streams;
+            for &(nb, ks) in &[(2usize, 5usize), (2, 3), (2, 2), (3, 4), (3, 2), (3, 1)] {
+                if nb <= max_ds {
+                    self.idle_warmup_queue
+                        .push_back(IdleWarmupTask::DsparkBatchDraft(nb, ks));
                 }
             }
         }
@@ -936,6 +943,10 @@ impl Gb300ModelRunner {
         self.in_warmup = true;
         let res: Result<()> = match task {
             IdleWarmupTask::DsparkSeed(sb) => self.dspark_seed_kv(0, 0, sb),
+            IdleWarmupTask::DsparkBatchDraft(nb, ks) => {
+                let items = vec![(0i32, 0i32, ds41::BOS_TOKEN_ID); nb];
+                self.dspark_draft_batch_greedy(&items, ks).map(|_| ())
+            }
             IdleWarmupTask::DecodeGraph(wb) => {
                 if self.real_graphs.contains_key(&wb) {
                     Ok(())

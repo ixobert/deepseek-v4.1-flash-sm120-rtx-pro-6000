@@ -1457,6 +1457,10 @@ pub struct DsparkState {
     pub d_reject_count: UvaPinnedBuf<u32>,
     /// Greedy draft graph, lauched to propose the normal-path token.
     pub draft_graph: Option<CudaGraphExec>,
+    /// Batched greedy draft graphs keyed by `(nb_streams, k_steps)` for `C=2..6` multi-stream drafting!
+    pub draft_batch_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    /// Maximum streams per single batched DSpark launch (`(max_batch / 5).clamp(1, 3)`).
+    pub max_draft_streams: usize,
     /// Exact non-greedy draft graph, lauched to propose one token.
     pub draft_prob_graph: Option<CudaGraphExec>,
     /// Exact non-greedy draft graph for `k = 3` candidated tokens.
@@ -1773,6 +1777,7 @@ struct PrefixSnapshot {
     comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     approx_bytes: usize,
+    #[allow(dead_code)]
     last_used: u64,
 }
 
@@ -1838,6 +1843,7 @@ pub(crate) fn prefill_block_has_dspark_seed(
 #[derive(Debug, Clone, Copy)]
 enum IdleWarmupTask {
     DsparkSeed(usize),
+    DsparkBatchDraft(usize, usize),
     DecodeGraph(usize),
     PrefillSmallGraph(usize),
     PrefillLargeStrip(usize),
@@ -1946,7 +1952,7 @@ pub struct Gb300ModelRunner {
     /// True on TP follower ranks (`rank > 0`): rank 0 populates `engram_emb_uva` and `d_engram_ready`.
     engram_external_feeder: bool,
     /// Persistent follower worker pool (`ranks 1..world_size`) when running multi-GPU TP=4 + EP=4.
-    pub(super) tp_followers: Option<tp4::TpFollowers>,
+    tp_followers: Option<tp4::TpFollowers>,
     /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
     /// `ViT` + Aligner encoder weights, absent for a text-only checkpoint.
@@ -2785,7 +2791,9 @@ impl DsparkState {
                 .collect();
             DeviceBuf::from_slice(&norms, stream)?
         };
-        let d_base_v0 = DeviceBuf::<u32>::alloc(ds41::DSPARK_BLOCK_SIZE)?;
+        let max_draft_streams = (max_batch / ds41::DSPARK_BLOCK_SIZE).clamp(1, 3);
+        let max_draft_b = max_draft_streams * ds41::DSPARK_BLOCK_SIZE;
+        let d_base_v0 = DeviceBuf::<u32>::alloc(max_draft_b)?;
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
@@ -3015,17 +3023,17 @@ impl DsparkState {
             main_x: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,
             main_kv_raw: DeviceBuf::alloc(max_batch * ds41::HEAD_DIM)?,
             window_kv,
-            self_kv: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::HEAD_DIM)?,
+            self_kv: DeviceBuf::alloc(max_draft_b * ds41::HEAD_DIM)?,
             d_seed_pos: UvaPinnedBuf::alloc(max_batch)?,
             d_seed_slots: UvaPinnedBuf::alloc(max_batch)?,
-            d_draft_tids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_draft_pos: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_draft_slots: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_start_pos: UvaPinnedBuf::alloc(1)?,
+            d_draft_tids: UvaPinnedBuf::alloc(max_draft_b)?,
+            d_draft_pos: UvaPinnedBuf::alloc(max_draft_b)?,
+            d_draft_slots: UvaPinnedBuf::alloc(max_draft_b)?,
+            d_start_pos: UvaPinnedBuf::alloc(max_draft_streams)?,
             d_topk_idxs: DeviceBuf::alloc(
-                ds41::DSPARK_BLOCK_SIZE * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
+                max_draft_b * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
             )?,
-            d_out_ids: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE + 1)?,
+            d_out_ids: UvaPinnedBuf::alloc((ds41::DSPARK_BLOCK_SIZE + 1) * max_draft_streams)?,
             draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
             draft_logits_batch: DeviceBuf::alloc(12 * ds41::VOCAB_SIZE)?,
             d_batch_draft_ids: UvaPinnedBuf::alloc(12)?,
@@ -3036,6 +3044,8 @@ impl DsparkState {
             d_reject_tokens: UvaPinnedBuf::alloc(6 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
             d_reject_count: UvaPinnedBuf::alloc(6)?,
             draft_graph: None,
+            draft_batch_graphs: HashMap::new(),
+            max_draft_streams,
             draft_prob_graph: None,
             draft_prob_graph_k3: None,
             draft_prob_graph_k2: None,

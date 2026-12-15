@@ -1242,6 +1242,22 @@ int ds_p2p_allgather_logits_f32(
     int local_vocab,
     ds_stream_t stream);
 
+int ds_p2p_allreduce_f32_via_bf16(
+    int rank,
+    const float* in_f32,
+    float* out_f32,
+    int n_elems,
+    ds_stream_t stream);
+
+int ds_build_dspark_topk_idxs_batch(
+    const int32_t* start_pos_arr,
+    int32_t* topk_idxs,
+    int window_size,
+    int ring_cap,
+    int block_size,
+    int nb,
+    ds_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

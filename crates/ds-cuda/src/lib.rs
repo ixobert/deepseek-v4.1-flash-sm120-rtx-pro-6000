@@ -1531,6 +1531,24 @@ pub mod ffi {
             local_vocab: i32,
             stream: DsStream,
         ) -> i32;
+        /// Two-Shot P2P FP32 AllReduce using BF16 wire compression (2x faster prefill FFN AllReduce).
+        pub fn ds_p2p_allreduce_f32_via_bf16(
+            rank: i32,
+            in_f32: *const f32,
+            out_f32: *mut f32,
+            n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Builds per-stream sliding-window + `self_kv` top-k indices for batched DSpark drafting (`nb` streams x `block_size`).
+        pub fn ds_build_dspark_topk_idxs_batch(
+            start_pos_arr: *const i32,
+            topk_idxs: *mut i32,
+            window_size: i32,
+            ring_cap: i32,
+            block_size: i32,
+            nb: i32,
+            stream: DsStream,
+        ) -> i32;
     }
 }
 

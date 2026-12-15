@@ -118,16 +118,23 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Record the complete B=5 DSpark-5 draft graph (3 MTP layers + LM head + `k_steps` Markov steps).
+    /// Record the complete B=`nb*5` DSpark draft graph (3 MTP layers + LM head + `k_steps` Markov steps).
     #[expect(
         clippy::too_many_lines,
-        reason = "one CUDA graph capture of the whole B=5 draft: 3 MTP layers, LM head and the Markov steps in launch order"
+        reason = "one CUDA graph capture of the whole draft: 3 MTP layers, LM head and the Markov steps in launch order"
     )]
-    fn record_dspark_draft(&self, math: DsparkDraftMath, k_steps: usize, stream: &CudaStream) -> Result<()> {
+    fn record_dspark_draft(
+        &self,
+        math: DsparkDraftMath,
+        nb: usize,
+        k_steps: usize,
+        stream: &CudaStream,
+    ) -> Result<()> {
         let Some(ref dsp) = self.dspark else {
             return Ok(());
         };
-        let b = ds41::DSPARK_BLOCK_SIZE; // 5
+        let block = ds41::DSPARK_BLOCK_SIZE; // 5
+        let b = nb * block;
         let d = count_i32(ds41::HIDDEN_SIZE);
         let hc = count_i32(ds41::HC_MULT);
         let s = stream.raw();
@@ -172,18 +179,28 @@ impl Gb300ModelRunner {
             )?;
         }
         check_cuda(
-            // SAFETY: `ds_build_dspark_topk_idxs` runs on the step stream over buffers whose
-            // residency this runner holds for the whole step, so every pointer and shape is
-            // live and no other writer races it.
+            // SAFETY: builds per-stream `[nb * 5, 128 + 5]` top-k indices (`window_kv[slot]` + own 5 `self_kv` rows).
             unsafe {
-                ffi::ds_build_dspark_topk_idxs(
-                    dsp.d_start_pos.as_ptr(),
-                    dsp.d_topk_idxs.as_ptr().cast_mut(),
-                    count_i32(ds41::SLIDING_WINDOW),
-                    count_i32(WINDOW_RING_CAP),
-                    count_i32(b),
-                    s,
-                )
+                if nb == 1 {
+                    ffi::ds_build_dspark_topk_idxs(
+                        dsp.d_start_pos.as_ptr(),
+                        dsp.d_topk_idxs.as_ptr().cast_mut(),
+                        count_i32(ds41::SLIDING_WINDOW),
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(block),
+                        s,
+                    )
+                } else {
+                    ffi::ds_build_dspark_topk_idxs_batch(
+                        dsp.d_start_pos.as_ptr(),
+                        dsp.d_topk_idxs.as_ptr().cast_mut(),
+                        count_i32(ds41::SLIDING_WINDOW),
+                        count_i32(WINDOW_RING_CAP),
+                        count_i32(block),
+                        count_i32(nb),
+                        s,
+                    )
+                }
             },
             "dspark_topk_idxs",
         )?;
@@ -311,7 +328,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::O_GROUPS),
                         count_i32(WINDOW_RING_CAP),
                         0, // comp_kv_seq = dsp.self_kv directly!
-                        count_i32(ds41::SLIDING_WINDOW + b),
+                        count_i32(ds41::SLIDING_WINDOW + block),
                         size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
                     )
@@ -483,35 +500,74 @@ impl Gb300ModelRunner {
             )?;
             self.ev_join_ffn.record(&self.aux_stream)?;
 
-            check_cuda(
-                // SAFETY: `ds_dspark_router_megakernel` runs on the step stream over buffers whose
-                // residency this runner holds for the whole step, so every pointer and shape is
-                // live and no other writer races it.
-                unsafe {
-                    ffi::ds_dspark_router_megakernel(
-                        self.scratch.h_norm.as_ptr(),
-                        layer.gate_weight.as_ptr(),
-                        layer.gate_bias.as_ptr(),
-                        layer.expert_ptr_table.as_ptr(),
-                        self.scratch.gate_logits.as_ptr().cast_mut(),
-                        self.scratch.moe_weights.as_ptr().cast_mut(),
-                        self.scratch.moe_indices.as_ptr().cast_mut(),
-                        self.scratch.moe_group_ws.as_ptr().cast_mut(),
-                        mega_lid,
-                        count_i32(b),
-                        ds41::ROUTED_SCALING_FACTOR,
-                        s,
-                    )
-                },
-                "dspark_router_megakernel",
-            )?;
+            if b == ds41::DSPARK_BLOCK_SIZE {
+                check_cuda(
+                    // SAFETY: `ds_dspark_router_megakernel` runs on the step stream over buffers whose
+                    // residency this runner holds for the whole step, so every pointer and shape is
+                    // live and no other writer races it.
+                    unsafe {
+                        ffi::ds_dspark_router_megakernel(
+                            self.scratch.h_norm.as_ptr(),
+                            layer.gate_weight.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            layer.expert_ptr_table.as_ptr(),
+                            self.scratch.gate_logits.as_ptr().cast_mut(),
+                            self.scratch.moe_weights.as_ptr().cast_mut(),
+                            self.scratch.moe_indices.as_ptr().cast_mut(),
+                            self.scratch.moe_group_ws.as_ptr().cast_mut(),
+                            mega_lid,
+                            count_i32(b),
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "dspark_router_megakernel",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: batched DSpark router gate GEMM `[b, 128]` F32.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            self.scratch.h_norm.as_ptr(),
+                            layer.gate_weight.as_ptr(),
+                            self.scratch.gate_logits.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        )
+                    },
+                    "dspark_batch_gate_proj",
+                )?;
+                check_cuda(
+                    // SAFETY: batched DSpark top-3 router selection over 128 experts.
+                    unsafe {
+                        ffi::ds_moe_gate_topk(
+                            self.scratch.gate_logits.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            self.scratch.moe_weights.as_ptr().cast_mut(),
+                            self.scratch.moe_indices.as_ptr().cast_mut(),
+                            count_i32(b),
+                            count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                            count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "dspark_batch_gate_topk",
+                )?;
+            }
             check_cuda(
                 // SAFETY: zero-atomic deterministic direct partials `[b, 3, HIDDEN_SIZE]` FP32.
                 unsafe {
                     ffi::ds_moe_grouped_mxfp4_forward(
                         std::ptr::null(), // moe_f16 already written!
                         layer.expert_ptr_table.as_ptr(),
-                        std::ptr::null(), // group_ws already built by dspark_router_megakernel!
+                        if b == ds41::DSPARK_BLOCK_SIZE {
+                            std::ptr::null()
+                        } else {
+                            self.scratch.moe_indices.as_ptr()
+                        },
                         self.scratch.moe_weights.as_ptr(),
                         self.scratch.moe_act.as_ptr().cast_mut(),
                         std::ptr::null_mut(),
@@ -657,13 +713,14 @@ impl Gb300ModelRunner {
                         )?;
                     }
                 } else {
+                    let v0_rows = if nb == 1 { k_steps.min(block) } else { b };
                     check_cuda(
-                        // SAFETY: computes local base argmax `v0[0..k_steps]` in `[0, local_vocab)` for Cauchy-Schwarz pruning.
+                        // SAFETY: computes local base argmax `v0[0..v0_rows]` in `[0, local_vocab)` for Cauchy-Schwarz pruning.
                         unsafe {
                             ffi::ds_argmax_f32(
                                 local_dst,
                                 dsp.d_base_v0.as_ptr().cast_mut(),
-                                count_i32(k_steps.min(b)),
+                                count_i32(v0_rows),
                                 count_i32(local_vocab),
                                 s,
                             )
@@ -677,42 +734,47 @@ impl Gb300ModelRunner {
                             .add(vocab_off_usize * ds41::DSPARK_MARKOV_RANK)
                     };
                     let m_head_norm_shard = unsafe { dsp.markov_head_norm.as_ptr().add(vocab_off_usize) };
-                    for i in 0..k_steps.min(b) {
-                        // SAFETY: `i < min(k_steps, b) <= 5` stays inside `[b, local_vocab]` and `[6]`.
-                        let logits_row = unsafe { local_dst.add(i * local_vocab) };
-                        let out_id = unsafe { dsp.d_out_ids.as_ptr().add(i) };
-                        let out_id_next = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add(i + 1) };
-                        let base_v0 = unsafe { dsp.d_base_v0.as_ptr().add(i) };
+                    for step_j in 0..k_steps.min(block) {
+                        for s_idx in 0..nb {
+                            let row_idx = s_idx * block + step_j;
+                            // SAFETY: `row_idx < b` and `step_j < 5` stay within `[b, local_vocab]` and `[6, nb]`.
+                            let logits_row = unsafe { local_dst.add(row_idx * local_vocab) };
+                            let out_id = unsafe { dsp.d_out_ids.as_ptr().add(step_j * nb + s_idx) };
+                            let base_v0 = unsafe { dsp.d_base_v0.as_ptr().add(row_idx) };
+                            let local_val_p = unsafe { self.scratch.d_local_argmax_val.as_ptr().cast_mut().add(s_idx) };
+                            let local_idx_p = unsafe { self.scratch.d_local_argmax_idx.as_ptr().cast_mut().add(s_idx) };
+                            check_cuda(
+                                // SAFETY: sharded bit-exact Cauchy-Schwarz pruned Markov argmax over `[vocab_off .. +local_vocab)`.
+                                unsafe {
+                                    ffi::ds_dspark_markov_pruned_argmax_val_idx_f32(
+                                        logits_row,
+                                        dsp.markov_embed.as_ptr(),
+                                        m_head_shard,
+                                        m_head_norm_shard,
+                                        out_id,
+                                        base_v0,
+                                        local_val_p,
+                                        local_idx_p,
+                                        count_i32(local_vocab),
+                                        count_i32(ds41::VOCAB_SIZE),
+                                        vocab_offset,
+                                        count_i32(ds41::DSPARK_MARKOV_RANK),
+                                        s,
+                                    )
+                                },
+                                "dspark_markov_pruned_sharded_step",
+                            )?;
+                        }
+                        // SAFETY: reduces all `nb` streams' step `step_j` argmax in ONE single 1-CTA P2P barrier!
+                        let out_id_next_row = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add((step_j + 1) * nb) };
                         check_cuda(
-                            // SAFETY: sharded bit-exact Cauchy-Schwarz pruned Markov argmax over `[vocab_off .. +local_vocab)`.
-                            unsafe {
-                                ffi::ds_dspark_markov_pruned_argmax_val_idx_f32(
-                                    logits_row,
-                                    dsp.markov_embed.as_ptr(),
-                                    m_head_shard,
-                                    m_head_norm_shard,
-                                    out_id,
-                                    base_v0,
-                                    self.scratch.d_local_argmax_val.as_ptr().cast_mut(),
-                                    self.scratch.d_local_argmax_idx.as_ptr().cast_mut(),
-                                    count_i32(local_vocab),
-                                    count_i32(ds41::VOCAB_SIZE),
-                                    vocab_offset,
-                                    count_i32(ds41::DSPARK_MARKOV_RANK),
-                                    s,
-                                )
-                            },
-                            "dspark_markov_pruned_sharded_step",
-                        )?;
-                        check_cuda(
-                            // SAFETY: 1-CTA P2P global argmax reduces `(val, global_id)` across all TP ranks into `out_id_next`.
                             unsafe {
                                 ffi::ds_p2p_argmax_reduce(
                                     count_i32(self.tp.rank),
                                     self.scratch.d_local_argmax_val.as_ptr(),
                                     self.scratch.d_local_argmax_idx.as_ptr(),
-                                    out_id_next,
-                                    1,
+                                    out_id_next_row,
+                                    count_i32(nb),
                                     s,
                                 )
                             },
@@ -744,13 +806,14 @@ impl Gb300ModelRunner {
                     "dspark_lm_head",
                 )?;
                 if !math.samples() {
+                    let v0_rows = if nb == 1 { k_steps.min(block) } else { b };
                     check_cuda(
-                        // SAFETY: computes base argmax `v0[0..b]` in ~15us for bit-exact Cauchy-Schwarz Markov pruning.
+                        // SAFETY: computes base argmax `v0[0..v0_rows]` in ~15us for bit-exact Cauchy-Schwarz Markov pruning.
                         unsafe {
                             ffi::ds_argmax_f32(
                                 logits_dst,
                                 dsp.d_base_v0.as_ptr().cast_mut(),
-                                count_i32(k_steps.min(b)),
+                                count_i32(v0_rows),
                                 count_i32(ds41::VOCAB_SIZE),
                                 s,
                             )
@@ -758,61 +821,56 @@ impl Gb300ModelRunner {
                         "dspark_base_argmax_v0",
                     )?;
                 }
-                for i in 0..k_steps.min(b) {
-                    // SAFETY: `i < min(k_steps, b) <= 5`, so the `i * VOCAB_SIZE` row offset stays inside
-                    // the draft logits slab `[5, VOCAB_SIZE]`.
-                    let logits_row = unsafe { logits_dst.add(i * ds41::VOCAB_SIZE) };
-                    // SAFETY: `d_out_ids` is `[6]` and `i < 5`, so token slot `i` reads in bounds and the
-                    // written draft slot `i + 1 <= 5` does too.
-                    let out_id = unsafe { dsp.d_out_ids.as_ptr().add(i) };
-                    // SAFETY: the draft slot written by the kernel for this step is `i + 1 <= 5`.
-                    let out_id_next = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add(i + 1) };
-                    // SAFETY: `d_prob_rng_u` is `[5]` and `i < 5`.
-                    let rng_u = unsafe { dsp.d_prob_rng_u.as_ptr().add(i) };
-                    if math.samples() {
-                        check_cuda(
-                            // SAFETY: `ds_dspark_markov_add_sample_save_meta_f32` runs on the step stream over buffers whose
-                            // residency this runner holds for the whole step, so every pointer and shape is
-                            // live and no other writer races it.
-                            unsafe {
-                                ffi::ds_dspark_markov_add_sample_save_meta_f32(
-                                    logits_row,
-                                    dsp.markov_embed.as_ptr(),
-                                    dsp.markov_head.as_ptr(),
-                                    out_id,
-                                    dsp.d_prob_temp.as_ptr(),
-                                    dsp.d_prob_top_p.as_ptr(),
-                                    rng_u,
-                                    out_id_next,
-                                    count_i32(ds41::VOCAB_SIZE),
-                                    count_i32(ds41::DSPARK_MARKOV_RANK),
-                                    count_i32(6 + i),
-                                    s,
-                                )
-                            },
-                            "dspark_markov_prob_step",
-                        )?;
-                    } else {
-                        // SAFETY: `d_base_v0` has length 5 and `i < 5`.
-                        let base_v0 = unsafe { dsp.d_base_v0.as_ptr().add(i) };
-                        check_cuda(
-                            // SAFETY: bit-exact Cauchy-Schwarz pruned Markov argmax (skips >99% of 66MB markov_head).
-                            unsafe {
-                                ffi::ds_dspark_markov_pruned_argmax_f32(
-                                    logits_row,
-                                    dsp.markov_embed.as_ptr(),
-                                    dsp.markov_head.as_ptr(),
-                                    dsp.markov_head_norm.as_ptr(),
-                                    out_id,
-                                    base_v0,
-                                    out_id_next,
-                                    count_i32(ds41::VOCAB_SIZE),
-                                    count_i32(ds41::DSPARK_MARKOV_RANK),
-                                    s,
-                                )
-                            },
-                            "dspark_markov_pruned_step",
-                        )?;
+                for step_j in 0..k_steps.min(block) {
+                    for s_idx in 0..nb {
+                        let row_idx = s_idx * block + step_j;
+                        // SAFETY: `row_idx < b`, so offsets stay inside `[b, VOCAB_SIZE]` and `[6, nb]`.
+                        let logits_row = unsafe { logits_dst.add(row_idx * ds41::VOCAB_SIZE) };
+                        let out_id = unsafe { dsp.d_out_ids.as_ptr().add(step_j * nb + s_idx) };
+                        let out_id_next = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add((step_j + 1) * nb + s_idx) };
+                        let rng_u = unsafe { dsp.d_prob_rng_u.as_ptr().add(step_j) };
+                        if math.samples() {
+                            check_cuda(
+                                // SAFETY: `ds_dspark_markov_add_sample_save_meta_f32` runs on the step stream over live buffers.
+                                unsafe {
+                                    ffi::ds_dspark_markov_add_sample_save_meta_f32(
+                                        logits_row,
+                                        dsp.markov_embed.as_ptr(),
+                                        dsp.markov_head.as_ptr(),
+                                        out_id,
+                                        dsp.d_prob_temp.as_ptr(),
+                                        dsp.d_prob_top_p.as_ptr(),
+                                        rng_u,
+                                        out_id_next,
+                                        count_i32(ds41::VOCAB_SIZE),
+                                        count_i32(ds41::DSPARK_MARKOV_RANK),
+                                        count_i32(6 + step_j),
+                                        s,
+                                    )
+                                },
+                                "dspark_markov_prob_step",
+                            )?;
+                        } else {
+                            let base_v0 = unsafe { dsp.d_base_v0.as_ptr().add(row_idx) };
+                            check_cuda(
+                                // SAFETY: bit-exact Cauchy-Schwarz pruned Markov argmax (skips >99% of 66MB markov_head).
+                                unsafe {
+                                    ffi::ds_dspark_markov_pruned_argmax_f32(
+                                        logits_row,
+                                        dsp.markov_embed.as_ptr(),
+                                        dsp.markov_head.as_ptr(),
+                                        dsp.markov_head_norm.as_ptr(),
+                                        out_id,
+                                        base_v0,
+                                        out_id_next,
+                                        count_i32(ds41::VOCAB_SIZE),
+                                        count_i32(ds41::DSPARK_MARKOV_RANK),
+                                        s,
+                                    )
+                                },
+                                "dspark_markov_pruned_step",
+                            )?;
+                        }
                     }
                 }
             }
@@ -942,9 +1000,11 @@ impl Gb300ModelRunner {
                 .launch(&self.stream)?;
             self.stream.sync()?;
         } else {
-            self.record_dspark_draft(DsparkDraftMath::Greedy, 5, &self.stream)?;
+            self.record_dspark_draft(DsparkDraftMath::Greedy, 1, 5, &self.stream)?;
             self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(DsparkDraftMath::Greedy, 5, st))?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| {
+                self.record_dspark_draft(DsparkDraftMath::Greedy, 1, 5, st)
+            })?;
             self.dspark_mut().draft_graph = Some(graph);
         }
         if let Some(ref followers) = self.tp_followers {
@@ -956,6 +1016,87 @@ impl Gb300ModelRunner {
         };
         self.validate_output_tokens("dspark_draft_5", &draft)?;
         Ok(draft)
+    }
+
+    /// Generate `k_steps` (1..=5) greedy draft tokens for `nb` concurrent streams in ONE batched
+    /// DSpark CUDA graph launch (`b = nb * 5`), reading MTP weights and `lm_head` once and batching
+    /// all `nb` streams into 1 P2P argmax reduce per draft step!
+    pub(super) fn dspark_draft_batch_greedy(
+        &mut self,
+        items: &[(i32, i32, u32)],
+        k_steps: usize,
+    ) -> Result<Vec<[u32; 5]>> {
+        let nb = items.len();
+        ensure!(nb >= 1, "dspark_draft_batch_greedy requires nb >= 1");
+        let ks = k_steps.clamp(1, ds41::DSPARK_BLOCK_SIZE);
+        for &(_, _, tok) in items {
+            ensure!(
+                id_usize(tok) < ds41::VOCAB_SIZE,
+                "dspark_draft_batch_greedy first_tok ({tok:#x}) out of vocab bounds"
+            );
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::DsparkDraftBatchGreedy {
+                items: items.to_vec(),
+                k_steps: ks,
+            })?;
+        }
+        let block = ds41::DSPARK_BLOCK_SIZE;
+        {
+            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+            ensure!(
+                nb <= dsp.max_draft_streams,
+                "dspark_draft_batch_greedy nb={nb} exceeds max_draft_streams={}",
+                dsp.max_draft_streams
+            );
+            let tids = dsp.d_draft_tids.as_mut_slice();
+            let pos = dsp.d_draft_pos.as_mut_slice();
+            let slots = dsp.d_draft_slots.as_mut_slice();
+            let starts = dsp.d_start_pos.as_mut_slice();
+            let out_ids = dsp.d_out_ids.as_mut_slice();
+            for (s_idx, &(seq_slot, start_pos, first_tok)) in items.iter().enumerate() {
+                let row0 = s_idx * block;
+                tids[row0] = first_tok;
+                for j in 1..block {
+                    tids[row0 + j] = ds41::DSPARK_NOISE_TOKEN_ID;
+                }
+                for j in 0..block {
+                    pos[row0 + j] = start_pos + 1 + count_i32(j);
+                    slots[row0 + j] = seq_slot;
+                }
+                starts[s_idx] = start_pos;
+                out_ids[s_idx] = first_tok;
+            }
+        }
+        let key = (nb, ks);
+        let has_graph = self.dspark().draft_batch_graphs.contains_key(&key);
+        if has_graph {
+            self.dspark().draft_batch_graphs[&key].launch(&self.stream)?;
+            self.stream.sync()?;
+        } else {
+            self.record_dspark_draft(DsparkDraftMath::Greedy, nb, ks, &self.stream)?;
+            self.stream.sync()?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| {
+                self.record_dspark_draft(DsparkDraftMath::Greedy, nb, ks, st)
+            })?;
+            self.dspark_mut().draft_batch_graphs.insert(key, graph);
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
+        }
+        let mut drafts = vec![[0u32; 5]; nb];
+        {
+            let out = self.dspark().d_out_ids.as_slice();
+            for s_idx in 0..nb {
+                for j in 0..ks {
+                    drafts[s_idx][j] = out[(j + 1) * nb + s_idx];
+                }
+            }
+        }
+        for (s_idx, d_arr) in drafts.iter().enumerate() {
+            self.validate_output_tokens(&format!("dspark_draft_batch_greedy[{s_idx}]"), &d_arr[..ks])?;
+        }
+        Ok(drafts)
     }
 
     /// Generate 5 probabilistic draft tokens (`J-M-Recipes` Card BR4) in ONE CUDA graph launch,
@@ -1098,10 +1239,11 @@ impl Gb300ModelRunner {
             }
             self.stream.sync()?;
         } else {
-            self.record_dspark_draft(DsparkDraftMath::Probabilistic, ks, &self.stream)?;
+            self.record_dspark_draft(DsparkDraftMath::Probabilistic, 1, ks, &self.stream)?;
             self.stream.sync()?;
-            let graph =
-                CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(DsparkDraftMath::Probabilistic, ks, st))?;
+            let graph = CudaGraphExec::capture(&self.stream, |st| {
+                self.record_dspark_draft(DsparkDraftMath::Probabilistic, 1, ks, st)
+            })?;
             let dsp = self.dspark_mut();
             match ks {
                 1 => dsp.draft_prob_graph_k1 = Some(graph),

@@ -1882,18 +1882,29 @@ impl Gb300ModelRunner {
             // Reduce partial shared_w2 + EP routed MoE FP32 sums across all TP/EP ranks!
             let t_after_moe = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
             if self.tp.world_size > 1 {
+                let use_fp32_wire = std::env::var_os("DS_PREFILL_FFN_AR_FP32").is_some();
                 check_cuda(
                     // SAFETY: `prefill.sub_out_f32` holds `[k, HIDDEN_SIZE]` FP32 local FFN sum.
                     unsafe {
-                        ffi::ds_p2p_allreduce_f32(
-                            count_i32(self.tp.rank),
-                            prefill.sub_out_f32.as_ptr(),
-                            prefill.sub_out_f32.as_ptr().cast_mut(),
-                            m * d,
-                            s,
-                        )
+                        if use_fp32_wire {
+                            ffi::ds_p2p_allreduce_f32(
+                                count_i32(self.tp.rank),
+                                prefill.sub_out_f32.as_ptr(),
+                                prefill.sub_out_f32.as_ptr().cast_mut(),
+                                m * d,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_p2p_allreduce_f32_via_bf16(
+                                count_i32(self.tp.rank),
+                                prefill.sub_out_f32.as_ptr(),
+                                prefill.sub_out_f32.as_ptr().cast_mut(),
+                                m * d,
+                                s,
+                            )
+                        }
                     },
-                    "prefill_tp_allreduce_ffn_f32",
+                    "prefill_tp_allreduce_ffn",
                 )?;
             }
             let t_after_ffn_ar = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
@@ -2461,27 +2472,50 @@ impl Gb300ModelRunner {
         let t0 = Instant::now();
         let mut all_drafts: Vec<[u32; 5]> = Vec::with_capacity(nb);
         let vocab = ds41::VOCAB_SIZE;
-        for (s_idx, it) in items.iter_mut().enumerate() {
-            ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
-            let draft = if it.temperature > 1e-4 {
-                let d = self.dspark_draft_k_prob(
-                    it.seq_slot,
-                    count_i32(it.pos - 1),
-                    it.tok_cur,
-                    it.temperature,
-                    it.top_p,
-                    &mut it.rng_state,
-                    k_drafts,
-                    Some(s_idx),
-                )?;
-                let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-                let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
-                b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
-                d
-            } else {
-                self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
-            };
-            all_drafts.push(draft);
+        let all_greedy = items.iter().all(|it| it.temperature <= 1e-4);
+        if all_greedy {
+            let max_s = self
+                .dspark
+                .as_ref()
+                .map_or(1, |dsp| dsp.max_draft_streams.max(1));
+            let n_chunks = nb.div_ceil(max_s);
+            let mut off = 0usize;
+            for c_idx in 0..n_chunks {
+                let rem = nb - off;
+                let sz = rem.div_ceil(n_chunks - c_idx);
+                let end = off + sz;
+                let mut chunk_args = Vec::with_capacity(sz);
+                for it in &items[off..end] {
+                    ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
+                    chunk_args.push((it.seq_slot, count_i32(it.pos - 1), it.tok_cur));
+                }
+                let chunk_drafts = self.dspark_draft_batch_greedy(&chunk_args, k_drafts)?;
+                all_drafts.extend(chunk_drafts);
+                off = end;
+            }
+        } else {
+            for (s_idx, it) in items.iter_mut().enumerate() {
+                ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
+                let draft = if it.temperature > 1e-4 {
+                    let d = self.dspark_draft_k_prob(
+                        it.seq_slot,
+                        count_i32(it.pos - 1),
+                        it.tok_cur,
+                        it.temperature,
+                        it.top_p,
+                        &mut it.rng_state,
+                        k_drafts,
+                        Some(s_idx),
+                    )?;
+                    let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                    let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
+                    b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
+                    d
+                } else {
+                    self.dspark_draft_5(it.seq_slot, count_i32(it.pos - 1), it.tok_cur)?
+                };
+                all_drafts.push(draft);
+            }
         }
         let draft_us = total_u64(t0.elapsed().as_micros());
 

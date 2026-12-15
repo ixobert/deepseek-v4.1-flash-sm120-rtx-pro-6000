@@ -2399,6 +2399,26 @@ __global__ void build_dspark_topk_idxs_kernel(
     }
 }
 
+__global__ void build_dspark_topk_idxs_batch_kernel(
+    const int32_t* __restrict__ start_pos_arr,
+    int32_t* __restrict__ topk_idxs,
+    int window_size,
+    int ring_cap,
+    int block_size) {
+    int b_tok = blockIdx.x;
+    int stream_idx = b_tok / block_size;
+    int t = threadIdx.x;
+    int row_stride = window_size + block_size;
+    if (t >= row_stride) return;
+    int start_pos = start_pos_arr[stream_idx];
+    int32_t* out_row = topk_idxs + static_cast<size_t>(b_tok) * row_stride;
+    if (t < window_size) {
+        out_row[t] = (t <= start_pos) ? ((start_pos - t) % ring_cap) : -1;
+    } else {
+        out_row[t] = ring_cap + stream_idx * block_size + (t - window_size);
+    }
+}
+
 // DSpark Markov head: logits[v] += dot(markov_embed[prev_tok], markov_head[v]) + fused stage1 argmax!
 static constexpr int DSPARK_AM_BLOCKS = 752; // Exact 4 CTAs/SM x 188 SMs on RTX PRO 6000 SM120!
 static float* g_dspark_am_val_arr[DS_MAX_DEVS] = {};
@@ -5765,6 +5785,22 @@ int ds_build_dspark_topk_idxs(
     int threads = ((row_stride + 31) / 32) * 32;
     build_dspark_topk_idxs_kernel<<<block_size, threads, 0, static_cast<cudaStream_t>(stream)>>>(
         start_pos_ptr, topk_idxs, window_size, ring_cap, block_size);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_build_dspark_topk_idxs_batch(
+    const int32_t* start_pos_arr,
+    int32_t* topk_idxs,
+    int window_size,
+    int ring_cap,
+    int block_size,
+    int nb,
+    ds_stream_t stream) {
+    if (nb <= 0 || block_size <= 0) return 0;
+    int row_stride = window_size + block_size;
+    int threads = ((row_stride + 31) / 32) * 32;
+    build_dspark_topk_idxs_batch_kernel<<<nb * block_size, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        start_pos_arr, topk_idxs, window_size, ring_cap, block_size);
     return static_cast<int>(cudaGetLastError());
 }
 
