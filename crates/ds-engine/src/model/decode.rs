@@ -647,9 +647,31 @@ impl Gb300ModelRunner {
                 })?;
             }
             let n_layers = self.layers.len();
+            let prof_dec_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && b == 6;
             for lid in 0..n_layers {
+                let td0 = if prof_dec_stages && (lid == 0 || lid == 1 || lid == 2 || lid == 20 || lid == 39) {
+                    self.stream.sync()?;
+                    Some(std::time::Instant::now())
+                } else {
+                    None
+                };
                 self.record_layer_pre_moe(lid, b, true, &self.stream)?;
+                let td1 = if td0.is_some() { self.stream.sync()?; Some(std::time::Instant::now()) } else { None };
                 self.record_layer_post_moe(lid, b, true, &self.stream)?;
+                if let (Some(t0), Some(t1)) = (td0, td1) {
+                    self.stream.sync()?;
+                    let t2 = std::time::Instant::now();
+                    if self.tp.rank == 0 {
+                        tracing::info!(
+                            lid,
+                            b,
+                            pre_moe_us = t1.duration_since(t0).as_micros(),
+                            post_moe_us = t2.duration_since(t1).as_micros(),
+                            total_us = t2.duration_since(t0).as_micros(),
+                            "PROFILE_DECODE_LAYER"
+                        );
+                    }
+                }
             }
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| {

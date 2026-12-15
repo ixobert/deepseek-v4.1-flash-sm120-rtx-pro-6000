@@ -684,7 +684,13 @@ impl Gb300ModelRunner {
                 }
 
             let active_layers = if encoder_only_chunk { 21 } else { n_layers };
+            let prof_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && k == 4096;
             for lid in 0..active_layers {
+            let prof_lid = prof_stages && (lid == 0 || lid == 20);
+            let t_pf_l0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
+            let mut attn_ar_acc_us = 0u64;
+            let mut mla_acc_us = 0u64;
+            let mut shared_acc_us = 0u64;
             flight.set_layer(Some(byte_u8(lid)));
             flight.set_subop(FlightSubop::GpuExec);
             let layer = &self.layers[lid];
@@ -1341,6 +1347,7 @@ impl Gb300ModelRunner {
                 // 4. Tensor Core Sparse MLA + grouped_wo_a + wo_b + (TP AllReduce) + hc_attn_mixes
                 let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
                 let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
+                let t_mla0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1367,6 +1374,10 @@ impl Gb300ModelRunner {
                     },
                     "prefill_sparse_mla_attn_mxfp8",
                 )?;
+                if let Some(tm) = t_mla0 {
+                    self.stream.sync()?;
+                    mla_acc_us += total_u64(tm.elapsed().as_micros());
+                }
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1400,6 +1411,7 @@ impl Gb300ModelRunner {
                     "prefill_wo_b",
                 )?;
                 if self.tp.world_size > 1 {
+                    let t_ar0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                     check_cuda(
                         // SAFETY: `sub_out_s` holds `[sub_m, HIDDEN_SIZE]` BF16 partial attention output.
                         unsafe {
@@ -1414,6 +1426,10 @@ impl Gb300ModelRunner {
                         },
                         "prefill_tp_allreduce_attn",
                     )?;
+                    if let Some(ta) = t_ar0 {
+                        self.stream.sync()?;
+                        attn_ar_acc_us += total_u64(ta.elapsed().as_micros());
+                    }
                 }
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
@@ -1464,6 +1480,7 @@ impl Gb300ModelRunner {
                 )?;
 
                 // 6. Shared Expert (reading prequant act_fp8_aux) + hc_ffn_mixes directly on main_stream
+                let t_sh0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1587,9 +1604,14 @@ impl Gb300ModelRunner {
                     },
                     "prefill_hc_ffn_mixes",
                 )?;
+                if let Some(ts) = t_sh0 {
+                    self.stream.sync()?;
+                    shared_acc_us += total_u64(ts.elapsed().as_micros());
+                }
 
                 so += sub_m;
             }
+            let t_after_strips = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
 
             // Overlap trailing 256-token window_kv commit on aux_stream behind full-chunk MoE!
             self.ev_fork_attn.record(&self.stream)?;
@@ -1858,6 +1880,7 @@ impl Gb300ModelRunner {
             }
 
             // Reduce partial shared_w2 + EP routed MoE FP32 sums across all TP/EP ranks!
+            let t_after_moe = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
             if self.tp.world_size > 1 {
                 check_cuda(
                     // SAFETY: `prefill.sub_out_f32` holds `[k, HIDDEN_SIZE]` FP32 local FFN sum.
@@ -1873,6 +1896,7 @@ impl Gb300ModelRunner {
                     "prefill_tp_allreduce_ffn_f32",
                 )?;
             }
+            let t_after_ffn_ar = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
 
             // Ensure aux_stream win_kv_commit + WindowBlock D2H finished before next layer reuses prefill_win_kv!
             self.ev_join_kv.wait_on(&self.stream)?;
@@ -1929,6 +1953,25 @@ impl Gb300ModelRunner {
                     },
                     "prefill_hc_post_ffn_add_f32",
                 )?;
+            }
+            if let (Some(t0), Some(ts), Some(tm), Some(tar)) = (t_pf_l0, t_after_strips, t_after_moe, t_after_ffn_ar) {
+                self.stream.sync()?;
+                let t_end = Instant::now();
+                if self.tp.rank == 0 {
+                    tracing::info!(
+                        lid,
+                        k,
+                        layer_ms = format_args!("{:.2}", t_end.duration_since(t0).as_secs_f64() * 1e3),
+                        strips_ms = format_args!("{:.2}", ts.duration_since(t0).as_secs_f64() * 1e3),
+                        mla_ms = format_args!("{:.2}", mla_acc_us as f64 / 1e3),
+                        attn_ar_ms = format_args!("{:.2}", attn_ar_acc_us as f64 / 1e3),
+                        shared_hc_ms = format_args!("{:.2}", shared_acc_us as f64 / 1e3),
+                        gate_moe_ms = format_args!("{:.2}", tm.duration_since(ts).as_secs_f64() * 1e3),
+                        ffn_ar_ms = format_args!("{:.2}", tar.duration_since(tm).as_secs_f64() * 1e3),
+                        post_hc_ms = format_args!("{:.2}", t_end.duration_since(tar).as_secs_f64() * 1e3),
+                        "PROFILE_PREFILL_LAYER"
+                    );
+                }
             }
             }
             Ok(())

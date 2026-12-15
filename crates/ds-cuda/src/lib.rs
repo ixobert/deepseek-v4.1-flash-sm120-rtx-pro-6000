@@ -4057,8 +4057,11 @@ mod tests {
         // and Two-Shot prefill shape (M=64: 327680 BF16 = 640 KB), plus F32 AllReduce!
         for &(label, n_elems) in &[
             ("oneshot_b1_10kb", 5_120usize),
-            ("oneshot_b6_60kb", 6 * 5_120usize),
-            ("twoshot_m64_640kb", 64 * 5_120usize),
+            ("twoshot_b6_60kb", 6 * 5_120usize),
+            ("sync_b16_160kb", 16 * 5_120usize),
+            ("sync_m64_640kb", 64 * 5_120usize),
+            ("sync_m512_5mb", 512 * 5_120usize),
+            ("sync_m4096_40mb", 4096 * 5_120usize),
         ] {
             let mut in_bufs = Vec::with_capacity(4);
             let mut out_bufs = Vec::with_capacity(4);
