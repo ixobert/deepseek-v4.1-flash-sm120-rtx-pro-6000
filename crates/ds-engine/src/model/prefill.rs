@@ -1662,8 +1662,10 @@ impl Gb300ModelRunner {
                 g_so += sub_m;
             }
 
-            // Stage 1: Prepare a_f16 (aliased into dead h_hc), split HBM/Cold tiles, record ev_routes_ready,
-            // and launch ALL HBM-resident experts accumulating directly onto shared-expert sub_out_f32!
+            // Stage 1: Prepare MXFP8/FP16 activations, split HBM/Cold tiles, record ev_routes_ready
+            // (ONLY when UVA cold experts exist!), and launch ALL HBM-resident experts accumulating
+            // directly onto shared-expert sub_out_f32!
+            let has_uva_cold = layer.uva_expert_slab.is_some();
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
@@ -1678,7 +1680,11 @@ impl Gb300ModelRunner {
                         prefill.sub_out_f32.as_ptr().cast_mut(),
                         prefill.moe_group_ws.as_ptr().cast_mut(),
                         prefill.d_cold_meta_uva.as_ptr().cast_mut(),
-                        prefill.ev_routes_ready.raw(),
+                        if has_uva_cold {
+                            prefill.ev_routes_ready.raw()
+                        } else {
+                            std::ptr::null_mut()
+                        },
                         0, // sub_out_f32 already holds shared_w2 output in FP32!
                         m,
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -1691,16 +1697,19 @@ impl Gb300ModelRunner {
                 },
                 "prefill_moe_prepare_and_hbm",
             )?;
-            // Flush pushbuffer immediately so GPU executes HBM MoE while CPU wakes on ev_routes_ready!
-            let _ = self.stream.is_idle();
-            flight.set_subop(FlightSubop::RoutesSync);
-            prefill.ev_routes_ready.sync()?;
-
-            // Stage 2: Overlap Copy-Engine H2D DMA of active cold Grace-UVA experts into the
-            // multi-bank HBM ring (`2..=12` banks x `4` experts) behind HBM MoE & prior cold batches!
-            flight.set_subop(FlightSubop::ColdStage);
+            let n_uva = if has_uva_cold {
+                // Flush pushbuffer immediately so GPU executes HBM MoE while CPU wakes on ev_routes_ready!
+                let _ = self.stream.is_idle();
+                flight.set_subop(FlightSubop::RoutesSync);
+                prefill.ev_routes_ready.sync()?;
+                flight.set_subop(FlightSubop::ColdStage);
+                let cold_meta = prefill.d_cold_meta_uva.as_slice();
+                idx_usize(cold_meta[0].max(0)).min(ds41::N_ROUTED_EXPERTS)
+            } else {
+                0
+            };
             let cold_meta = prefill.d_cold_meta_uva.as_slice();
-            let n_uva = idx_usize(cold_meta[0].max(0)).min(ds41::N_ROUTED_EXPERTS);            if n_uva > 0 {
+            if n_uva > 0 {
                 if let (Some(stage_slab), Some(uva_slab)) =
                     (prefill.cold_stage_slab.as_ref(), layer.uva_expert_slab.as_ref())
                 {
