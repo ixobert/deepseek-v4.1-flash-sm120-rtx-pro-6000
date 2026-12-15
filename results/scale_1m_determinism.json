@@ -1,0 +1,123 @@
+{
+  "url": "http://127.0.0.1:8002",
+  "segments": 1960,
+  "haystack_mib": 3.51,
+  "needles": [
+    {
+      "label": "EARLY",
+      "depth": 0.15,
+      "code": "ORION-194723"
+    },
+    {
+      "label": "MID",
+      "depth": 0.5,
+      "code": "LYRA-836415"
+    },
+    {
+      "label": "LATE",
+      "depth": 0.85,
+      "code": "DRACO-529108"
+    }
+  ],
+  "turns": {
+    "turn1_cold": {
+      "prompt_tokens": 942975,
+      "cached_tokens": 0,
+      "uncached_tokens": 942975,
+      "completion_tokens": 47,
+      "finish_reason": "stop",
+      "ttft_s": 137.565,
+      "wall_s": 137.739,
+      "prefill_tps": 6854.8,
+      "decode_tps": 263.8,
+      "sha256": "e7351d9631d0d063",
+      "len_chars": 165,
+      "text": "EARLY: ORION-194723\nMID: LYRA-836415\nLATE: DRACO-529108\n\nAll three archival telemetry authorization codes have been recorded verbatim as they appear in the document."
+    },
+    "turn1_repeat": {
+      "prompt_tokens": 942975,
+      "cached_tokens": 942974,
+      "uncached_tokens": 1,
+      "completion_tokens": 47,
+      "finish_reason": "stop",
+      "ttft_s": 1.764,
+      "wall_s": 1.93,
+      "prefill_tps": 0.6,
+      "decode_tps": 277.0,
+      "sha256": "e7351d9631d0d063",
+      "len_chars": 165,
+      "text": "EARLY: ORION-194723\nMID: LYRA-836415\nLATE: DRACO-529108\n\nAll three archival telemetry authorization codes have been recorded verbatim as they appear in the document."
+    },
+    "turn2_a": {
+      "prompt_tokens": 943063,
+      "cached_tokens": 942974,
+      "uncached_tokens": 89,
+      "completion_tokens": 93,
+      "finish_reason": "stop",
+      "ttft_s": 1.756,
+      "wall_s": 2.072,
+      "prefill_tps": 50.7,
+      "decode_tps": 290.8,
+      "sha256": "83db4102cb321870",
+      "len_chars": 234,
+      "text": "EARLY: 194723\nMID: 836415\nLATE: 529108\n\nSum: 194723 + 836415 + 529108 = 1560246\n\n```python\nearly, mid, late = 194723, 836415, 529108\ntotal = early + mid + late\nassert total == 1560246, f\"expected 1560246, got {total}\"\nprint(total)\n```"
+    },
+    "turn2_b": {
+      "prompt_tokens": 943063,
+      "cached_tokens": 942974,
+      "uncached_tokens": 89,
+      "completion_tokens": 93,
+      "finish_reason": "stop",
+      "ttft_s": 1.746,
+      "wall_s": 2.038,
+      "prefill_tps": 51.0,
+      "decode_tps": 315.8,
+      "sha256": "83db4102cb321870",
+      "len_chars": 234,
+      "text": "EARLY: 194723\nMID: 836415\nLATE: 529108\n\nSum: 194723 + 836415 + 529108 = 1560246\n\n```python\nearly, mid, late = 194723, 836415, 529108\ntotal = early + mid + late\nassert total == 1560246, f\"expected 1560246, got {total}\"\nprint(total)\n```"
+    },
+    "turn3_a": {
+      "prompt_tokens": 943193,
+      "cached_tokens": 942974,
+      "uncached_tokens": 219,
+      "completion_tokens": 32,
+      "finish_reason": "stop",
+      "ttft_s": 1.73,
+      "wall_s": 1.853,
+      "prefill_tps": 126.6,
+      "decode_tps": 250.6,
+      "sha256": "ed98030be049fdff",
+      "len_chars": 102,
+      "text": "The EARLY code (ORION-194723) was paired with sector **EARLY**.\n\nReversed digits of 194723: **327491**"
+    },
+    "turn3_b": {
+      "prompt_tokens": 943193,
+      "cached_tokens": 942974,
+      "uncached_tokens": 219,
+      "completion_tokens": 32,
+      "finish_reason": "stop",
+      "ttft_s": 3.889,
+      "wall_s": 4.014,
+      "prefill_tps": 56.3,
+      "decode_tps": 248.4,
+      "sha256": "ed98030be049fdff",
+      "len_chars": 102,
+      "text": "The EARLY code (ORION-194723) was paired with sector **EARLY**.\n\nReversed digits of 194723: **327491**"
+    }
+  },
+  "checks": {
+    "all_3_needles_recalled": true,
+    "needles_detail": {
+      "ORION-194723": true,
+      "LYRA-836415": true,
+      "DRACO-529108": true
+    },
+    "turn1_cold_vs_cached_exact": true,
+    "turn2_sum_1560246_ok": true,
+    "turn2_repeat_exact": true,
+    "turn3_reverse_327491_ok": true,
+    "turn3_repeat_exact": true,
+    "all_determinism_exact": true,
+    "overall_pass": true
+  }
+}

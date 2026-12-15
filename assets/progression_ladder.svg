@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 340" width="880" height="340">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .title { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .lbl { font: 600 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8b949e; }
+      .val { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #f0f6fc; }
+      .badge { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #3fb950; }
+      .grid { stroke: #21262d; stroke-width: 1; stroke-dasharray: 3,3; }
+      .axis { stroke: #30363d; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="880" height="340" rx="10" />
+  <text class="title" x="24" y="32">Step-by-Step Lossless SM120 Optimization Ladder (4× RTX PRO 6000)</text>
+  <text class="sub" x="24" y="51">DeepSeek-V4.1-Flash-1214 · Native MXFP4/FP8/BF16 · Exact FP32 Prefill AllReduce · 790/790 Bit-Identical Determinism</text>
+
+  <!-- Legend -->
+  <rect x="498" y="20" width="10" height="10" rx="2" fill="#58a6ff" />
+  <text class="sub" x="513" y="29">C=1 Decode</text>
+  <rect x="592" y="20" width="10" height="10" rx="2" fill="#3fb950" />
+  <text class="sub" x="607" y="29">C=4 Agg</text>
+  <rect x="668" y="20" width="10" height="10" rx="2" fill="#d29922" />
+  <text class="sub" x="683" y="29">C=8 Agg</text>
+  <rect x="744" y="20" width="10" height="10" rx="2" fill="#bc8cff" />
+  <text class="sub" x="759" y="29">4K Needle (÷10)</text>
+
+  <!-- Gridlines (y from 270 down to 80 => 190px = 650 tok/s) -->
+  <line class="axis" x1="60" y1="270" x2="852" y2="270" />
+  <line class="grid" x1="60" y1="226" x2="852" y2="226" />
+  <line class="grid" x1="60" y1="182" x2="852" y2="182" />
+  <line class="grid" x1="60" y1="138" x2="852" y2="138" />
+  <line class="grid" x1="60" y1="94"  x2="852" y2="94" />
+
+  <text class="mono" x="52" y="274" text-anchor="end">0</text>
+  <text class="mono" x="52" y="230" text-anchor="end">150</text>
+  <text class="mono" x="52" y="186" text-anchor="end">300</text>
+  <text class="mono" x="52" y="142" text-anchor="end">450</text>
+  <text class="mono" x="52" y="98"  text-anchor="end">600</text>
+
+  <!-- Scale: y = 270 - val * (176 / 600) = 270 - val * 0.29333 -->
+  <!-- Group 1: Base Port (56b3560) cx=140 -->
+  <rect x="82"  y="210" width="26" height="60"  rx="3" fill="#58a6ff" />
+  <text class="val" x="95"  y="205" text-anchor="middle">205</text>
+  <rect x="112" y="250" width="26" height="20"  rx="3" fill="#3fb950" />
+  <text class="val" x="125" y="245" text-anchor="middle">69</text>
+  <rect x="142" y="217" width="26" height="53"  rx="3" fill="#d29922" />
+  <text class="val" x="155" y="212" text-anchor="middle">181</text>
+  <rect x="172" y="251" width="26" height="19"  rx="3" fill="#bc8cff" />
+  <text class="val" x="185" y="246" text-anchor="middle">632</text>
+  <text class="lbl"  x="140" y="292" text-anchor="middle">Base Port</text>
+  <text class="mono" x="140" y="308" text-anchor="middle">56b3560 (TP4+EP4)</text>
+
+  <!-- Group 2: EXP #1-#2 (328674d) cx=298 -->
+  <rect x="240" y="192" width="26" height="78"  rx="3" fill="#58a6ff" />
+  <text class="val" x="253" y="187" text-anchor="middle">267</text>
+  <rect x="270" y="156" width="26" height="114" rx="3" fill="#3fb950" />
+  <text class="val" x="283" y="151" text-anchor="middle">387</text>
+  <rect x="300" y="123" width="26" height="147" rx="3" fill="#d29922" />
+  <text class="val" x="313" y="118" text-anchor="middle">501</text>
+  <rect x="330" y="199" width="26" height="71"  rx="3" fill="#bc8cff" />
+  <text class="val" x="343" y="194" text-anchor="middle">2.4k</text>
+  <text class="lbl"  x="298" y="292" text-anchor="middle">EXP #1–#2</text>
+  <text class="mono" x="298" y="308" text-anchor="middle">Ring P2P + 188-SM</text>
+
+  <!-- Group 3: EXP #3 (8d6731c) cx=456 -->
+  <rect x="398" y="175" width="26" height="95"  rx="3" fill="#58a6ff" />
+  <text class="val" x="411" y="170" text-anchor="middle">325</text>
+  <rect x="428" y="134" width="26" height="136" rx="3" fill="#3fb950" />
+  <text class="val" x="441" y="129" text-anchor="middle">464</text>
+  <rect x="458" y="106" width="26" height="164" rx="3" fill="#d29922" />
+  <text class="val" x="471" y="101" text-anchor="middle">560</text>
+  <rect x="488" y="188" width="26" height="82"  rx="3" fill="#bc8cff" />
+  <text class="val" x="501" y="183" text-anchor="middle">2.8k</text>
+  <text class="lbl"  x="456" y="292" text-anchor="middle">EXP #3</text>
+  <text class="mono" x="456" y="308" text-anchor="middle">Rayon Engram + Head</text>
+
+  <!-- Group 4: EXP #4-#6 (708ec5f) cx=614 -->
+  <rect x="556" y="176" width="26" height="94"  rx="3" fill="#58a6ff" />
+  <text class="val" x="569" y="171" text-anchor="middle">322</text>
+  <rect x="586" y="117" width="26" height="153" rx="3" fill="#3fb950" />
+  <text class="val" x="599" y="112" text-anchor="middle">520</text>
+  <rect x="616" y="106" width="26" height="164" rx="3" fill="#d29922" />
+  <text class="val" x="629" y="101" text-anchor="middle">559</text>
+  <rect x="646" y="106" width="26" height="164" rx="3" fill="#bc8cff" />
+  <text class="val" x="659" y="101" text-anchor="middle">5.6k</text>
+  <text class="lbl"  x="614" y="292" text-anchor="middle">EXP #4–#6</text>
+  <text class="mono" x="614" y="308" text-anchor="middle">SM120 MoE + 3-Step AR</text>
+
+  <!-- Group 5: EXP #8c (60e620d) cx=772 -->
+  <rect x="714" y="176" width="26" height="94"  rx="3" fill="#58a6ff" />
+  <text class="val" x="727" y="171" text-anchor="middle">320</text>
+  <rect x="744" y="118" width="26" height="152" rx="3" fill="#3fb950" />
+  <text class="val" x="757" y="113" text-anchor="middle">518</text>
+  <rect x="774" y="109" width="26" height="161" rx="3" fill="#d29922" />
+  <text class="val" x="787" y="104" text-anchor="middle">550</text>
+  <rect x="804" y="97"  width="26" height="173" rx="3" fill="#bc8cff" />
+  <text class="val" x="817" y="92"  text-anchor="middle">5.9k</text>
+  <text class="lbl"  x="772" y="292" text-anchor="middle">EXP #8c (Final)</text>
+  <text class="badge" x="772" y="308" text-anchor="middle">7.5× C=4 · 9.3× 4K</text>
+</svg>

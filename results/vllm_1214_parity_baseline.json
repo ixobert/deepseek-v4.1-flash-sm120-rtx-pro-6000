@@ -1,0 +1,32 @@
+{
+  "model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+  "source": "vllm-slot-0 (ghcr.io/local-inference-lab/vllm:release-10152026, TP=4, b12x, dspark, temperature=0.0, thinking=false)",
+  "captured_utc": "2026-12-15T05:59:00Z",
+  "hardware": {
+    "gpus": 4,
+    "model": "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
+    "sm": "12.0",
+    "sms_per_gpu": 188,
+    "p2p_all_to_all": true
+  },
+  "cases": {
+    "factual": {
+      "prompt": "What is the capital of Australia? Answer in one word.",
+      "content": "Canberra",
+      "prompt_tokens": 16,
+      "completion_tokens": 3
+    },
+    "math": {
+      "prompt": "Compute 17 * 23 + 41. Show only the final integer.",
+      "content": "432",
+      "prompt_tokens": 20,
+      "completion_tokens": 2
+    },
+    "python": {
+      "prompt": "Write a Python function fib(n) that prints fib(10).",
+      "content": "# Fibonacci Function\n\nHere's a Python function that computes the nth Fibonacci number, along with a call to print `fib(10)`:\n\n```python\ndef fib(n):\n    \"\"\"Return the nth Fibonacci number (with fib(0) = 0, fib(1) = 1).\"\"\"\n    if n < 0:\n        raise ValueError(\"n must be a non-negative integer\")\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\n\nprint(fib(10))  # Output: 55\n```\n\n## How it works\n\n- **Base cases handled naturally**: Starting with `a = 0` (fib(0)) and `b = 1` (fib(1)), the loop runs `n` times, shifting the pair forward each iteration.\n- **Iterative approach**: O(n) time and O(1) space — much better than naive recursion, which is O(2ⁿ).\n- **Output**: `fib(10)` returns **55**, since the sequence is `0, 1, 1, 2, 3, 5, 8, 13, 21, 34,",
+      "prompt_tokens": 17,
+      "completion_tokens": 256
+    }
+  }
+}

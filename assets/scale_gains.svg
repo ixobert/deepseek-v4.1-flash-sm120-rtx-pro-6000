@@ -1,0 +1,129 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 350" width="880" height="350">
+  <defs>
+    <style>
+      .bg { fill: #0d1117; }
+      .panel { fill: #161b22; stroke: #30363d; stroke-width: 1; }
+      .title { font: 700 15px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .ptitle { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .sub { font: 400 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .lbl { font: 600 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .mono { font: 500 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #8b949e; }
+      .val { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #f0f6fc; }
+      .gain { font: 700 11px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #3fb950; }
+      .grid { stroke: #21262d; stroke-width: 1; stroke-dasharray: 3,3; }
+      .axis { stroke: #30363d; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <rect class="bg" width="880" height="350" rx="10" />
+  <text class="title" x="24" y="30">EXP #8c Large-Scale Gains: High Concurrency (C=1–64) &amp; Long Context (64K–1M)</text>
+  <text class="sub" x="24" y="48">GDDR7 KV residency up to 1M tokens + Pinned-Bounce PCIe Gen5 DMA Prefix Cache + MRU Slot Reuse + 188-SM Indexer</text>
+
+  <!-- Legend -->
+  <rect x="520" y="18" width="10" height="10" rx="2" fill="#8b949e" />
+  <text class="sub" x="535" y="27">EXP #7 io_uring</text>
+  <rect x="640" y="18" width="10" height="10" rx="2" fill="#d29922" />
+  <text class="sub" x="655" y="27">Pre-EXP #8 mmap</text>
+  <rect x="765" y="18" width="10" height="10" rx="2" fill="#58a6ff" />
+  <text class="sub" x="780" y="27">EXP #8c Final</text>
+
+  <!-- LEFT PANEL: 64K-1M Cold Prefill (tok/s) -->
+  <rect class="panel" x="20" y="64" width="412" height="266" rx="8" />
+  <text class="ptitle" x="36" y="88">Cold Prefill Throughput (64K → 1M Context)</text>
+  <line class="axis" x1="68" y1="272" x2="416" y2="272" />
+  <line class="grid" x1="68" y1="230" x2="416" y2="230" />
+  <line class="grid" x1="68" y1="188" x2="416" y2="188" />
+  <line class="grid" x1="68" y1="146" x2="416" y2="146" />
+  <line class="grid" x1="68" y1="104" x2="416" y2="104" />
+  <text class="mono" x="62" y="276" text-anchor="end">0</text>
+  <text class="mono" x="62" y="234" text-anchor="end">2k</text>
+  <text class="mono" x="62" y="192" text-anchor="end">4k</text>
+  <text class="mono" x="62" y="150" text-anchor="end">6k</text>
+  <text class="mono" x="62" y="108" text-anchor="end">8k</text>
+
+  <!-- Left scale: 8000 tok/s = 168px => 0.021 px/(tok/s) -->
+  <!-- 64K: 1743, 2007, 6130 -->
+  <rect x="82"  y="235" width="20" height="37"  rx="2" fill="#8b949e" />
+  <rect x="105" y="230" width="20" height="42"  rx="2" fill="#d29922" />
+  <rect x="128" y="143" width="20" height="129" rx="2" fill="#58a6ff" />
+  <text class="val"  x="138" y="138" text-anchor="middle">6.1k</text>
+  <text class="lbl"  x="115" y="290" text-anchor="middle">64K</text>
+  <text class="gain" x="115" y="306" text-anchor="middle">3.05×</text>
+
+  <!-- 128K: 915, 958, 7237 -->
+  <rect x="169" y="253" width="20" height="19"  rx="2" fill="#8b949e" />
+  <rect x="192" y="252" width="20" height="20"  rx="2" fill="#d29922" />
+  <rect x="215" y="120" width="20" height="152" rx="2" fill="#58a6ff" />
+  <text class="val"  x="225" y="115" text-anchor="middle">7.2k</text>
+  <text class="lbl"  x="202" y="290" text-anchor="middle">128K</text>
+  <text class="gain" x="202" y="306" text-anchor="middle">7.56×</text>
+
+  <!-- 256K: 649, 664, 7557 -->
+  <rect x="256" y="258" width="20" height="14"  rx="2" fill="#8b949e" />
+  <rect x="279" y="258" width="20" height="14"  rx="2" fill="#d29922" />
+  <rect x="302" y="113" width="20" height="159" rx="2" fill="#58a6ff" />
+  <text class="val"  x="312" y="108" text-anchor="middle">7.6k</text>
+  <text class="lbl"  x="289" y="290" text-anchor="middle">256K</text>
+  <text class="gain" x="289" y="306" text-anchor="middle">11.4×</text>
+
+  <!-- 1M (996K): 6768 -->
+  <rect x="360" y="130" width="26" height="142" rx="2" fill="#58a6ff" />
+  <text class="val"  x="373" y="125" text-anchor="middle">6.8k</text>
+  <text class="lbl"  x="373" y="290" text-anchor="middle">1M (996K)</text>
+  <text class="gain" x="373" y="306" text-anchor="middle">10/10 exact</text>
+
+  <!-- RIGHT PANEL: Concurrency & Long-Ctx Decode (tok/s) -->
+  <rect class="panel" x="448" y="64" width="412" height="266" rx="8" />
+  <text class="ptitle" x="464" y="88">Aggregate Decode Throughput (tok/s)</text>
+  <line class="axis" x1="496" y1="272" x2="844" y2="272" />
+  <line class="grid" x1="496" y1="230" x2="844" y2="230" />
+  <line class="grid" x1="496" y1="188" x2="844" y2="188" />
+  <line class="grid" x1="496" y1="146" x2="844" y2="146" />
+  <line class="grid" x1="496" y1="104" x2="844" y2="104" />
+  <text class="mono" x="490" y="276" text-anchor="end">0</text>
+  <text class="mono" x="490" y="234" text-anchor="end">250</text>
+  <text class="mono" x="490" y="192" text-anchor="end">500</text>
+  <text class="mono" x="490" y="150" text-anchor="end">750</text>
+  <text class="mono" x="490" y="108" text-anchor="end">1000</text>
+
+  <!-- Right scale: 1000 tok/s = 168px => 0.168 px/(tok/s) -->
+  <!-- C=16 6K: 357, 490, 608 -->
+  <rect x="506" y="212" width="16" height="60"  rx="2" fill="#8b949e" />
+  <rect x="524" y="190" width="16" height="82"  rx="2" fill="#d29922" />
+  <rect x="542" y="170" width="16" height="102" rx="2" fill="#58a6ff" />
+  <text class="val"  x="550" y="165" text-anchor="middle">608</text>
+  <text class="lbl"  x="532" y="290" text-anchor="middle">C=16 6K</text>
+  <text class="gain" x="532" y="306" text-anchor="middle">+24%</text>
+
+  <!-- C=64 6K: 535, 681, 911 -->
+  <rect x="576" y="182" width="16" height="90"  rx="2" fill="#8b949e" />
+  <rect x="594" y="158" width="16" height="114" rx="2" fill="#d29922" />
+  <rect x="612" y="119" width="16" height="153" rx="2" fill="#58a6ff" />
+  <text class="val"  x="620" y="114" text-anchor="middle">911</text>
+  <text class="lbl"  x="602" y="290" text-anchor="middle">C=64 6K</text>
+  <text class="gain" x="602" y="306" text-anchor="middle">+34%</text>
+
+  <!-- C=8 64K: 122, 157, 382 -->
+  <rect x="646" y="252" width="16" height="20"  rx="2" fill="#8b949e" />
+  <rect x="664" y="246" width="16" height="26"  rx="2" fill="#d29922" />
+  <rect x="682" y="208" width="16" height="64"  rx="2" fill="#58a6ff" />
+  <text class="val"  x="690" y="203" text-anchor="middle">382</text>
+  <text class="lbl"  x="672" y="290" text-anchor="middle">C=8 64K</text>
+  <text class="gain" x="672" y="306" text-anchor="middle">2.43×</text>
+
+  <!-- C=8 128K: 58, 84, 331 -->
+  <rect x="716" y="262" width="16" height="10"  rx="2" fill="#8b949e" />
+  <rect x="734" y="258" width="16" height="14"  rx="2" fill="#d29922" />
+  <rect x="752" y="216" width="16" height="56"  rx="2" fill="#58a6ff" />
+  <text class="val"  x="760" y="211" text-anchor="middle">331</text>
+  <text class="lbl"  x="742" y="290" text-anchor="middle">C=8 128K</text>
+  <text class="gain" x="742" y="306" text-anchor="middle">3.93×</text>
+
+  <!-- C=4 256K: 34, 36, 233 -->
+  <rect x="786" y="266" width="16" height="6"   rx="2" fill="#8b949e" />
+  <rect x="804" y="266" width="16" height="6"   rx="2" fill="#d29922" />
+  <rect x="822" y="233" width="16" height="39"  rx="2" fill="#58a6ff" />
+  <text class="val"  x="830" y="228" text-anchor="middle">233</text>
+  <text class="lbl"  x="812" y="290" text-anchor="middle">C=4 256K</text>
+  <text class="gain" x="812" y="306" text-anchor="middle">6.49×</text>
+</svg>
