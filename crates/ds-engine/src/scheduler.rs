@@ -994,7 +994,7 @@ impl EngineHandle {
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
-                                            free_slots.push_back(seq.seq_slot);
+                                            free_slots.push_front(seq.seq_slot);
                                             let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                         }
                                     }
@@ -1126,7 +1126,7 @@ impl EngineHandle {
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
-                                                    free_slots.push_back(seq.seq_slot);
+                                                    free_slots.push_front(seq.seq_slot);
                                                     let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                                 }
                                             }
@@ -1271,7 +1271,7 @@ impl EngineHandle {
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
-                                                    free_slots.push_back(seq.seq_slot);
+                                                    free_slots.push_front(seq.seq_slot);
                                                     let _ =
                                                         seq.tx.send(StreamEvent::Error(msg.clone()));
                                                 }
@@ -1434,7 +1434,7 @@ impl EngineHandle {
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
-                                            free_slots.push_back(seq.seq_slot);
+                                            free_slots.push_front(seq.seq_slot);
                                             let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                         }
                                         drop(batch_tids);
@@ -1506,7 +1506,7 @@ impl EngineHandle {
                                     kv.release_blocks(&seq.kv_blocks);
                                     reserved_decode_blocks =
                                         reserved_decode_blocks.saturating_sub(seq.reserved_decode_blocks);
-                                    free_slots.push_back(seq.seq_slot);
+                                    free_slots.push_front(seq.seq_slot);
                                     let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                 }
                                 drop(batch_tids);
@@ -1929,7 +1929,7 @@ fn prune_cancelled_active(
             kv.release_blocks(&cancelled.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(cancelled.reserved_decode_blocks);
-            free_slots.push_back(cancelled.seq_slot);
+            free_slots.push_front(cancelled.seq_slot);
         } else {
             i += 1;
         }
@@ -2077,7 +2077,7 @@ fn deliver_step_and_retire(
             kv.release_blocks(&failed.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(failed.reserved_decode_blocks);
-            free_slots.push_back(failed.seq_slot);
+            free_slots.push_front(failed.seq_slot);
             let _ = failed
                 .tx
                 .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
@@ -2135,7 +2135,7 @@ fn deliver_step_and_retire(
             kv.release_blocks(&done.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
-            free_slots.push_back(done.seq_slot);
+            free_slots.push_front(done.seq_slot);
             let _ = done.tx.send(StreamEvent::Finished {
                 finish_reason: reason,
                 prompt_tokens: done.req.prompt_tokens.len(),
@@ -2300,7 +2300,7 @@ fn emit_gb300_tokens_and_retire(
         kv.release_blocks(&failed.kv_blocks);
         *reserved_decode_blocks =
             reserved_decode_blocks.saturating_sub(failed.reserved_decode_blocks);
-        free_slots.push_back(failed.seq_slot);
+        free_slots.push_front(failed.seq_slot);
         let _ = failed
             .tx
             .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
@@ -2382,7 +2382,7 @@ fn emit_gb300_tokens_and_retire(
         kv.release_blocks(&done.kv_blocks);
         *reserved_decode_blocks =
             reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
-        free_slots.push_back(done.seq_slot);
+        free_slots.push_front(done.seq_slot);
         let _ = done.tx.send(StreamEvent::Finished {
             finish_reason: reason,
             prompt_tokens: done.req.prompt_tokens.len(),
