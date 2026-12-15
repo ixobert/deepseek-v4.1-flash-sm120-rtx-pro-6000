@@ -1068,6 +1068,7 @@ impl Gb300ModelRunner {
                 out_ids[s_idx] = first_tok;
             }
         }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let key = (nb, ks);
         let has_graph = self.dspark().draft_batch_graphs.contains_key(&key);
         if has_graph {

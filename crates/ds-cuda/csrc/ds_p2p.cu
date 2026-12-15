@@ -116,7 +116,7 @@ __device__ __forceinline__ void p2p_barrier_phase(
 #pragma unroll
         for (int p = 0; p < P2P_MAX_RANKS; ++p) {
             if (p < ws) {
-                while (p2p_ld_acquire_sys(&my_flags[p]) < epoch) {}
+                while (static_cast<int32_t>(p2p_ld_acquire_sys(&my_flags[p]) - epoch) < 0) {}
             }
         }
     }
@@ -821,8 +821,7 @@ __device__ __forceinline__ uint4 p2p_combine_shared_and_owned_partials_bf16(
     const int idx_base = row * topk;
     for (int sk = 0; sk < topk; ++sk) {
         int raw_e = __ldg(moe_indices + idx_base + sk);
-        int e = (raw_e >= 0) ? raw_e : 0;
-        if ((e % ws) == rank) {
+        if (raw_e >= 0 && (raw_e % ws) == rank) {
             const float* pbase = moe_partials_f32 + static_cast<size_t>(idx_base + sk) * hidden_dim + col;
             float4 p0 = __ldg(reinterpret_cast<const float4*>(pbase));
             float4 p1 = __ldg(reinterpret_cast<const float4*>(pbase + 4));
@@ -1096,8 +1095,7 @@ __device__ __forceinline__ float4 p2p_sum_owned_partials_f32(
     float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
     for (int sk = 0; sk < topk; ++sk) {
         int raw_e = __ldg(moe_indices + idx_base + sk);
-        int e = (raw_e >= 0) ? raw_e : 0;
-        if ((e % ws) == rank) {
+        if (raw_e >= 0 && (raw_e % ws) == rank) {
             float4 p = __ldg(reinterpret_cast<const float4*>(
                 moe_partials_f32 + static_cast<size_t>(idx_base + sk) * hidden_dim + col));
             acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
@@ -1250,8 +1248,8 @@ struct alignas(8) P2pArgmaxPair {
 };
 
 __device__ __forceinline__ bool p2p_argmax_better(float av, uint32_t ai, float bv, uint32_t bi) {
-    if (ai == DS_INVALID_TOKEN_ID) return false;
-    if (bi == DS_INVALID_TOKEN_ID) return true;
+    if (ai == DS_INVALID_TOKEN_ID || !isfinite(av)) return false;
+    if (bi == DS_INVALID_TOKEN_ID || !isfinite(bv)) return true;
     return (av > bv) || (av == bv && ai < bi);
 }
 

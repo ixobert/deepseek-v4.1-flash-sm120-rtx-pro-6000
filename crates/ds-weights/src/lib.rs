@@ -158,6 +158,7 @@ pub struct SafetensorsStore {
     model_dir: PathBuf,
     shards: Vec<Mmap>,
     shard_files: Vec<File>,
+    shard_paths: Vec<PathBuf>,
     is_engram_shard: Vec<bool>,
     tensors: HashMap<String, TensorMeta>,
 }
@@ -187,8 +188,8 @@ pub struct ResidencySummary {
     pub skipped_bytes: usize,
 }
 
-/// One parsed safetensors shard: zero-copy view, owning file, Engram flag, and its tensors.
-type ParsedShard = (Mmap, File, bool, Vec<TensorMeta>);
+/// One parsed safetensors shard: zero-copy view, owning file, path, Engram flag, and its tensors.
+type ParsedShard = (Mmap, File, PathBuf, bool, Vec<TensorMeta>);
 
 impl SafetensorsStore {
     /// Open and parse headers of all safetensors shards in parallel using Rayon across Grace cores.
@@ -255,19 +256,21 @@ impl SafetensorsStore {
                         tier,
                     });
                 }
-                Ok((mmap, file, has_engram_embed, metas))
+                Ok((mmap, file, path, has_engram_embed, metas))
             })
             .collect();
 
         let parsed = parsed?;
-        let total_tensors: usize = parsed.iter().map(|(_, _, _, m)| m.len()).sum();
+        let total_tensors: usize = parsed.iter().map(|(_, _, _, _, m)| m.len()).sum();
         let mut shards = Vec::with_capacity(parsed.len());
         let mut shard_files_out = Vec::with_capacity(parsed.len());
+        let mut shard_paths_out = Vec::with_capacity(parsed.len());
         let mut is_engram_shard = Vec::with_capacity(parsed.len());
         let mut tensors = HashMap::with_capacity(total_tensors);
-        for (mmap, file, is_eng, metas) in parsed {
+        for (mmap, file, path, is_eng, metas) in parsed {
             shards.push(mmap);
             shard_files_out.push(file);
+            shard_paths_out.push(path);
             is_engram_shard.push(is_eng);
             for meta in metas {
                 tensors.insert(meta.name.clone(), meta);
@@ -278,6 +281,7 @@ impl SafetensorsStore {
             model_dir,
             shards,
             shard_files: shard_files_out,
+            shard_paths: shard_paths_out,
             is_engram_shard,
             tensors,
         })
@@ -497,6 +501,23 @@ impl SafetensorsStore {
                 }
             }
         }
+    }
+
+    /// Return `(shard_path, file_offset, byte_len)` for direct `O_DIRECT` / `io_uring` access.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not present in the checkpoint index.
+    pub fn tensor_disk_location(&self, name: &str) -> Result<(&Path, usize, usize)> {
+        let meta = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("missing tensor in safetensors store: {name}"))?;
+        Ok((
+            self.shard_paths[meta.shard_idx].as_path(),
+            meta.file_offset,
+            meta.byte_len,
+        ))
     }
 
     /// Directory holding the safetensors shards.

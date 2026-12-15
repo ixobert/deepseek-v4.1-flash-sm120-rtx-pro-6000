@@ -3543,14 +3543,21 @@ impl Gb300ModelRunner {
         scratch.d_win_idxs.copy_from_host(&win_idxs, &stream)?;
         scratch.window_kv.zero_async(&stream)?;
         scratch.sub_out_f32.zero_async(&stream)?;
-        on_phase("Placing hot KV pages in HBM / binding overflow to Grace");
-        // GPU-first-touch the first 32,768 tokens/slot (~1.56 GiB total across 16 slots = 524k HBM KV tokens)
-        // of ATS compress_kv/index_k so GB300 ATS places hot KV pages in 8 TB/s HBM3e + 114 MiB GPU L2
-        // (NUMA Node 1), while tokens 32k..1M transparently bind to 494 GiB Grace LPDDR5x (NUMA Node 0)!
-        let gpu_prefault_toks: usize = 32_768;        for src in 0..4 {
+        on_phase("Placing hot KV pages in VRAM / binding >256k overflow to host RAM");
+        // Eagerly prefault the first 8,192 tokens/slot (~1.56 GiB at max_batch=64) so ~16.8 GiB
+        // GDDR7 stays free per GPU for demand-paged long-context KV (`compress_kv`/`index_k` =
+        // 3.2 KB/tok -> 4x256k or 8x128k takes only 3.28 GiB VRAM!). Only advise host RAM overflow
+        // past `kv_vram_max_toks` (default 262,144 tokens, override via `DS_KV_VRAM_MAX_TOKS`).
+        let gpu_prefault_toks: usize = 8_192;
+        let kv_vram_max_toks: usize = std::env::var("DS_KV_VRAM_MAX_TOKS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(262_144);
+        for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let pf_comp = (gpu_prefault_toks / ratio).min(clen);            check_cuda(
+            let pf_comp = (gpu_prefault_toks / ratio).min(clen);
+            check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
                     ffi::ds_zero_u16_strided(
@@ -3577,19 +3584,18 @@ impl Gb300ModelRunner {
                 "gpu_prefault_index_k",
             )?;
         }
-        // Bind overflow KV tail `[GPU_PREFAULT_TOKS .. max_seq_len)` of every slot strictly to
-        // Linux NUMA Node 0 (494 GiB Grace LPDDR5x) via `mbind(MPOL_BIND)` so ATS GPU first-touch
-        // on long contexts (>8k tokens) NEVER drains GB300 HBM3e (NUMA Node 1) to exhaustion!
-        // Verified by `specs/Gb300Engine.tla` (`NoHbmExhaustion`).
+        // Bind extreme overflow KV tail `[kv_vram_max_toks .. max_seq_len)` of every slot to host
+        // RAM so 512k..1M contexts never exhaust VRAM while 0..256k stays 100% in 1.8 TB/s GDDR7!
         let mut bound_overflow_bytes = 0usize;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let pf_comp = (gpu_prefault_toks / ratio).min(clen);            if pf_comp < clen {
-                let tail = clen - pf_comp;
+            let ov_comp = (kv_vram_max_toks / ratio).min(clen);
+            if ov_comp < clen {
+                let tail = clen - ov_comp;
                 for slot in 0..max_batch {
-                    let comp_off = (slot * clen + pf_comp) * ds41::HEAD_DIM;
-                    let idx_off = (slot * clen + pf_comp) * ds41::INDEX_HEAD_DIM;
+                    let comp_off = (slot * clen + ov_comp) * ds41::HEAD_DIM;
+                    let idx_off = (slot * clen + ov_comp) * ds41::INDEX_HEAD_DIM;
                     match scratch.compress_kv[src].bind_range_node0(comp_off, tail * ds41::HEAD_DIM) {
                         Ok(b) => bound_overflow_bytes += b,
                         Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) compress_kv overflow failed"),
@@ -3603,7 +3609,9 @@ impl Gb300ModelRunner {
         }
         info!(
             bound_overflow_gib = format_args!("{:.2}", size_f64(bound_overflow_bytes) / (1024.0 * 1024.0 * 1024.0)),
-            gpu_prefault_toks = gpu_prefault_toks,            "Bound ATS KV overflow tail [8k..1M) strictly to Grace NUMA Node 0 (HBM3e protected)"
+            gpu_prefault_toks,
+            kv_vram_max_toks,
+            "KV cache configured for GDDR7 residency up to kv_vram_max_toks with host overflow tail"
         );
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
         for buf in &mut scratch.comp_sc_state { buf.zero_async(&stream)?; }

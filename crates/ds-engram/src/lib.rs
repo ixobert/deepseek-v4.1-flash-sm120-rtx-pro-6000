@@ -19,6 +19,9 @@ use tokenizers::normalizers::{
 };
 use tokenizers::{NormalizedString, Normalizer, Tokenizer};
 
+mod uring_store;
+pub use uring_store::EngramUringStore;
+
 /// Exact hash multipliers matching `engram.py` (`np.random.default_rng(10007 * layer_id)`)
 /// for DeepSeek-V4.1-Flash-1017 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
 pub const ENGRAM_MULTIPLIERS: [[i64; ds41::ENGRAM_MAX_NGRAM_SIZE]; 2] = [
@@ -376,6 +379,8 @@ pub struct EngramHasher {
     pub fp8_lut: [f32; 256],
     /// 256-entry FP8 E4M3FN -> BF16 bit-pattern lookup table (dequant fast path).
     pub fp8_bf16_lut: [u16; 256],
+    /// Optional MFlashKV-inspired batched `io_uring` (`O_DIRECT`) + pinned scales + CLOCK hot-row cache.
+    uring: Option<EngramUringStore>,
 }
 
 impl Debug for EngramHasher {
@@ -437,7 +442,68 @@ impl EngramHasher {
             pad_compressed_id,
             fp8_lut,
             fp8_bf16_lut,
+            uring: None,
         }
+    }
+
+    /// Initialize the Engram storage backend from `DS_ENGRAM_BACKEND` (`mmap` default, or `uring`
+    /// opt-in for batched `io_uring` `O_DIRECT` + pinned scales + `DS_ENGRAM_CACHE_GIB` CLOCK cache).
+    ///
+    /// On default `mmap`, asynchronously prefetches only the `5.72 GiB` `F8_E8M0` scale tables via
+    /// `POSIX_FADV_WILLNEED` so scale lookups never fault while leaving remaining host RAM to
+    /// Linux's dynamic page cache for the `183 GiB` weights.
+    pub fn init_backend_from_env(&mut self, store: &SafetensorsStore) {
+        let mode = std::env::var("DS_ENGRAM_BACKEND").unwrap_or_else(|_| "mmap".to_string());
+        if !mode.eq_ignore_ascii_case("uring") {
+            self.uring = None;
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::io::AsRawFd;
+                for name in [
+                    "layers.1.engram.embed.scale",
+                    "layers.14.engram.embed.scale",
+                ] {
+                    if let Ok((path, off, len)) = store.tensor_disk_location(name)
+                        && let Ok(f) = std::fs::File::open(path)
+                    {
+                        let off_i64 = i64::try_from(off).unwrap_or(0);
+                        let len_i64 = i64::try_from(len).unwrap_or(0);
+                        // SAFETY: advisory kernel readahead hint on live fd for the 2.86 GiB scale range.
+                        unsafe {
+                            libc::posix_fadvise(
+                                f.as_raw_fd(),
+                                off_i64,
+                                len_i64,
+                                libc::POSIX_FADV_WILLNEED,
+                            );
+                        }
+                    }
+                }
+            }
+            tracing::info!("Engram backend: parallel mmap (5.72 GiB scales WILLNEED prefetched)");
+            return;
+        }
+        let cache_gib = std::env::var("DS_ENGRAM_CACHE_GIB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(16);
+        match EngramUringStore::open(store, cache_gib) {
+            Ok(u) => {
+                self.uring = Some(u);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "Engram io_uring backend unavailable; falling back to parallel mmap"
+                );
+                self.uring = None;
+            }
+        }
+    }
+
+    /// Return `(hits, misses, blocks_read)` for `layer_idx` if the `io_uring` backend is active.
+    pub fn uring_stats(&self, layer_idx: usize) -> Option<(u64, u64, u64)> {
+        self.uring.as_ref().map(|u| u.stats(layer_idx))
     }
 
     /// Map a checkpoint token id to its compressed Engram id (pad on unlisted ids).
@@ -679,6 +745,43 @@ impl EngramHasher {
         }
         if n_tokens == 0 {
             return Ok(());
+        }
+
+        if let Some(ref uring) = self.uring {
+            if n_tokens < 32 {
+                let mut all_hashes = [0u64; 31 * COLS];
+                let n_rows = n_tokens * COLS;
+                for i in 0..n_tokens {
+                    let slot: &mut [u64; COLS] = (&mut all_hashes[i * COLS..(i + 1) * COLS])
+                        .try_into()
+                        .expect("a hash row is exactly ENGRAM_HASH_COLS wide");
+                    self.hash_single(layer_idx, &engram_histories[i], token_ids[i], slot);
+                }
+                return uring.gather_dequant_rows(
+                    layer_idx,
+                    &all_hashes[..n_rows],
+                    out_bf16,
+                    &self.fp8_lut,
+                    &self.fp8_bf16_lut,
+                );
+            }
+            let mut hashes = vec![0u64; n_tokens * COLS];
+            hashes
+                .par_chunks_exact_mut(COLS)
+                .enumerate()
+                .for_each(|(i, dst)| {
+                    let slot: &mut [u64; COLS] = dst
+                        .try_into()
+                        .expect("a hash row is exactly ENGRAM_HASH_COLS wide");
+                    self.hash_single(layer_idx, &engram_histories[i], token_ids[i], slot);
+                });
+            return uring.gather_dequant_rows(
+                layer_idx,
+                &hashes,
+                out_bf16,
+                &self.fp8_lut,
+                &self.fp8_bf16_lut,
+            );
         }
 
         if n_tokens < 32 {
@@ -937,6 +1040,91 @@ mod tests {
                     ref_out[idx].to_bits(),
                     "bit mismatch at M={m}, idx={idx}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn uring_store_matches_mmap_bit_exact() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
+        if !dir.join("tokenizer.json").exists() {
+            return;
+        }
+        let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("load tokenizer");
+        let store = SafetensorsStore::open(&dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
+            .expect("open store");
+        let tables = EngramTables::from_store(&store).expect("engram tables");
+
+        let mmap_hasher = EngramHasher::from_tokenizer(&tok);
+        let mut uring_hasher = EngramHasher::from_tokenizer(&tok);
+        let Ok(u) = EngramUringStore::open(&store, 1) else {
+            panic!("EngramUringStore::open failed (ensure --security-opt seccomp=unconfined)");
+        };
+        uring_hasher.uring = Some(u);
+
+        for layer_idx in 0..2usize {
+            for &m in &[1usize, 6, 16, 64, 256] {
+                let tokens: Vec<u32> = (0..m)
+                    .map(|i| u32::try_from((i * 104_729 + 17 + layer_idx * 997) % 100_000).unwrap())
+                    .collect();
+                let mut hists = Vec::with_capacity(m);
+                let mut cur = [mmap_hasher.pad_compressed_id(); 3];
+                for &t in &tokens {
+                    hists.push(cur);
+                    cur = [cur[1], cur[2], mmap_hasher.compress_id(t)];
+                }
+                let mut mmap_out =
+                    vec![bf16::ZERO; m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
+                let mut uring_cold = vec![bf16::ZERO; mmap_out.len()];
+                let mut uring_warm = vec![bf16::ZERO; mmap_out.len()];
+
+                mmap_hasher
+                    .hash_and_gather_dequant_bf16(
+                        layer_idx,
+                        &tokens,
+                        &hists,
+                        tables.weight[layer_idx],
+                        tables.scale[layer_idx],
+                        &mut mmap_out,
+                    )
+                    .expect("mmap gather");
+                // Pass 1: cold O_DIRECT io_uring misses -> populates CLOCK cache
+                uring_hasher
+                    .hash_and_gather_dequant_bf16(
+                        layer_idx,
+                        &tokens,
+                        &hists,
+                        tables.weight[layer_idx],
+                        tables.scale[layer_idx],
+                        &mut uring_cold,
+                    )
+                    .expect("uring cold gather");
+                // Pass 2: warm CLOCK hot-row cache hits!
+                uring_hasher
+                    .hash_and_gather_dequant_bf16(
+                        layer_idx,
+                        &tokens,
+                        &hists,
+                        tables.weight[layer_idx],
+                        tables.scale[layer_idx],
+                        &mut uring_warm,
+                    )
+                    .expect("uring warm gather");
+
+                for idx in 0..mmap_out.len() {
+                    assert_eq!(
+                        uring_cold[idx].to_bits(),
+                        mmap_out[idx].to_bits(),
+                        "uring cold mismatch at layer={layer_idx} M={m} idx={idx}"
+                    );
+                    assert_eq!(
+                        uring_warm[idx].to_bits(),
+                        mmap_out[idx].to_bits(),
+                        "uring warm mismatch at layer={layer_idx} M={m} idx={idx}"
+                    );
+                }
             }
         }
     }

@@ -5555,14 +5555,14 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         cand_blocks == nullptr || index_n_heads != 32 || index_head_dim != 128) {
         if (index_n_heads == 32 && index_head_dim == 128) {
             if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
-                int k_splits = max(1, 160 / n_tokens);
+                int k_splits = max(1, 188 / n_tokens);
                 dim3 grid_s(k_splits, n_tokens);
                 indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                     index_topk, compress_ratio, max_comp_len, score_stride);
             } else if (n_tokens <= 8) {
                 // B=2..8 (incl. B=6 DSpark-5 verify) on L2/8/14: 6x less index_k traffic across SMs!
-                dim3 grid_s(1, 160);
+                dim3 grid_s(1, 188);
                 indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
                     n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
@@ -5570,7 +5570,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
             } else if (n_tokens >= 32) {
                 ensure_idx_tc5_smem_attr();
                 int q_tiles = (n_tokens + 7) / 8;
-                int k_splits = max(1, 152 / q_tiles);
+                int k_splits = max(1, 188 / q_tiles);
                 dim3 grid_s(q_tiles, k_splits);
                 indexer_score_tc5_shared_m128n256_kernel<<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
@@ -5578,7 +5578,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
 #endif
             } else {
                 int q_tiles = (n_tokens + 15) / 16;
-                int k_splits = max(1, 148 / q_tiles);
+                int k_splits = max(1, 188 / q_tiles);
                 dim3 grid_s(q_tiles, k_splits);
                 indexer_score_tc_qtiled_32x128_kernel<false, 16><<<grid_s, 512, 0, st>>>(
                     q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
@@ -5596,14 +5596,14 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
     }
     if (cand_mode == 1) {
         if (n_tokens == 1 || (n_tokens > 8 && n_tokens <= 12)) {
-            int k_splits = max(1, 160 / n_tokens);
+            int k_splits = max(1, 188 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
                 index_topk, compress_ratio, max_comp_len, score_stride);
         } else if (n_tokens <= 8) {
             // L20 full-context indexer: 6x fewer index_k reads!
-            dim3 grid_s(1, 160);
+            dim3 grid_s(1, 188);
             indexer_score_tc_qtiled_32x128_kernel<false, 8><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, 0);
@@ -5611,7 +5611,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         } else if (n_tokens >= 32) {
             ensure_idx_tc5_smem_attr();
             int q_tiles = (n_tokens + 7) / 8;
-            int k_splits = max(1, 152 / q_tiles);
+            int k_splits = max(1, 188 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc5_shared_m128n256_kernel<<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
@@ -5619,7 +5619,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
 #endif
         } else {
             int q_tiles = (n_tokens + 15) / 16;
-            int k_splits = max(1, 148 / q_tiles);
+            int k_splits = max(1, 188 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc_qtiled_32x128_kernel<false, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, nullptr, score_scratch,
@@ -5638,7 +5638,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         if (n_tokens >= 2 && n_tokens <= 8 && score_stride >= max_comp_len) {
             // B=2..8 (incl. B=6 DSpark-5 verify) on L24..39: shared-SMEM up to 96k ctx (65.8us -> 11.2us,
             // 5.9x faster!), seamless candidate-only fallback at 96k..1M ctx, 100% bit-exact via SHARED_SCORES!
-            dim3 grid_s(1, 160);
+            dim3 grid_s(1, 188);
             indexer_score_tc_qtiled_32x128_kernel<true, 8, true><<<grid_s, 256, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
                 n_tokens, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
@@ -5646,7 +5646,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
                 pos_ids, score_scratch, cand_blocks, topk_idxs,
                 window_size, ring_cap, index_topk, compress_ratio, max_comp_len, score_stride, cand_topk_blocks);
         } else if (n_tokens <= 12) {
-            int k_splits = max(1, 148 / n_tokens);
+            int k_splits = max(1, 188 / n_tokens);
             dim3 grid_s(k_splits, n_tokens);
             indexer_score_tc_32x128_candidates_kernel<<<grid_s, 64, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,
@@ -5658,7 +5658,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
         } else if (can_shared_tc5) {
             ensure_idx_tc5_smem_attr();
             int q_tiles = (n_tokens + 7) / 8;
-            int k_splits = max(1, 152 / q_tiles);
+            int k_splits = max(1, 188 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc5_shared_m128n256_kernel<<<grid_s, 512, sizeof(IdxTc5SharedSmem), st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, score_scratch,
@@ -5669,7 +5669,7 @@ int ds_indexer_score_topk_candidates_ring_strided_bf16(
 #endif
         } else {
             int q_tiles = (n_tokens + 15) / 16;
-            int k_splits = max(1, 148 / q_tiles);
+            int k_splits = max(1, 188 / q_tiles);
             dim3 grid_s(q_tiles, k_splits);
             indexer_score_tc_qtiled_32x128_kernel<true, 16><<<grid_s, 512, 0, st>>>(
                 q_idx_bf16, w_idx_f32, index_k_cache, pos_ids, seq_slots, cand_blocks, score_scratch,

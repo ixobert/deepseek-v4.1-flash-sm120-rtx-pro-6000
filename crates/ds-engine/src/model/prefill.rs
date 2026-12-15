@@ -1880,14 +1880,17 @@ impl Gb300ModelRunner {
             }
 
             // Reduce partial shared_w2 + EP routed MoE FP32 sums across all TP/EP ranks!
+            // Default to exact FP32 wire (`ds_p2p_allreduce_f32`) to preserve strict lossless
+            // prediction parity across 40 layers on long prompts; opt-in BF16 wire via
+            // `DS_PREFILL_FFN_AR_BF16=1`.
             let t_after_moe = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
             if self.tp.world_size > 1 {
-                let use_fp32_wire = std::env::var_os("DS_PREFILL_FFN_AR_FP32").is_some();
+                let use_bf16_wire = std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some();
                 check_cuda(
                     // SAFETY: `prefill.sub_out_f32` holds `[k, HIDDEN_SIZE]` FP32 local FFN sum.
                     unsafe {
-                        if use_fp32_wire {
-                            ffi::ds_p2p_allreduce_f32(
+                        if use_bf16_wire {
+                            ffi::ds_p2p_allreduce_f32_via_bf16(
                                 count_i32(self.tp.rank),
                                 prefill.sub_out_f32.as_ptr(),
                                 prefill.sub_out_f32.as_ptr().cast_mut(),
@@ -1895,7 +1898,7 @@ impl Gb300ModelRunner {
                                 s,
                             )
                         } else {
-                            ffi::ds_p2p_allreduce_f32_via_bf16(
+                            ffi::ds_p2p_allreduce_f32(
                                 count_i32(self.tp.rank),
                                 prefill.sub_out_f32.as_ptr(),
                                 prefill.sub_out_f32.as_ptr().cast_mut(),

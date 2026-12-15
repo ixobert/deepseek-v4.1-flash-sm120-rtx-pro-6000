@@ -436,8 +436,10 @@ impl EngineHandle {
                     ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8),
                 )?);
                 let engram_hasher = if let Some(ref tok) = tokenizer {
-                    on_phase("Building Engram 99K compressed-vocab hasher (Grace CPU, 0 HBM)");
-                    Some(Arc::new(EngramHasher::from_tokenizer(tok.inner())))
+                    on_phase("Building Engram 99K hasher & pinning 5.72 GiB scales (io_uring)");
+                    let mut h = EngramHasher::from_tokenizer(tok.inner());
+                    h.init_backend_from_env(&store);
+                    Some(Arc::new(h))
                 } else {
                     None
                 };
@@ -2201,7 +2203,8 @@ fn compute_shared_prefix_target(
             best_shared = Some(best_shared.map_or(lcp, |prev| prev.min(lcp)));
         }
     }
-    best_shared.or(Some(plen - 1))
+    let newly_prefilled = (plen - 1).saturating_sub(seq.cached_tokens);
+    best_shared.or_else(|| (seq.cached_tokens == 0 || newly_prefilled >= 256).then_some(plen - 1))
 }
 
 #[expect(

@@ -199,6 +199,8 @@ impl Gb300ModelRunner {
             return Ok(());
         }
         self.flush_async_prefill()?;
+        let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
+        let t_save0 = if prof { Some(Instant::now()) } else { None };
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
         if self.prefix_cache.iter().any(|(s, _)| s.prefix_tokens.as_slice() == prefix_tokens) {
             return Ok(());
@@ -333,29 +335,89 @@ impl Gb300ModelRunner {
             comp_sc_state.push(scs);
         }
 
-        // Direct 72-core Grace ATS copy of compress_kv & index_k into plain Grace Vec<u16>
-        // (ZERO cudaHostAlloc, ZERO cudaMemcpy -> ~0.4 ms for 50k tokens!).
+        // Pinned-bounce GPU DMA D2H of compress_kv & index_k into host Vec<u16> so UVM KV pages
+        // stay 100% resident in 1.8 TB/s GDDR7 AND PCIe Gen5 DMA runs at full pinned speed
+        // (zero GPU->CPU UVM migration faults AND zero slow pageable-from-managed driver staging!).
         let mut compress_kv = Vec::with_capacity(4);
         let mut index_k = Vec::with_capacity(4);
         let mut approx_bytes = win_total * 2 + 6 * st_elems * 4;
         if mtp_window_kv.is_some() {
             approx_bytes += mtp_total * 2;
         }
+        let bounce_cap = self
+            .prefix_bounce_u16
+            .as_ref()
+            .expect("prefix_bounce_u16 allocated for full runner")
+            .len();
+        let bounce_mut_ptr = self
+            .prefix_bounce_u16
+            .as_mut()
+            .expect("prefix_bounce_u16 allocated for full runner")
+            .as_mut_ptr();
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let comp_len = (len / ratio).min(self.scratch.compress_max_lens[src]);
             let c_elems = comp_len * ds41::HEAD_DIM;
             let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
             approx_bytes += (c_elems + i_elems) * 2;
-            let (c_buf, i_buf) = if comp_len > 0 {
+            let mut c_buf = Vec::with_capacity(c_elems);
+            let mut i_buf = Vec::with_capacity(i_elems);
+            if comp_len > 0 {
                 let c_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
                 let i_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                let c_src = &self.scratch.compress_kv[src].as_slice()[c_src_off..c_src_off + c_elems];
-                let i_src = &self.scratch.index_k[src].as_slice()[i_src_off..i_src_off + i_elems];
-                (u16_copy_alloc_thp(c_src), u16_copy_alloc_thp(i_src))
-            } else {
-                (Vec::new(), Vec::new())
-            };
+                let c_dev_base = self.scratch.compress_kv[src].as_ptr();
+                let mut done = 0usize;
+                while done < c_elems {
+                    let n = (c_elems - done).min(bounce_cap);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "pointer offset and pinned D2H DMA are one stream operation"
+                        )]
+                        // SAFETY: `bounce_mut_ptr` has capacity `bounce_cap >= n` and is synced before read.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                bounce_mut_ptr.cast(),
+                                c_dev_base.add(c_src_off + done).cast(),
+                                n * 2,
+                                s,
+                            )
+                        },
+                        "prefix_save_compress_kv_d2h",
+                    )?;
+                    self.stream.sync()?;
+                    // SAFETY: `self.stream.sync()` completed the D2H into `bounce_mut_ptr[..n]`.
+                    let sl = unsafe { std::slice::from_raw_parts(bounce_mut_ptr, n) };
+                    c_buf.extend_from_slice(sl);
+                    done += n;
+                }
+                let i_dev_base = self.scratch.index_k[src].as_ptr();
+                let mut done = 0usize;
+                while done < i_elems {
+                    let n = (i_elems - done).min(bounce_cap);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "pointer offset and pinned D2H DMA are one stream operation"
+                        )]
+                        // SAFETY: `bounce_mut_ptr` has capacity `bounce_cap >= n` and is synced before read.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2h(
+                                bounce_mut_ptr.cast(),
+                                i_dev_base.add(i_src_off + done).cast(),
+                                n * 2,
+                                s,
+                            )
+                        },
+                        "prefix_save_index_k_d2h",
+                    )?;
+                    self.stream.sync()?;
+                    // SAFETY: `self.stream.sync()` completed the D2H into `bounce_mut_ptr[..n]`.
+                    let sl = unsafe { std::slice::from_raw_parts(bounce_mut_ptr, n) };
+                    i_buf.extend_from_slice(sl);
+                    done += n;
+                }
+            }
             compress_kv.push(c_buf);
             index_k.push(i_buf);
         }
@@ -415,6 +477,14 @@ impl Gb300ModelRunner {
                 }),
                 self.prefix_cache_clock,
             ));
+        }
+        if let Some(t0) = t_save0 {
+            tracing::info!(
+                len,
+                approx_mib = format_args!("{:.1}", size_f64(approx_bytes) / (1024.0 * 1024.0)),
+                dur_us = t0.elapsed().as_micros(),
+                "PROFILE_PREFIX_SAVE"
+            );
         }
         Ok(())
     }
@@ -541,6 +611,8 @@ impl Gb300ModelRunner {
             || best_len.saturating_sub(PREFIX_WIN_BLOCK)
                 >= slen.saturating_sub(WINDOW_RING_CAP);
 
+        let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
+        let t_rest0 = if prof { Some(Instant::now()) } else { None };
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::RestorePrefixSnapshot {
                 seq_slot,
@@ -559,6 +631,16 @@ impl Gb300ModelRunner {
         )?;
         if let Some(ref followers) = self.tp_followers {
             followers.wait_all()?;
+        }
+        if let Some(t0) = t_rest0 {
+            tracing::info!(
+                seq_slot,
+                best_len,
+                best_exact,
+                use_tail_ring,
+                dur_us = t0.elapsed().as_micros(),
+                "PROFILE_PREFIX_RESTORE"
+            );
         }
         Ok(Some((best_len, hist, dspark_restored)))
     }
@@ -667,7 +749,12 @@ impl Gb300ModelRunner {
                 }
         } else {
             // Reconstruct the exact 128-token sliding window `[win_start .. best_len)` across
-            // at most two contiguous 128-token `WindowBlock`s into exact `pos % 256` ring slots.
+            // at most two contiguous 128-token `WindowBlock`s via pinned `prefix_bounce_u16`!
+            let bounce_mut_ptr = self
+                .prefix_bounce_u16
+                .as_mut()
+                .expect("prefix_bounce_u16 allocated for full runner")
+                .as_mut_ptr();
             let win_start = best_len.saturating_sub(PREFIX_WIN_BLOCK);
             let mut cur_p = win_start;
             while cur_p < best_len {
@@ -676,23 +763,30 @@ impl Gb300ModelRunner {
                 let n_tok = b_end - cur_p;
                 let src_tok_off = cur_p % PREFIX_WIN_BLOCK;
                 let dst_ring_off = cur_p % WINDOW_RING_CAP;
-                let copy_bytes = n_tok * ds41::HEAD_DIM * 2;
+                let copy_elems = n_tok * ds41::HEAD_DIM;
+                let copy_bytes = copy_elems * 2;
                 let blk = &snap.window_blocks[b_idx];
 
                 for lid in 0..n_layers {
+                    let b_off = lid * win_elems + dst_ring_off * ds41::HEAD_DIM;
+                    let src_off = lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
+                    // SAFETY: `b_off + copy_elems <= win_total`, disjoint from `st_base_u16`.
+                    let b_dst = unsafe {
+                        std::slice::from_raw_parts_mut(bounce_mut_ptr.add(b_off), copy_elems)
+                    };
+                    b_dst.copy_from_slice(&blk.window_kv[src_off..src_off + copy_elems]);
                     let dst_off = (lid * max_b + seq_slot) * win_elems
                         + dst_ring_off * ds41::HEAD_DIM;
-                    let src_off = lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
                             reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
                         )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        // SAFETY: pinned bounce slice stays live until `self.stream.sync()` below.
                         unsafe {
                             ffi::ds_cuda_memcpy_h2d(
                                 self.scratch.window_kv.as_mut_ptr().add(dst_off).cast(),
-                                blk.window_kv.as_ptr().add(src_off).cast(),
+                                bounce_mut_ptr.add(b_off).cast(),
                                 copy_bytes,
                                 s,
                             )
@@ -702,19 +796,25 @@ impl Gb300ModelRunner {
                 }
                 if let (Some(dsp), Some(mtp_buf)) = (&mut self.dspark, &blk.mtp_window_kv) {
                     for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                        let b_off = win_total + m_lid * win_elems + dst_ring_off * ds41::HEAD_DIM;
+                        let src_off = m_lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
+                        // SAFETY: `b_off + copy_elems <= win_total + mtp_total`, disjoint from `st_base_u16`.
+                        let b_dst = unsafe {
+                            std::slice::from_raw_parts_mut(bounce_mut_ptr.add(b_off), copy_elems)
+                        };
+                        b_dst.copy_from_slice(&mtp_buf[src_off..src_off + copy_elems]);
                         let dst_off = (m_lid * max_b + seq_slot) * win_elems
                             + dst_ring_off * ds41::HEAD_DIM;
-                        let src_off = m_lid * blk_elems + src_tok_off * ds41::HEAD_DIM;
                         check_cuda(
                             #[expect(
                                 clippy::multiple_unsafe_ops_per_block,
                                 reason = "the memcpy computes its devic offset in the argument list, and the arithmetic and the copy are one devic step on the same stream"
                             )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            // SAFETY: pinned bounce slice stays live until `self.stream.sync()` below.
                             unsafe {
                                 ffi::ds_cuda_memcpy_h2d(
                                     dsp.window_kv.as_mut_ptr().add(dst_off).cast(),
-                                    mtp_buf.as_ptr().add(src_off).cast(),
+                                    bounce_mut_ptr.add(b_off).cast(),
                                     copy_bytes,
                                     s,
                                 )
@@ -767,25 +867,81 @@ impl Gb300ModelRunner {
             }
         }
 
-        // Direct 72-core Grace ATS copy of compress_kv & index_k straight into ATS UvaAtsBuf
-        // (ZERO cudaMemcpyDefault pageable-pinning stall -> ~0.4 ms for 50k tokens vs ~1,000 ms!).
+        // Pinned-bounce GPU DMA H2D of compress_kv & index_k straight into GDDR7-resident UVM pages!
+        // Wait for preceding window_kv / comp_state H2D from `prefix_bounce_u16` before reusing it.
+        self.stream.sync()?;
+        let bounce_cap = self
+            .prefix_bounce_u16
+            .as_ref()
+            .expect("prefix_bounce_u16 allocated for full runner")
+            .len();
+        let bounce_mut_ptr = self
+            .prefix_bounce_u16
+            .as_mut()
+            .expect("prefix_bounce_u16 allocated for full runner")
+            .as_mut_ptr();
+        // Pack multiple small slices (e.g. all 6K compress_kv/index_k) into `prefix_bounce_u16`
+        // before syncing so 6K restore runs in 1-2 pinned PCIe Gen5 DMA bursts (~1 ms total!).
+        let mut bounce_used = 0usize;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
-            if comp_len > 0 {
-                let c_elems = comp_len * ds41::HEAD_DIM;
-                let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
-                let c_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-                let i_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                let c_dst = &mut self.scratch.compress_kv[src].as_mut_slice()
-                    [c_dst_off..c_dst_off + c_elems];
-                let i_dst = &mut self.scratch.index_k[src].as_mut_slice()
-                    [i_dst_off..i_dst_off + i_elems];
-                par_copy_u16(c_dst, &snap.compress_kv[src][..c_elems]);
-                par_copy_u16(i_dst, &snap.index_k[src][..i_elems]);
+            if comp_len == 0 {
+                continue;
+            }
+            let c_elems = comp_len * ds41::HEAD_DIM;
+            let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+            let c_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
+            let i_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
+
+            let pairs: [(*mut u16, &[u16], &str); 2] = [
+                (
+                    // SAFETY: `c_dst_off + c_elems` is bounded by `compress_max_lens[src]`.
+                    unsafe { self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off) },
+                    &snap.compress_kv[src][..c_elems],
+                    "prefix_restore_compress_kv_h2d",
+                ),
+                (
+                    // SAFETY: `i_dst_off + i_elems` is bounded by `compress_max_lens[src]`.
+                    unsafe { self.scratch.index_k[src].as_mut_ptr().add(i_dst_off) },
+                    &snap.index_k[src][..i_elems],
+                    "prefix_restore_index_k_h2d",
+                ),
+            ];
+            for (dev_dst, host_src, tag) in pairs {
+                let mut done = 0usize;
+                while done < host_src.len() {
+                    if bounce_used == bounce_cap {
+                        self.stream.sync()?;
+                        bounce_used = 0;
+                    }
+                    let n = (host_src.len() - done).min(bounce_cap - bounce_used);
+                    // SAFETY: `[bounce_used..bounce_used+n]` is unused by any in-flight H2D on `s`.
+                    let dst_sl = unsafe {
+                        std::slice::from_raw_parts_mut(bounce_mut_ptr.add(bounce_used), n)
+                    };
+                    dst_sl.copy_from_slice(&host_src[done..done + n]);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "pointer offsets and pinned H2D DMA are one stream operation"
+                        )]
+                        // SAFETY: pinned bounce slice stays untouched until `self.stream.sync()`.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_h2d(
+                                dev_dst.add(done).cast(),
+                                bounce_mut_ptr.add(bounce_used).cast(),
+                                n * 2,
+                                s,
+                            )
+                        },
+                        tag,
+                    )?;
+                    bounce_used += n;
+                    done += n;
+                }
             }
         }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
 
         // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) so any further
         // prefill on this slot seamlessly extends the 128-token block chain.
@@ -865,6 +1021,25 @@ impl Gb300ModelRunner {
             if wb <= max_b && !self.real_graphs.contains_key(&wb) {
                 self.idle_warmup_queue
                     .push_back(IdleWarmupTask::DecodeGraph(wb));
+            }
+        }
+        // Pre-warm high-concurrency decode CUDA graphs (`17..=max_batch`) in idle background so
+        // C=32 / C=64 bursts never stall on 48 lazy 40-layer graph captures!
+        let full_max_b = self.scratch.max_batch;
+        if full_max_b > 16 {
+            for &wb in &[32usize, 64, 24, 48, 20, 28, 36, 40, 44, 52, 56, 60] {
+                if wb <= full_max_b && !self.real_graphs.contains_key(&wb) {
+                    self.idle_warmup_queue
+                        .push_back(IdleWarmupTask::DecodeGraph(wb));
+                }
+            }
+            for wb in 17..=full_max_b {
+                if !matches!(wb, 32 | 64 | 24 | 48 | 20 | 28 | 36 | 40 | 44 | 52 | 56 | 60)
+                    && !self.real_graphs.contains_key(&wb)
+                {
+                    self.idle_warmup_queue
+                        .push_back(IdleWarmupTask::DecodeGraph(wb));
+                }
             }
         }
         for &pb in &[1usize, 2, 4, 8, 16] {
