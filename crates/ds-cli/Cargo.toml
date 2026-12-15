@@ -1,0 +1,31 @@
+[package]
+name = "ds-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ds"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crossterm.workspace = true
+ds-arena.workspace = true
+ds-config.workspace = true
+ds-engine.workspace = true
+ds-frontend.workspace = true
+ds-server.workspace = true
+flume.workspace = true
+libc.workspace = true
+parking_lot.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+
+[lints]
+workspace = true

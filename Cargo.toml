@@ -1,0 +1,128 @@
+[workspace]
+members = [
+    "crates/ds-arena",
+    "crates/ds-config",
+    "crates/ds-weights",
+    "crates/ds-engram",
+    "crates/ds-cuda",
+    "crates/ds-frontend",
+    "crates/ds-engine",
+    "crates/ds-server",
+    "crates/ds-cli",
+    "crates/ds-bench",
+    "crates/d1-decision",
+    "crates/qwen3-embed",
+]
+resolver = "3"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0"
+base64 = "0.22"
+bytemuck = "1.25"
+clap = { version = "4.5", features = ["derive", "env"] }
+crossterm = "0.28"
+flume = "0.11"
+half = { version = "2.7", features = ["bytemuck"] }
+httparse = "1.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+libc = "0.2"
+llguidance = "1.9.1"
+memmap2 = "0.9"
+monoio = { version = "0.2", features = ["sync"] }
+parking_lot = "0.12"
+ratatui = "0.29"
+rayon = "1.11"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sonic-rs = "0.5"
+tokenizers = { version = "0.22", default-features = false, features = ["onig"] }
+toktrie = "1.9.1"
+toktrie_hf_tokenizers = "1.9.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
+uuid = { version = "1.18", features = ["v4"] }
+
+ds-arena = { path = "crates/ds-arena" }
+ds-config = { path = "crates/ds-config" }
+ds-weights = { path = "crates/ds-weights" }
+ds-engram = { path = "crates/ds-engram" }
+ds-cuda = { path = "crates/ds-cuda" }
+ds-frontend = { path = "crates/ds-frontend" }
+ds-engine = { path = "crates/ds-engine" }
+ds-server = { path = "crates/ds-server" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[profile.dev.package]
+tokenizers = { opt-level = 3 }
+serde_json = { opt-level = 3 }
+
+# BeautifulRust strict workspace lints (https://github.com/morganlinton/BeautifulRust)
+# Run `cargo clippy --workspace --all-targets -- -D warnings` for strict CI enforcement.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+missing_debug_implementations = "warn"
+missing_docs = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Panics
+unwrap_used = "warn"
+expect_used = "allow"
+panic_in_result_fn = "warn"
+missing_panics_doc = "warn"
+missing_errors_doc = "warn"
+missing_assert_message = "warn"
+
+# Suppressions must explain themselves
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Unsafe must be justified
+undocumented_unsafe_blocks = "warn"
+multiple_unsafe_ops_per_block = "warn"
+
+# API shape
+fn_params_excessive_bools = "warn"
+struct_excessive_bools = "warn"
+clone_on_ref_ptr = "warn"
+redundant_clone = "warn"
+rc_buffer = "warn"
+
+# Evolution
+exhaustive_enums = "warn"
+
+# Idioms
+string_add = "warn"
+wildcard_imports = "warn"
+
+# Output and debugging leftovers
+dbg_macro = "warn"
+todo = "warn"
+print_stdout = "warn"
+print_stderr = "warn"
+
+# Casts that silently lose information
+as_conversions = "warn"
+cast_possible_truncation = "warn"
+cast_sign_loss = "warn"
+
+# Pedantic lints that are mostly noise in practice
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+module_inception = "allow"
+enum_glob_use = "allow"

@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Pi · local intelligence</title>
+  <style>
+    html { background: #101210; color: #e6ebe2; font-family: ui-sans-serif, system-ui, sans-serif; }
+    body { margin: 0; min-height: 100svh; display: grid; place-items: center; }
+    pi-bootstrap { display: block; width: min(680px, calc(100% - 40px)); }
+    noscript { padding: 24px; }
+  </style>
+</head>
+<body>
+  <pi-bootstrap></pi-bootstrap>
+  <noscript>Enable JavaScript to see model status. Install with: curl -fsSL &lt;this origin&gt;/pi.sh | bash</noscript>
+  <script type="module">
+    import { LitElement, html, css } from 'https://esm.sh/lit@3.3.1';
+
+    class PiBootstrap extends LitElement {
+      static properties = { status: { state: true }, error: { state: true }, copied: { state: true } };
+      static styles = css`
+        :host { display: block; }
+        * { box-sizing: border-box; }
+        .eyebrow { color: #a5c78b; font: 12px ui-monospace, monospace; letter-spacing: .13em; text-transform: uppercase; }
+        h1 { margin: 18px 0 12px; font-size: clamp(36px, 7vw, 56px); letter-spacing: -.055em; line-height: 1.05; font-weight: 550; }
+        .intro { color: #929a8c; line-height: 1.6; margin: 0 0 38px; }
+        .model { border: 1px solid #30362b; border-radius: 14px; padding: 22px; background: #171b15; }
+        .label { color: #939e89; font-size: 11px; text-transform: uppercase; letter-spacing: .12em; }
+        .name { font-size: 17px; margin: 10px 0; overflow-wrap: anywhere; }
+        .details { color: #8e9984; font: 12px/1.6 ui-monospace, monospace; }
+        .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: #8cba6c; margin-right: 8px; }
+        .warning { color: #d2b982; }
+        .install { margin: 28px 0 16px; }
+        .terminal { display: flex; align-items: center; gap: 16px; border: 1px solid #30362b; border-radius: 12px; padding: 16px; background: #0a0d09; margin-top: 12px; }
+        code { flex: 1; font: 13px/1.7 ui-monospace, monospace; overflow-wrap: anywhere; min-width: 0; }
+        .prompt { color: #71945b; user-select: none; }
+        button { background: #b4d795; color: #182110; border: 0; border-radius: 7px; padding: 10px 14px; cursor: pointer; font: 600 12px ui-sans-serif, system-ui; }
+        button:hover { background: #c8e6b0; }
+        button:focus-visible, a:focus-visible { outline: 2px solid #e5ffb5; outline-offset: 4px; }
+        .footer { color: #737e69; font-size: 12px; line-height: 1.9; }
+        a { color: #a8b99a; text-decoration-color: #49563d; }
+        @media (max-width: 480px) { .terminal { align-items: stretch; flex-direction: column; } button { align-self: flex-end; } }
+      `;
+      get command() { return `curl -fsSL ${location.origin}/pi.sh | bash`; }
+      connectedCallback() {
+        super.connectedCallback();
+        this.refresh();
+        this.timer = setInterval(() => this.refresh(), 15000);
+      }
+      disconnectedCallback() { clearInterval(this.timer); super.disconnectedCallback(); }
+      async refresh() {
+        try {
+          const response = await fetch('/pi-status', { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+          if (!response.ok) throw new Error('Server unavailable');
+          this.status = await response.json(); this.error = '';
+        } catch { this.error = 'Cannot reach the server. Model status is unavailable.'; }
+      }
+      async copy() {
+        try {
+          await navigator.clipboard.writeText(this.command);
+          this.copied = 'Copied!';
+        } catch {
+          const input = document.createElement('textarea');
+          input.value = this.command; input.style.position = 'fixed'; input.style.opacity = '0';
+          document.body.append(input); input.select();
+          this.copied = document.execCommand('copy') ? 'Copied!' : 'Select & copy'; input.remove();
+        }
+        setTimeout(() => { this.copied = ''; }, 2500);
+      }
+      render() {
+        const s = this.status;
+        return html`
+          <div class="eyebrow">DGX Station / Pi</div>
+          <h1>Big model.<br>Your terminal.</h1>
+          <p class="intro">One command to go from a fresh machine to a coding agent.<br>The compute stays here. Your workspace stays with you.</p>
+          <section class="model" aria-live="polite">
+            <div class="label"><span class="dot"></span>${this.error ? 'Unavailable' : s?.is_real_model ? 'Current model' : s ? 'Test engine · no real model loaded' : 'Connecting'}</div>
+            <div class="name">${this.error || s?.model || 'Checking server…'}</div>
+            ${s && !this.error ? html`<div class="details">${s.engine_mode} · ${s.models.length} model IDs · Pi ${s.pi_version}</div>
+              <div class="details warning">${s.supported_context ? `${s.supported_context.toLocaleString()} token safety limit · ${s.context_note}` : s.context_note}</div>` : ''}
+          </section>
+          <section class="install">
+            <div class="label">Paste into your terminal</div>
+            <div class="terminal"><code><span class="prompt">$ </span>${this.command}</code><button @click=${this.copy} aria-label="Copy install command">${this.copied || 'Copy'}</button></div>
+          </section>
+          <div class="footer">Linux & macOS · no sudo · safe to run again<br>
+            Installs mise + Bun + Pi, then opens <b>pi-local</b>. Isolated in ~/.pi-local.<br>
+            <a href="/pi.sh">Inspect installer</a> · <a href="/v1/models">Model catalog</a><br>
+            Files you send to the model are processed on this server. Use only a trusted server.
+          </div>`;
+      }
+    }
+    customElements.define('pi-bootstrap', PiBootstrap);
+  </script>
+</body>
+</html>

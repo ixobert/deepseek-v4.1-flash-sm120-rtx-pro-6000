@@ -1,0 +1,15 @@
+{
+  "name": "pi-coding-bench",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bench": "bun run src/index.ts",
+    "build": "bun build --compile --format=esm --bytecode --no-compile-autoload-dotenv --no-compile-autoload-bunfig --no-compile-autoload-package-json ./src/index.ts --outfile ./dist/pi-coding-bench",
+    "test-harness": "bun test test/"
+  },
+  "dependencies": {
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "just-bash": "^3.6.1"
+  }
+}

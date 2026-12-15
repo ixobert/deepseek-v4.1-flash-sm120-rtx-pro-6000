@@ -1,0 +1,25 @@
+[package]
+name = "ds-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ds-arena.workspace = true
+ds-engine.workspace = true
+ds-frontend.workspace = true
+flume.workspace = true
+httparse.workspace = true
+monoio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sonic-rs.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+ureq.workspace = true
+
+[lints]
+workspace = true

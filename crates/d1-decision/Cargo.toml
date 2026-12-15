@@ -1,0 +1,30 @@
+[package]
+name = "d1-decision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "ds-d1"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+flume.workspace = true
+httparse.workspace = true
+indexmap = { version = "2.9", features = ["serde"] }
+libc.workspace = true
+memmap2.workspace = true
+monoio.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json = { version = "1.0", features = ["preserve_order"] }
+sonic-rs.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

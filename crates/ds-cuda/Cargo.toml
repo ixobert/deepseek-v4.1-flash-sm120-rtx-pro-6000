@@ -1,0 +1,17 @@
+[package]
+name = "ds-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+ds-arena.workspace = true
+ds-config.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+half.workspace = true
+
+[lints]
+workspace = true

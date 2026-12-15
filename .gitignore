@@ -1,0 +1,25 @@
+/target
+Cargo.lock
+results/*
+!results/.gitkeep
+!results/latest.md
+/.auto/
+benchmark_results.json*
+*.ptx
+*.cubin
+*.o
+*.a
+.DS_Store
+
+# Local checkpoint links and any model directory contents are never versioned.
+/models
+
+# Python / LightEval virtualenvs, caches, and eval logs
+.venv/
+__pycache__/
+*.pyc
+/evals/logs/
+/evals/lighteval-logs-*/
+*.eval
+/benchmarks/*/node_modules/
+/benchmarks/*/dist/

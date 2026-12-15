@@ -1,0 +1,27 @@
+[package]
+name = "ds-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+bytemuck.workspace = true
+ds-arena.workspace = true
+ds-config.workspace = true
+ds-cuda.workspace = true
+ds-engram.workspace = true
+ds-frontend.workspace = true
+ds-weights.workspace = true
+half.workspace = true
+llguidance.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+serde_json.workspace = true
+flume.workspace = true
+toktrie.workspace = true
+toktrie_hf_tokenizers.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true
