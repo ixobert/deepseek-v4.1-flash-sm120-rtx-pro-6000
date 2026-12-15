@@ -809,7 +809,9 @@ fn boot_local_server(
     startup.phase(format!(
         "Starting OpenAI API router (Monoio io_uring ×{monoio_workers}) on http://{bound_addr}"
     ));
-    let arenas = ArenaPool::new(4 * 1024 * 1024, max_num_seqs.min(32), 64);
+    // 32 MiB demand-paged arenas so full 1M-token prompts (3.5-8 MiB formatted UTF-8 + Vec growth)
+    // never OOM inside `format_deepseek_v41_prompt` (unused pages cost 0 physical RAM).
+    let arenas = ArenaPool::new(32 * 1024 * 1024, max_num_seqs.min(8), 32);
     let state = Arc::new(AppState {
         engine,
         tokenizer,
