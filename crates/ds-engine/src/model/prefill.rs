@@ -202,6 +202,9 @@ impl Gb300ModelRunner {
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
         if self.tp_followers.is_some() {
+            static PROF_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof = *PROF_PREFILL.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
+            let t_pf0 = if prof { Some(Instant::now()) } else { None };
             let k = tokens.len();
             let pregathered: Option<Arc<[Vec<u16>; 2]>> =
                 if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
@@ -242,6 +245,7 @@ impl Gb300ModelRunner {
                     None
                 };
 
+            let t_after_eng = if prof { Some(Instant::now()) } else { None };
             let rng_snap = *rng_state;
             let in_warmup = self.in_warmup;
             if let Some(ref followers) = self.tp_followers {
@@ -275,12 +279,23 @@ impl Gb300ModelRunner {
                 rng_state,
                 pregathered.as_deref(),
             );
-            if let Some(ref followers) = self.tp_followers {
+            let out = if let Some(ref followers) = self.tp_followers {
                 let f_res = followers.wait_all();
                 res.and_then(|v| f_res.map(|()| v))
             } else {
                 res
+            };
+            if let (Some(t0), Some(te)) = (t_pf0, t_after_eng) {
+                tracing::info!(
+                    k,
+                    is_final,
+                    engram_ms = format_args!("{:.2}", te.duration_since(t0).as_secs_f64() * 1000.0),
+                    gpu_ms = format_args!("{:.2}", te.elapsed().as_secs_f64() * 1000.0),
+                    total_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                    "PROFILE_PREFILL_CHUNK"
+                );
             }
+            out
         } else {
             self.forward_real_prefill_large_impl(
                 seq_slot,
@@ -1913,21 +1928,55 @@ impl Gb300ModelRunner {
         // 3. Final-token-only LM head (skipped completely on intermediate chunks!)
         if is_final
             && let Some(ref head) = self.head_weight {
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            prefill.h_norm.as_ptr(),
-                            head.as_ptr(),
-                            self.scratch.logits.as_ptr().cast_mut(),
-                            1,
-                            count_i32(ds41::VOCAB_SIZE),
-                            d,
-                            s,
-                        )
-                    },
-                    "prefill_lm_head_last_tok",
-                )?;
+                if self.tp.world_size > 1 {
+                    let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
+                    check_cuda(
+                        // SAFETY: sharded `[local_vocab, d]` head GEMM writes `[1, local_vocab]` into `local_logits`.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                prefill.h_norm.as_ptr(),
+                                head.as_ptr(),
+                                self.scratch.local_logits.as_ptr().cast_mut(),
+                                1,
+                                count_i32(local_vocab),
+                                d,
+                                s,
+                            )
+                        },
+                        "prefill_lm_head_last_tok_sharded",
+                    )?;
+                    check_cuda(
+                        // SAFETY: gather 1 row (129 KB/rank, ~15us once per prompt) into full `scratch.logits`
+                        // so greedy, stochastic, and masked prefill post-processing are all 100% uniform.
+                        unsafe {
+                            ffi::ds_p2p_allgather_logits_f32(
+                                count_i32(self.tp.rank),
+                                self.scratch.local_logits.as_ptr(),
+                                self.scratch.logits.as_ptr().cast_mut(),
+                                1,
+                                count_i32(local_vocab),
+                                s,
+                            )
+                        },
+                        "prefill_lm_head_p2p_allgather",
+                    )?;
+                } else {
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                prefill.h_norm.as_ptr(),
+                                head.as_ptr(),
+                                self.scratch.logits.as_ptr().cast_mut(),
+                                1,
+                                count_i32(ds41::VOCAB_SIZE),
+                                d,
+                                s,
+                            )
+                        },
+                        "prefill_lm_head_last_tok",
+                    )?;
+                }
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -2433,6 +2482,9 @@ impl Gb300ModelRunner {
         // Batch all stochastic rejection-sampling launches with ONE single CPU-GPU sync (was nb syncs!).
         let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
         if any_stochastic {
+            if self.tp.world_size > 1 {
+                self.gather_full_logits(total_toks)?;
+            }
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let p = dsp.d_reject_params.as_mut_slice();
             for (s_idx, it) in items.iter_mut().enumerate() {

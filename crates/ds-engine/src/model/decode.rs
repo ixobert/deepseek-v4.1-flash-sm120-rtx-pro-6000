@@ -499,6 +499,9 @@ impl Gb300ModelRunner {
         //    and overlap CPU Engram gathers (L1, L14) completely behind GPU L0..L13!
         let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         if self.real_graphs.contains_key(&b) {
+            static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof = self.tp.rank == 0 && *PROF_STEP.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
+            let t_s0 = if prof { Some(std::time::Instant::now()) } else { None };
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealStep {
                     token_ids: token_ids.to_vec(),
@@ -516,7 +519,10 @@ impl Gb300ModelRunner {
             self.real_graphs[&b].launch(&self.stream)?;
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
             let _ = self.stream.is_idle();
+            let t_launched = if prof { Some(std::time::Instant::now()) } else { None };
             flight.set_subop(FlightSubop::EngramGather);
+            let mut t_e0_us = 0u128;
+            let mut t_e1_us = 0u128;
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
@@ -525,6 +531,7 @@ impl Gb300ModelRunner {
                     done0: false,
                     done1: false,
                 };
+                let te0 = if prof { Some(std::time::Instant::now()) } else { None };
                 let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
                 if g0.is_err() {
                     if let Some(ref followers) = self.tp_followers {
@@ -544,7 +551,9 @@ impl Gb300ModelRunner {
                         epoch,
                     );
                 }
+                if let Some(t) = te0 { t_e0_us = t.elapsed().as_micros(); }
                 guard.done0 = true;
+                let te1 = if prof { Some(std::time::Instant::now()) } else { None };
                 let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
                 if g1.is_err() {
                     if let Some(ref followers) = self.tp_followers {
@@ -563,6 +572,7 @@ impl Gb300ModelRunner {
                         epoch,
                     );
                 }
+                if let Some(t) = te1 { t_e1_us = t.elapsed().as_micros(); }
                 guard.done1 = true;
             } else if !self.engram_external_feeder {
                 // SAFETY: unblock any wait flag when Engram tables are disabled.
@@ -577,9 +587,25 @@ impl Gb300ModelRunner {
                 }
             }
             flight.set_subop(FlightSubop::StreamSync);
+            let t_pre_sync = if prof { Some(std::time::Instant::now()) } else { None };
             self.stream.sync()?;
+            let t_post_sync = if prof { Some(std::time::Instant::now()) } else { None };
             if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()?;
+            }
+            if let (Some(ts0), Some(tl), Some(tps), Some(tpos)) = (t_s0, t_launched, t_pre_sync, t_post_sync) {
+                if (epoch % 16) == 0 {
+                    tracing::info!(
+                        b,
+                        total_us = ts0.elapsed().as_micros(),
+                        launch_us = tl.duration_since(ts0).as_micros(),
+                        engram0_us = t_e0_us,
+                        engram1_us = t_e1_us,
+                        wait_gpu_us = tpos.duration_since(tps).as_micros(),
+                        wait_follow_us = tpos.elapsed().as_micros(),
+                        "PROFILE_DECODE_STEP"
+                    );
+                }
             }
         } else {
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
@@ -659,6 +685,10 @@ impl Gb300ModelRunner {
         let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
         if self.head_weight.is_some() && self.tp.rank == 0 {
+            let need_full_logits = mask_rows > 0 || temperatures.iter().any(|&t| t > 1e-4);
+            if self.tp.world_size > 1 && need_full_logits {
+                self.gather_full_logits(b)?;
+            }
             if mask_rows > 0 {
                 let s = self.stream.raw();
                 let vocab = ds41::VOCAB_SIZE;
@@ -696,6 +726,49 @@ impl Gb300ModelRunner {
         }
         self.step_arena.reset();
         Ok(next_tokens)
+    }
+
+    /// Gather sharded `[b, local_vocab]` logits on this rank into full `[b, VOCAB_SIZE]` `scratch.logits`.
+    pub(super) fn allgather_local_logits_shard(&mut self, b: usize) -> Result<()> {
+        if self.tp.world_size <= 1 || b == 0 {
+            return Ok(());
+        }
+        let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
+        check_cuda(
+            // SAFETY: `local_logits` holds `[b, local_vocab]` and `logits` holds `[b, VOCAB_SIZE]` on `stream`.
+            unsafe {
+                ffi::ds_p2p_allgather_logits_f32(
+                    count_i32(self.tp.rank),
+                    self.scratch.local_logits.as_ptr(),
+                    self.scratch.logits.as_ptr().cast_mut(),
+                    count_i32(b),
+                    count_i32(local_vocab),
+                    self.stream.raw(),
+                )
+            },
+            "allgather_local_logits_shard",
+        )?;
+        self.stream.sync()?;
+        Ok(())
+    }
+
+    /// Coordinate a P2P AllGather of `scratch.local_logits[0..b]` into `scratch.logits[0..b]` across all TP ranks.
+    /// Only invoked on rank 0 when `T > 0` or structured-output logit masking requires full vocabulary logits.
+    pub(super) fn gather_full_logits(&mut self, b: usize) -> Result<()> {
+        if self.tp.world_size <= 1 || b == 0 {
+            return Ok(());
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::AllGatherLogits { b })?;
+        }
+        let res = self.allgather_local_logits_shard(b);
+        if let Some(ref followers) = self.tp_followers {
+            let f_res = followers.wait_all();
+            res.and_then(|()| f_res)?;
+        } else {
+            res?;
+        }
+        Ok(())
     }
 
     /// Execute ONE fused B=6 stochastic verify + on-GPU exact DSpark-5 rejection-sampling step in

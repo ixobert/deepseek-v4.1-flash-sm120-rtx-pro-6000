@@ -315,6 +315,21 @@ impl SafetensorsStore {
     /// Panics only if an Engram shard exceeds 2^64 bytes of mappable range, which cannot happen
     /// for the 189 GiB Engram tables on this machine.
     pub fn warm_engram_page_cache_bg(&self) {
+        // Skip sequential 189 GiB Engram pre-warming on hosts with < 240 GiB total RAM (e.g. 125 GiB DDR5):
+        // sequentially reading 189 GiB would continuously thrash the OS LRU page cache and saturate NVMe
+        // queues during live decode. Let Linux LRU keep the hottest ~100 GiB of active n-grams resident!
+        if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
+            for line in meminfo.lines() {
+                if let Some(rest) = line.strip_prefix("MemTotal:") {
+                    if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<u64>().ok()) {
+                        if kb < 240 * 1024 * 1024 {
+                            return;
+                        }
+                    }
+                    break;
+                }
+            }
+        }
         let mut jobs: Vec<(File, usize)> = Vec::new();
         for (idx, file) in self.shard_files.iter().enumerate() {
             if !self.is_engram_shard[idx] {

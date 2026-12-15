@@ -1487,6 +1487,50 @@ pub mod ffi {
             hc_mult: i32,
             stream: DsStream,
         ) -> i32;
+        /// Sharded local FP32 argmax returning both winning value and global token ID (`idx + vocab_offset`).
+        pub fn ds_argmax_val_idx_f32(
+            logits: *const f32,
+            out_val: *mut f32,
+            out_ids: *mut u32,
+            m: i32,
+            local_vocab: i32,
+            vocab_offset: u32,
+            stream: DsStream,
+        ) -> i32;
+        /// Sharded Cauchy-Schwarz pruned Markov argmax returning local winning value and global token ID.
+        pub fn ds_dspark_markov_pruned_argmax_val_idx_f32(
+            logits_row: *const f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            m_head_norm: *const f32,
+            prev_tok_ptr: *const u32,
+            base_v0_ptr: *const u32,
+            out_val_ptr: *mut f32,
+            out_tok_ptr: *mut u32,
+            local_vocab: i32,
+            full_vocab: i32,
+            vocab_offset: u32,
+            rank: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// 1-CTA deterministic P2P global argmax across TP ranks (8 bytes/row).
+        pub fn ds_p2p_argmax_reduce(
+            rank: i32,
+            local_val: *const f32,
+            local_idx: *const u32,
+            out_global_idx: *mut u32,
+            m: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// P2P AllGather of sharded `[m, local_vocab]` FP32 logits into `[m, world_size * local_vocab]`.
+        pub fn ds_p2p_allgather_logits_f32(
+            rank: i32,
+            local_logits: *const f32,
+            full_logits_out: *mut f32,
+            m: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
     }
 }
 

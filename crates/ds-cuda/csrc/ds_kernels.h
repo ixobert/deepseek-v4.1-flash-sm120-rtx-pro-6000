@@ -1202,6 +1202,46 @@ int ds_p2p_allreduce_f32_moe_partials(
     int topk,
     ds_stream_t stream);
 
+int ds_argmax_val_idx_f32(
+    const float* logits,
+    float* out_val,
+    uint32_t* out_ids,
+    int m,
+    int local_vocab,
+    uint32_t vocab_offset,
+    ds_stream_t stream);
+
+int ds_dspark_markov_pruned_argmax_val_idx_f32(
+    const float* logits_row,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const float* m_head_norm,
+    const uint32_t* prev_tok_ptr,
+    const uint32_t* base_v0_ptr,
+    float* out_val_ptr,
+    uint32_t* out_tok_ptr,
+    int local_vocab,
+    int full_vocab,
+    uint32_t vocab_offset,
+    int rank,
+    ds_stream_t stream);
+
+int ds_p2p_argmax_reduce(
+    int rank,
+    const float* local_val,
+    const uint32_t* local_idx,
+    uint32_t* out_global_idx,
+    int m,
+    ds_stream_t stream);
+
+int ds_p2p_allgather_logits_f32(
+    int rank,
+    const float* local_logits,
+    float* full_logits_out,
+    int m,
+    int local_vocab,
+    ds_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

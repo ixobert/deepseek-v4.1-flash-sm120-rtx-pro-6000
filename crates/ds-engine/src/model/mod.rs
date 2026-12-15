@@ -576,6 +576,12 @@ pub struct ScratchBuffers {
     pub window_kv: DeviceBuf<u16>,
     /// `[B, vocab]`
     pub logits: DeviceBuf<f32>,
+    /// `[B, vocab / tp]` local shard logits when `tp.world_size > 1`
+    pub local_logits: DeviceBuf<f32>,
+    /// `[B]` local shard argmax value for 1-CTA P2P argmax reduce
+    pub d_local_argmax_val: DeviceBuf<f32>,
+    /// `[B]` local shard global token ID for 1-CTA P2P argmax reduce
+    pub d_local_argmax_idx: DeviceBuf<u32>,
     // ATS-coherent Grace-Blackwell NVLink-C2C UVA buffers (ZERO cudaMemcpyAsync per step!)
     /// `[B]`
     pub out_ids: UvaPinnedBuf<u32>,
@@ -727,6 +733,9 @@ impl ScratchBuffers {
                 num_layers * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,
             )?,
             logits: DeviceBuf::alloc(max_batch * vocab_size)?,
+            local_logits: DeviceBuf::alloc(max_batch * vocab_size.div_ceil(2))?,
+            d_local_argmax_val: DeviceBuf::alloc(max_batch)?,
+            d_local_argmax_idx: DeviceBuf::alloc(max_batch)?,
             out_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_temps: UvaPinnedBuf::alloc(max_batch)?,
             d_sample_top_ps: UvaPinnedBuf::alloc(max_batch)?,
@@ -2058,6 +2067,27 @@ fn load_u16_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Re
     DeviceBuf::from_slice(slice, stream)
 }
 
+fn load_u16_hbm_row_shard(
+    store: &SafetensorsStore,
+    name: &str,
+    rank: usize,
+    world_size: usize,
+    stream: &CudaStream,
+) -> Result<DeviceBuf<u16>> {
+    let bytes = store.tensor_bytes(name)?;
+    let slice: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
+    if world_size <= 1 {
+        return DeviceBuf::from_slice(slice, stream);
+    }
+    ensure!(
+        slice.len() % world_size == 0,
+        "BF16 tensor {name} len {} not divisible by tp={world_size}",
+        slice.len()
+    );
+    let chunk = slice.len() / world_size;
+    DeviceBuf::from_slice(&slice[rank * chunk..(rank + 1) * chunk], stream)
+}
+
 fn load_u16_uva(store: &SafetensorsStore, name: &str) -> Result<UvaPinnedBuf<u16>> {
     let bytes = store.tensor_bytes(name)?;
     let slice: &[u16] = alined_slice(bytes).with_context(|| format!("BF16 tensor {name}"))?;
@@ -3349,7 +3379,13 @@ impl Gb300ModelRunner {
             None => Arc::new(load_u16_uva(store, "embed.weight")?),
         });
         let final_norm = load_u16_hbm(store, "norm.weight", &stream)?;
-        let head_weight = Some(load_u16_hbm(store, "head.weight", &stream)?);
+        let head_weight = Some(load_u16_hbm_row_shard(
+            store,
+            "head.weight",
+            tp.rank,
+            tp.world_size,
+            &stream,
+        )?);
 
         on_phase("Preparing 40-layer weight staging");
         if tp.rank == 0 {

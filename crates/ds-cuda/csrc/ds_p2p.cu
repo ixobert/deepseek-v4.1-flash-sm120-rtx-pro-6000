@@ -993,6 +993,132 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_f32_moe_partials
     }
 }
 
+// =============================================================================
+// 7. Ultra-Fast 1-CTA P2P Argmax Reduce (8 bytes/row -> ~6 us!) & Logits AllGather
+// =============================================================================
+struct alignas(8) P2pArgmaxPair {
+    float val;
+    uint32_t idx;
+};
+
+__device__ __forceinline__ bool p2p_argmax_better(float av, uint32_t ai, float bv, uint32_t bi) {
+    if (ai == DS_INVALID_TOKEN_ID) return false;
+    if (bi == DS_INVALID_TOKEN_ID) return true;
+    return (av > bv) || (av == bv && ai < bi);
+}
+
+__global__ void p2p_argmax_reduce_kernel(
+    const float* __restrict__ local_val,
+    const uint32_t* __restrict__ local_idx,
+    uint32_t* __restrict__ out_global_idx,
+    P2pPeerTable pt,
+    int m) {
+    const int tid = threadIdx.x;
+    const int rank = pt.rank;
+    const int ws = pt.world_size;
+
+    __shared__ uint32_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1u);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+
+    if (tid < m) {
+        P2pArgmaxPair pair{local_val[tid], local_idx[tid]};
+        uint64_t packed = *reinterpret_cast<const uint64_t*>(&pair);
+        // Write locally into own recv slot
+        reinterpret_cast<uint64_t*>(
+            static_cast<uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes + sender_off_bytes)[tid] = packed;
+#pragma unroll
+        for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+            if (step >= ws) break;
+            int p = (rank + step) % ws;
+            uint64_t* dst = reinterpret_cast<uint64_t*>(
+                static_cast<uint8_t*>(pt.recv_buf[p]) + bank_off_bytes + sender_off_bytes);
+            asm volatile("st.global.wt.u64 [%0], %1;" :: "l"(dst + tid), "l"(packed) : "memory");
+        }
+    }
+    __syncthreads();
+    p2p_barrier_phase(pt, 0, bank, epoch, 1, true);
+
+    if (tid < m) {
+        float best_v = -INFINITY;
+        uint32_t best_i = DS_INVALID_TOKEN_ID;
+#pragma unroll
+        for (int p = 0; p < P2P_MAX_RANKS; ++p) {
+            if (p < ws) {
+                const P2pArgmaxPair* src = reinterpret_cast<const P2pArgmaxPair*>(
+                    static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                    + static_cast<size_t>(p) * P2P_SLOT_BYTES);
+                P2pArgmaxPair cand = src[tid];
+                if (p2p_argmax_better(cand.val, cand.idx, best_v, best_i)) {
+                    best_v = cand.val;
+                    best_i = cand.idx;
+                }
+            }
+        }
+        out_global_idx[tid] = best_i;
+    }
+}
+
+__global__ void __launch_bounds__(256, 2) p2p_allgather_logits_f32_kernel(
+    const float* __restrict__ local_logits,
+    float* __restrict__ full_logits_out,
+    P2pPeerTable pt,
+    int m,
+    int local_vocab) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int n_ctas = gridDim.x;
+    const int rank = pt.rank;
+    const int ws = pt.world_size;
+
+    __shared__ uint32_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1u);
+
+    const int n4 = (m * local_vocab) >> 2;
+    const uint4* src4 = reinterpret_cast<const uint4*>(local_logits);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+    const int stride = n_ctas * 256;
+
+#pragma unroll
+    for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+        if (step >= ws) break;
+        const int p = (rank + step) % ws;
+        uint4* dst4 = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(pt.recv_buf[p]) + bank_off_bytes + sender_off_bytes);
+        for (int i = bid * 256 + tid; i < n4; i += stride) {
+            p2p_st128_wt(dst4 + i, p2p_ld128_nc(src4 + i));
+        }
+    }
+    __syncthreads();
+    p2p_barrier_phase(pt, 0, bank, epoch, n_ctas, true);
+
+    const int lv4 = local_vocab >> 2;
+    const int fv4 = lv4 * ws;
+    uint4* out4 = reinterpret_cast<uint4*>(full_logits_out);
+#pragma unroll
+    for (int p = 0; p < P2P_MAX_RANKS; ++p) {
+        if (p >= ws) break;
+        const uint4* psrc = (p == rank)
+            ? src4
+            : reinterpret_cast<const uint4*>(
+                static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                + static_cast<size_t>(p) * P2P_SLOT_BYTES);
+        for (int i = bid * 256 + tid; i < n4; i += stride) {
+            int row = i / lv4;
+            int col4 = i - row * lv4;
+            out4[row * fv4 + p * lv4 + col4] = psrc[i];
+        }
+    }
+}
+
 extern "C" {
 
 int ds_p2p_init(const int* device_ids, int world_size) {
@@ -1262,6 +1388,73 @@ int ds_p2p_allreduce_f32_moe_partials(
     int ctas = max(1, min(P2P_MAX_CTAS, (slice4 + 255) / 256));
     p2p_allreduce_twoshot_f32_moe_partials_kernel<<<ctas, 256, 0, st>>>(
         moe_partials_f32, moe_indices, out_f32, pt, n_elems, hidden_dim, topk);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_argmax_reduce(
+    int rank,
+    const float* local_val,
+    const uint32_t* local_idx,
+    uint32_t* out_global_idx,
+    int m,
+    ds_stream_t stream) {
+    if (m <= 0 || m > 64) return static_cast<int>(cudaErrorInvalidValue);
+    if (!g_p2p.initialized || rank < 0 || rank >= g_p2p.world_size) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    P2pPeerTable pt{};
+    for (int i = 0; i < g_p2p.world_size; ++i) {
+        pt.recv_buf[i] = g_p2p.recv_buf[i];
+        pt.arrived[i]  = g_p2p.arrived[i];
+        pt.arrived2[i] = g_p2p.arrived2[i];
+    }
+    pt.local_done  = g_p2p.local_done[rank];
+    pt.local_epoch = g_p2p.local_epoch[rank];
+    pt.rank = rank;
+    pt.world_size = g_p2p.world_size;
+    int threads = (m <= 32) ? 32 : 64;
+    p2p_argmax_reduce_kernel<<<1, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+        local_val, local_idx, out_global_idx, pt, m);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_allgather_logits_f32(
+    int rank,
+    const float* local_logits,
+    float* full_logits_out,
+    int m,
+    int local_vocab,
+    ds_stream_t stream) {
+    if (m <= 0 || local_vocab <= 0 || (local_vocab & 3) != 0) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (!g_p2p.initialized || rank < 0 || rank >= g_p2p.world_size) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    P2pPeerTable pt{};
+    for (int i = 0; i < g_p2p.world_size; ++i) {
+        pt.recv_buf[i] = g_p2p.recv_buf[i];
+        pt.arrived[i]  = g_p2p.arrived[i];
+        pt.arrived2[i] = g_p2p.arrived2[i];
+    }
+    pt.local_done  = g_p2p.local_done[rank];
+    pt.local_epoch = g_p2p.local_epoch[rank];
+    pt.rank = rank;
+    pt.world_size = g_p2p.world_size;
+    auto st = static_cast<cudaStream_t>(stream);
+    const int max_rows = max(1, static_cast<int>(P2P_SLOT_BYTES / (static_cast<size_t>(local_vocab) * sizeof(float))));
+    int full_vocab = local_vocab * g_p2p.world_size;
+    int row_off = 0;
+    while (row_off < m) {
+        int chunk_m = min(m - row_off, max_rows);
+        int n4 = (chunk_m * local_vocab) >> 2;
+        int ctas = max(1, min(P2P_MAX_CTAS, (n4 + 255) / 256));
+        p2p_allgather_logits_f32_kernel<<<ctas, 256, 0, st>>>(
+            local_logits + static_cast<size_t>(row_off) * local_vocab,
+            full_logits_out + static_cast<size_t>(row_off) * full_vocab,
+            pt, chunk_m, local_vocab);
+        row_off += chunk_m;
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

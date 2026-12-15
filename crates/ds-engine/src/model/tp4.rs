@@ -104,6 +104,9 @@ pub(super) enum TpCmd {
         use_tail_ring: bool,
     },
     ZeroKvCaches,
+    AllGatherLogits {
+        b: usize,
+    },
     Shutdown,
 }
 
@@ -341,6 +344,7 @@ impl TpFollowers {
                                 )
                                 .map(|_| ()),
                             TpCmd::ZeroKvCaches => runner.zero_kv_caches_local(),
+                            TpCmd::AllGatherLogits { b } => runner.allgather_local_logits_shard(b),
                         };
                         let _ = ack_tx.send(res);
                     }

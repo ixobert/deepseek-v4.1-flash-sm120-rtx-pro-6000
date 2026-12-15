@@ -281,6 +281,32 @@ __global__ void argmax_f32_stage2_kernel(
     }
 }
 
+__global__ void argmax_f32_stage2_val_idx_kernel(
+    const float* __restrict__ part_val,
+    const uint32_t* __restrict__ part_idx,
+    float* __restrict__ out_val,
+    uint32_t* __restrict__ out_ids,
+    int n_blocks,
+    uint32_t vocab_offset) {
+    int row = blockIdx.x;
+    int lane = threadIdx.x;
+    float v = (lane < n_blocks) ? part_val[row * n_blocks + lane] : -INFINITY;
+    uint32_t idx = (lane < n_blocks) ? part_idx[row * n_blocks + lane] : DS_INVALID_TOKEN_ID;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        uint32_t oi = __shfl_xor_sync(0xFFFFFFFFu, idx, off);
+        if (ds_argmax_better(ov, oi, v, idx)) {
+            v = ov;
+            idx = oi;
+        }
+    }
+    if (lane == 0) {
+        out_val[row] = v;
+        out_ids[row] = (idx == DS_INVALID_TOKEN_ID) ? idx : (idx + vocab_offset);
+    }
+}
+
 static float* g_argmax_part_val[DS_MAX_DEVS] = {};
 static uint32_t* g_argmax_part_idx[DS_MAX_DEVS] = {};
 static constexpr int ARGMAX_MAX_M = 64;
@@ -825,6 +851,29 @@ int ds_argmax_f32(
         return static_cast<int>(cudaGetLastError());
     }
     argmax_f32_kernel<<<m, 256, 0, st>>>(logits, out_ids, vocab);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_argmax_val_idx_f32(
+    const float* logits,
+    float* out_val,
+    uint32_t* out_ids,
+    int m,
+    int local_vocab,
+    uint32_t vocab_offset,
+    ds_stream_t stream) {
+    if (m <= 0) return 0;
+    auto st = static_cast<cudaStream_t>(stream);
+    int d = ds_cur_dev();
+    if (!g_argmax_part_val[d]) {
+        cudaMalloc(&g_argmax_part_val[d], ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(float));
+        cudaMalloc(&g_argmax_part_idx[d], ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(uint32_t));
+    }
+    dim3 g1(ARGMAX_BLOCKS, m);
+    argmax_f32_stage1_kernel<<<g1, 256, 0, st>>>(
+        logits, g_argmax_part_val[d], g_argmax_part_idx[d], local_vocab, ARGMAX_BLOCKS);
+    argmax_f32_stage2_val_idx_kernel<<<m, 32, 0, st>>>(
+        g_argmax_part_val[d], g_argmax_part_idx[d], out_val, out_ids, ARGMAX_BLOCKS, vocab_offset);
     return static_cast<int>(cudaGetLastError());
 }
 

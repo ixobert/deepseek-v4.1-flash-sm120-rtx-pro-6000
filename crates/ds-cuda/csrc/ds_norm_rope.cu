@@ -2617,6 +2617,7 @@ static constexpr int DSPARK_PRUNED_BLOCKS = 188; // Exact 1 CTA/SM on RTX PRO 60
 // Precomputed m_head_norm[v] = ||m_head[v]||_2 * 1.001 + 1e-4 guarantees |dot(e, h_v)| <= e_norm * m_head_norm[v].
 // Starting from valid lower bound LB = logits[v0] + dot(e, m_head[v0]), skips >99% of 66.2MB m_head reads
 // while evaluating every surviving candidate with the EXACT same 32-lane uint4 dot product & tie-break!
+template <bool WRITE_VAL>
 __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
     const float* __restrict__ logits_row,
     const uint16_t* __restrict__ m_embed,
@@ -2627,8 +2628,11 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
     float* __restrict__ part_val,
     uint32_t* __restrict__ part_idx,
     uint32_t* __restrict__ done_counter,
+    float* __restrict__ out_val_ptr,
     uint32_t* __restrict__ out_tok_ptr,
-    int vocab) {
+    int local_vocab,
+    int full_vocab,
+    uint32_t vocab_offset) {
     int tid = threadIdx.x;
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -2643,8 +2647,9 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
 
     uint32_t prev_tok = prev_tok_ptr[0];
     uint32_t v0 = base_v0_ptr[0];
-    if (prev_tok >= static_cast<uint32_t>(vocab) || v0 >= static_cast<uint32_t>(vocab)) {
+    if (prev_tok >= static_cast<uint32_t>(full_vocab) || v0 >= static_cast<uint32_t>(local_vocab)) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
+            if constexpr (WRITE_VAL) out_val_ptr[0] = -INFINITY;
             out_tok_ptr[0] = DS_INVALID_TOKEN_ID;
         }
         return;
@@ -2688,6 +2693,7 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
     uint32_t best_i = v0;
     if (!isfinite(e_norm) || !isfinite(best_v)) {
         if (blockIdx.x == 0 && threadIdx.x == 0) {
+            if constexpr (WRITE_VAL) out_val_ptr[0] = -INFINITY;
             out_tok_ptr[0] = DS_INVALID_TOKEN_ID;
         }
         return;
@@ -2695,11 +2701,11 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
 
     int total_warps = gridDim.x * 8;
     int w_global = blockIdx.x * 8 + warp;
-    for (int v_base = w_global * 32; v_base < vocab; v_base += total_warps * 32) {
+    for (int v_base = w_global * 32; v_base < local_vocab; v_base += total_warps * 32) {
         int v = v_base + lane;
         bool pass = false;
         float lv_base = -INFINITY;
-        if (v < vocab) {
+        if (v < local_vocab) {
             lv_base = __ldg(logits_row + v);
             float hn = __ldg(m_head_norm + v);
             pass = isfinite(lv_base) && isfinite(hn) && (fmaf(e_norm, hn, lv_base) >= best_v);
@@ -2795,7 +2801,8 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_pruned_argmax_kernel(
                 if (ds_argmax_better(ov, oi, rv, ri)) { rv = ov; ri = oi; }
             }
             if (lane == 0) {
-                out_tok_ptr[0] = ri;
+                if constexpr (WRITE_VAL) out_val_ptr[0] = rv;
+                out_tok_ptr[0] = (ri == DS_INVALID_TOKEN_ID) ? ri : (ri + vocab_offset);
             }
         }
     }
@@ -5816,9 +5823,37 @@ int ds_dspark_markov_pruned_argmax_f32(
     uint32_t* am_idx = nullptr;
     uint32_t* am_done = nullptr;
     ensure_dspark_am(&am_val, &am_idx, &am_done);
-    dspark_markov_pruned_argmax_kernel<<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
+    dspark_markov_pruned_argmax_kernel<false><<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
         logits_row, m_embed, m_head, m_head_norm, prev_tok_ptr, base_v0_ptr,
-        am_val, am_idx, am_done, out_tok_ptr, vocab);
+        am_val, am_idx, am_done, nullptr, out_tok_ptr, vocab, vocab, 0u);
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_dspark_markov_pruned_argmax_val_idx_f32(
+    const float* logits_row,
+    const uint16_t* m_embed,
+    const uint16_t* m_head,
+    const float* m_head_norm,
+    const uint32_t* prev_tok_ptr,
+    const uint32_t* base_v0_ptr,
+    float* out_val_ptr,
+    uint32_t* out_tok_ptr,
+    int local_vocab,
+    int full_vocab,
+    uint32_t vocab_offset,
+    int rank,
+    ds_stream_t stream) {
+    if (rank != 256 || m_head_norm == nullptr || base_v0_ptr == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    float* am_val = nullptr;
+    uint32_t* am_idx = nullptr;
+    uint32_t* am_done = nullptr;
+    ensure_dspark_am(&am_val, &am_idx, &am_done);
+    dspark_markov_pruned_argmax_kernel<true><<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
+        logits_row, m_embed, m_head, m_head_norm, prev_tok_ptr, base_v0_ptr,
+        am_val, am_idx, am_done, out_val_ptr, out_tok_ptr, local_vocab, full_vocab, vocab_offset);
     return static_cast<int>(cudaGetLastError());
 }
 

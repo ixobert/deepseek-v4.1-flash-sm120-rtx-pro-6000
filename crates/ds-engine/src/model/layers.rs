@@ -1532,58 +1532,147 @@ impl Gb300ModelRunner {
                 self.ev_join_ffn.record(&self.aux_stream)?;
             }
             if let Some(ref head) = self.head_weight {
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_cublaslt_bf16_gemm_f32(
-                            self.scratch.h_norm.as_ptr(),
-                            head.as_ptr(),
-                            self.scratch.logits.as_ptr().cast_mut(),
-                            count_i32(b),
-                            count_i32(ds41::VOCAB_SIZE),
-                            d,
-                            s,
-                        )
-                    },
-                    "lm_head",
-                )?;
-                if fuse_dspark_reject_b6 {
-                    if let Some(ref dsp) = self.dspark {
+                if self.tp.world_size > 1 {
+                    let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
+                    let vocab_offset = u32::try_from(self.tp.rank * local_vocab)
+                        .expect("vocab offset fits u32");
+                    check_cuda(
+                        // SAFETY: sharded `[local_vocab, d]` head GEMM writes `[b, local_vocab]` into `local_logits`.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                self.scratch.h_norm.as_ptr(),
+                                head.as_ptr(),
+                                self.scratch.local_logits.as_ptr().cast_mut(),
+                                count_i32(b),
+                                count_i32(local_vocab),
+                                d,
+                                s,
+                            )
+                        },
+                        "lm_head_sharded",
+                    )?;
+                    if fuse_dspark_reject_b6 {
                         check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                            )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            // SAFETY: all 4 TP ranks gather `[b, local_vocab]` into `[b, VOCAB_SIZE]` for exact rejection sampling.
                             unsafe {
-                                ffi::ds_dspark_reject_sample_b6_reuse_f32(
-                                    self.scratch.logits.as_ptr(),
-                                    dsp.draft_logits.as_ptr(),
-                                    dsp.d_out_ids.as_ptr().add(1),
-                                    dsp.d_reject_params.as_ptr(),
-                                    dsp.d_reject_tokens.as_ptr().cast_mut(),
-                                    dsp.d_reject_count.as_ptr().cast_mut(),
-                                    count_i32(ds41::VOCAB_SIZE),
+                                ffi::ds_p2p_allgather_logits_f32(
+                                    count_i32(self.tp.rank),
+                                    self.scratch.local_logits.as_ptr(),
+                                    self.scratch.logits.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(local_vocab),
                                     s,
                                 )
                             },
-                            "ds_dspark_reject_sample_b6_reuse_fused",
+                            "lm_head_p2p_allgather_b6",
+                        )?;
+                        if let Some(ref dsp) = self.dspark {
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                )]
+                                // SAFETY: `scratch.logits` now holds full `[6, VOCAB_SIZE]` logits on all ranks.
+                                unsafe {
+                                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                        self.scratch.logits.as_ptr(),
+                                        dsp.draft_logits.as_ptr(),
+                                        dsp.d_out_ids.as_ptr().add(1),
+                                        dsp.d_reject_params.as_ptr(),
+                                        dsp.d_reject_tokens.as_ptr().cast_mut(),
+                                        dsp.d_reject_count.as_ptr().cast_mut(),
+                                        count_i32(ds41::VOCAB_SIZE),
+                                        s,
+                                    )
+                                },
+                                "ds_dspark_reject_sample_b6_reuse_fused",
+                            )?;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: local argmax writes `(val, global_id)` for `[b]` rows.
+                            unsafe {
+                                ffi::ds_argmax_val_idx_f32(
+                                    self.scratch.local_logits.as_ptr(),
+                                    self.scratch.d_local_argmax_val.as_ptr().cast_mut(),
+                                    self.scratch.d_local_argmax_idx.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(local_vocab),
+                                    vocab_offset,
+                                    s,
+                                )
+                            },
+                            "argmax_local",
+                        )?;
+                        check_cuda(
+                            // SAFETY: 1-CTA P2P global argmax reduces 8 B/row across all TP ranks into `out_ids`.
+                            unsafe {
+                                ffi::ds_p2p_argmax_reduce(
+                                    count_i32(self.tp.rank),
+                                    self.scratch.d_local_argmax_val.as_ptr(),
+                                    self.scratch.d_local_argmax_idx.as_ptr(),
+                                    self.scratch.out_ids.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    s,
+                                )
+                            },
+                            "p2p_argmax_reduce",
                         )?;
                     }
                 } else {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
-                            ffi::ds_argmax_f32(
-                                self.scratch.logits.as_ptr(),
-                                self.scratch.out_ids.as_ptr().cast_mut(),
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                self.scratch.h_norm.as_ptr(),
+                                head.as_ptr(),
+                                self.scratch.logits.as_ptr().cast_mut(),
                                 count_i32(b),
                                 count_i32(ds41::VOCAB_SIZE),
+                                d,
                                 s,
                             )
                         },
-                        "argmax",
+                        "lm_head",
                     )?;
+                    if fuse_dspark_reject_b6 {
+                        if let Some(ref dsp) = self.dspark {
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                )]
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                                        self.scratch.logits.as_ptr(),
+                                        dsp.draft_logits.as_ptr(),
+                                        dsp.d_out_ids.as_ptr().add(1),
+                                        dsp.d_reject_params.as_ptr(),
+                                        dsp.d_reject_tokens.as_ptr().cast_mut(),
+                                        dsp.d_reject_count.as_ptr().cast_mut(),
+                                        count_i32(ds41::VOCAB_SIZE),
+                                        s,
+                                    )
+                                },
+                                "ds_dspark_reject_sample_b6_reuse_fused",
+                            )?;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_argmax_f32(
+                                    self.scratch.logits.as_ptr(),
+                                    self.scratch.out_ids.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    count_i32(ds41::VOCAB_SIZE),
+                                    s,
+                                )
+                            },
+                            "argmax",
+                        )?;
+                    }
                 }
             }
             if overlap_dspark_seed {
