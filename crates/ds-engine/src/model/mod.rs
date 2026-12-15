@@ -1824,10 +1824,41 @@ enum IdleWarmupTask {
     PrefillLargeStrip(usize),
 }
 
-/// Real DeepSeek-V4.1-Flash-1017 runner on NVIDIA GB300 SM103.
+/// Multi-GPU Tensor-Parallel + Expert-Parallel shard coordinates for `Gb300ModelRunner`.
+///
+/// Under `world_size == 1`, all weights are loaded unsharded on a single GPU.
+/// Under `world_size == 4` (4× RTX PRO 6000 Blackwell `sm_120a`), attention (`wq_b`, `attn_sink`,
+/// `wo_a`, `wo_b`) and `shared_w13`/`shared_w2` are TP=4 sharded, routed MXFP4 experts are EP=4
+/// sharded (`e % 4 == rank`, 96/384 full experts per GPU = 100% VRAM-resident), and two direct
+/// PCIe P2P AllReduces per layer keep all 4 GPUs in bit-identical lockstep.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TpConfig {
+    /// Zero-based rank inside the TP/EP group (`0..world_size`).
+    pub rank: usize,
+    /// Total GPUs participating (`1` or `4`).
+    pub world_size: usize,
+    /// CUDA device ordinal bound by this worker.
+    pub device_id: i32,
+}
+
+impl TpConfig {
+    /// Single-GPU configuration (`rank=0, world_size=1`).
+    #[must_use]
+    pub const fn single(device_id: i32) -> Self {
+        Self {
+            rank: 0,
+            world_size: 1,
+            device_id,
+        }
+    }
+}
+
+/// Real DeepSeek-V4.1-Flash-1214 runner on NVIDIA SM120 Blackwell (single-GPU or TP=4/EP=4 rank).
 #[derive(Debug)]
 pub struct Gb300ModelRunner {
-    /// Fixed GB300 `ATS` devic handle the runner owns.
+    /// TP/EP shard coordinates (`world_size = 1` or `4`).
+    pub tp: TpConfig,
+    /// Bound SM120 device handle the runner owns.
     pub device: Gb300Device,
     /// Main `HBM3e`/`UVa` compute stream.
     pub stream: CudaStream,
@@ -2025,21 +2056,41 @@ fn load_f32_hbm(store: &SafetensorsStore, name: &str, stream: &CudaStream) -> Re
     DeviceBuf::from_slice(slice, stream)
 }
 
-fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> Result<Fp8Weight> {
-    let w_name = format!("{prefix}.weight");
-    let s_name = format!("{prefix}.scale");
-    let w_meta = store
-        .get_meta(&w_name)
-        .with_context(|| format!("missing {w_name}"))?;
-    let n = w_meta.shape[0];
-    let k = w_meta.shape[1];
-    let weight = DeviceBuf::from_slice(store.tensor_bytes(&w_name)?, stream)?;
-    let scale = DeviceBuf::from_slice(store.tensor_bytes(&s_name)?, stream)?;
-    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+fn load_f32_hbm_shard(
+    store: &SafetensorsStore,
+    name: &str,
+    rank: usize,
+    world_size: usize,
+    stream: &CudaStream,
+) -> Result<DeviceBuf<f32>> {
+    let bytes = store.tensor_bytes(name)?;
+    let slice: &[f32] = alined_slice(bytes).with_context(|| format!("f32 tensor {name}"))?;
+    if world_size <= 1 {
+        return DeviceBuf::from_slice(slice, stream);
+    }
+    ensure!(
+        slice.len() % world_size == 0,
+        "f32 tensor {name} len {} not divisible by tp={world_size}",
+        slice.len()
+    );
+    let chunk = slice.len() / world_size;
+    DeviceBuf::from_slice(&slice[rank * chunk..(rank + 1) * chunk], stream)
+}
+
+fn swizzle_fp8_weight(
+    w_bytes: &[u8],
+    s_bytes: &[u8],
+    n: usize,
+    k: usize,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    let weight = DeviceBuf::from_slice(w_bytes, stream)?;
+    let scale = DeviceBuf::from_slice(s_bytes, stream)?;
+    // SAFETY: pure size query for `(n, k)`.
     let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(count_i32(n), count_i32(k)) };
     let mut scale_swizzled = DeviceBuf::<u8>::alloc(sw_bytes)?;
     check_cuda(
-        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+        // SAFETY: `scale` and `scale_swizzled` are live buffers sized for `(n, k)` on `stream`.
         unsafe {
             ffi::ds_swizzle_fp8_blk32_scales(
                 scale.as_ptr(),
@@ -2058,6 +2109,137 @@ fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> 
         n,
         k,
     })
+}
+
+fn load_fp8_hbm(store: &SafetensorsStore, prefix: &str, stream: &CudaStream) -> Result<Fp8Weight> {
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scale");
+    let w_meta = store
+        .get_meta(&w_name)
+        .with_context(|| format!("missing {w_name}"))?;
+    swizzle_fp8_weight(
+        store.tensor_bytes(&w_name)?,
+        store.tensor_bytes(&s_name)?,
+        w_meta.shape[0],
+        w_meta.shape[1],
+        stream,
+    )
+}
+
+fn load_fp8_hbm_row_shard(
+    store: &SafetensorsStore,
+    prefix: &str,
+    rank: usize,
+    world_size: usize,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    if world_size <= 1 {
+        return load_fp8_hbm(store, prefix, stream);
+    }
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scale");
+    let w_meta = store
+        .get_meta(&w_name)
+        .with_context(|| format!("missing {w_name}"))?;
+    let n = w_meta.shape[0];
+    let k = w_meta.shape[1];
+    ensure!(n % world_size == 0, "{w_name} n={n} not divisible by tp={world_size}");
+    let n_local = n / world_size;
+    ensure!(n_local % 32 == 0, "{w_name} n_local={n_local} not multiple of 32");
+    let w_all = store.tensor_bytes(&w_name)?;
+    let s_all = store.tensor_bytes(&s_name)?;
+    let w_off = rank * n_local * k;
+    let s_cols = k / 32;
+    let s_rows_local = n_local / 32;
+    let s_off = rank * s_rows_local * s_cols;
+    swizzle_fp8_weight(
+        &w_all[w_off..w_off + n_local * k],
+        &s_all[s_off..s_off + s_rows_local * s_cols],
+        n_local,
+        k,
+        stream,
+    )
+}
+
+fn load_fp8_hbm_col_shard(
+    store: &SafetensorsStore,
+    prefix: &str,
+    rank: usize,
+    world_size: usize,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    if world_size <= 1 {
+        return load_fp8_hbm(store, prefix, stream);
+    }
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scale");
+    let w_meta = store
+        .get_meta(&w_name)
+        .with_context(|| format!("missing {w_name}"))?;
+    let n = w_meta.shape[0];
+    let k = w_meta.shape[1];
+    ensure!(k % world_size == 0, "{w_name} k={k} not divisible by tp={world_size}");
+    let k_local = k / world_size;
+    ensure!(k_local % 32 == 0, "{w_name} k_local={k_local} not multiple of 32");
+    let w_all = store.tensor_bytes(&w_name)?;
+    let s_all = store.tensor_bytes(&s_name)?;
+    let col0 = rank * k_local;
+    let mut w_sh = Vec::with_capacity(n * k_local);
+    for r in 0..n {
+        let base = r * k + col0;
+        w_sh.extend_from_slice(&w_all[base..base + k_local]);
+    }
+    let s_rows = n / 32;
+    let s_cols = k / 32;
+    let s_cols_local = k_local / 32;
+    let sc0 = rank * s_cols_local;
+    let mut s_sh = Vec::with_capacity(s_rows * s_cols_local);
+    for sr in 0..s_rows {
+        let base = sr * s_cols + sc0;
+        s_sh.extend_from_slice(&s_all[base..base + s_cols_local]);
+    }
+    swizzle_fp8_weight(&w_sh, &s_sh, n, k_local, stream)
+}
+
+fn load_stacked_fp8_w13_hbm_row_shard(
+    store: &SafetensorsStore,
+    p1: &str,
+    p3: &str,
+    rank: usize,
+    world_size: usize,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    if world_size <= 1 {
+        return load_stacked_fp8_w13_hbm(store, p1, p3, stream);
+    }
+    let w1_b = store.tensor_bytes(&format!("{p1}.weight"))?;
+    let s1_b = store.tensor_bytes(&format!("{p1}.scale"))?;
+    let w3_b = store.tensor_bytes(&format!("{p3}.weight"))?;
+    let s3_b = store.tensor_bytes(&format!("{p3}.scale"))?;
+    let m1 = store.get_meta(&format!("{p1}.weight")).context("stacked fp8 p1")?;
+    let m3 = store.get_meta(&format!("{p3}.weight")).context("stacked fp8 p3")?;
+    ensure!(
+        m1.shape[0] == m3.shape[0] && m1.shape[0] % world_size == 0,
+        "stacked fp8 row shard mismatch: {:?} vs {:?} tp={world_size}",
+        m1.shape,
+        m3.shape
+    );
+    let n1_local = m1.shape[0] / world_size;
+    let k = m1.shape[1];
+    ensure!(n1_local % 32 == 0, "stacked fp8 n1_local={n1_local} not multiple of 32");
+    let w_off = rank * n1_local * k;
+    let w_len = n1_local * k;
+    let s_cols = k / 32;
+    let s_rows_local = n1_local / 32;
+    let s_off = rank * s_rows_local * s_cols;
+    let s_len = s_rows_local * s_cols;
+    let mut w_all = Vec::with_capacity(w_len * 2);
+    w_all.extend_from_slice(&w1_b[w_off..w_off + w_len]);
+    w_all.extend_from_slice(&w3_b[w_off..w_off + w_len]);
+    let mut s_all = Vec::with_capacity(s_len * 2);
+    s_all.extend_from_slice(&s1_b[s_off..s_off + s_len]);
+    s_all.extend_from_slice(&s3_b[s_off..s_off + s_len]);
+    swizzle_fp8_weight(&w_all, &s_all, n1_local * 2, k, stream)
 }
 
 fn pack_expert_into_slot(store: &SafetensorsStore, ep: &str, dst: &mut [u8]) -> Result<()> {
@@ -2132,68 +2314,77 @@ fn load_stacked_fp8_w13_hbm(
     clippy::too_many_arguments,
     reason = "the slab packer needs the layer id, the HBM/UVA expert split, the stager, the stream and the phase callback in one call site"
 )]
-fn load_layer_slabs(    store: &SafetensorsStore,
+fn load_layer_slabs(
+    store: &SafetensorsStore,
     layer_id: usize,
     max_experts: usize,
     hot_hbm_experts: usize,
     seed_hits: Option<&[u64]>,
+    tp: TpConfig,
     staging: &mut UvaPinnedBuf<u8>,
     stream: &CudaStream,
     on_phase: &mut dyn FnMut(&str),
 ) -> Result<(LayerWeights, usize, usize)> {
     let p = format!("layers.{layer_id}");
-    let hbm_exp = hot_hbm_experts.min(max_experts);
-    let uva_exp = max_experts.saturating_sub(hbm_exp);
-
-    on_phase("Ranking experts for HBM / Grace placement");
-    // Rank experts for HBM3e placement: prefer observed live-traffic seed counts when cached
-    // (J-M-Recipes v26 Card AR6: eliminates cold-boot penalty on request #1), falling back to
-    // first-principles extreme-value top-6 quantile score on clean boot!
-    let mut ranked_ids: Vec<usize> = (0..max_experts).collect();
-    if max_experts == ds41::N_ROUTED_EXPERTS
-        && let (Ok(bias_bytes), Ok(w_bytes)) = (
-            store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
-            store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
-        ) {
-            let biases: &[f32] = alined_slice(bias_bytes)
-                .with_context(|| format!("{p}.ffn.gate.bias"))?;
-            let w_u16: &[u16] = alined_slice(w_bytes)
-                .with_context(|| format!("{p}.ffn.gate.weight"))?;
-            let d = ds41::HIDDEN_SIZE;
-            let scores: Vec<f32> = (0..max_experts)
-                .into_par_iter()
-                .map(|e| {
-                    let row = &w_u16[e * d..(e + 1) * d];
-                    let mut s2 = 0.0f32;
-                    for &bits in row {
-                        let v = f32::from_bits(u32::from(bits) << 16);
-                        s2 += v * v;
-                    }
-                    let z = 2.15f32 * s2.sqrt();
-                    let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
-                    sp.sqrt() + biases[e]
-                })
-                .collect();
-            if let Some(hits) = seed_hits {
-                ranked_ids.sort_by(|&a, &b| {
-                    hits[b]
-                        .cmp(&hits[a])
-                        .then_with(|| {
-                            scores[b]
-                                .partial_cmp(&scores[a])
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        })
-                });
-            } else {
-                ranked_ids.sort_by(|&a, &b| {
-                    scores[b]
-                        .partial_cmp(&scores[a])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
+    // Under multi-GPU EP (`tp.world_size > 1`), rank `r` owns all experts `e % world_size == r`
+    // 100% VRAM-resident (0 cold UVA experts!), with non-owned `expert_ptr_table` slots left null.
+    let (hbm_ids_vec, uva_ids_vec): (Vec<usize>, Vec<usize>) = if tp.world_size > 1 {
+        let owned: Vec<usize> = (0..max_experts)
+            .filter(|&e| e % tp.world_size == tp.rank)
+            .collect();
+        (owned, Vec::new())
+    } else {
+        let hbm_exp = hot_hbm_experts.min(max_experts);
+        on_phase("Ranking experts for HBM / Grace placement");
+        let mut ranked_ids: Vec<usize> = (0..max_experts).collect();
+        if max_experts == ds41::N_ROUTED_EXPERTS
+            && let (Ok(bias_bytes), Ok(w_bytes)) = (
+                store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
+                store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
+            ) {
+                let biases: &[f32] = alined_slice(bias_bytes)
+                    .with_context(|| format!("{p}.ffn.gate.bias"))?;
+                let w_u16: &[u16] = alined_slice(w_bytes)
+                    .with_context(|| format!("{p}.ffn.gate.weight"))?;
+                let d = ds41::HIDDEN_SIZE;
+                let scores: Vec<f32> = (0..max_experts)
+                    .into_par_iter()
+                    .map(|e| {
+                        let row = &w_u16[e * d..(e + 1) * d];
+                        let mut s2 = 0.0f32;
+                        for &bits in row {
+                            let v = f32::from_bits(u32::from(bits) << 16);
+                            s2 += v * v;
+                        }
+                        let z = 2.15f32 * s2.sqrt();
+                        let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
+                        sp.sqrt() + biases[e]
+                    })
+                    .collect();
+                if let Some(hits) = seed_hits {
+                    ranked_ids.sort_by(|&a, &b| {
+                        hits[b]
+                            .cmp(&hits[a])
+                            .then_with(|| {
+                                scores[b]
+                                    .partial_cmp(&scores[a])
+                                    .unwrap_or(std::cmp::Ordering::Equal)
+                            })
+                    });
+                } else {
+                    ranked_ids.sort_by(|&a, &b| {
+                        scores[b]
+                            .partial_cmp(&scores[a])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
             }
-        }
-    let hbm_ids = &ranked_ids[..hbm_exp];
-    let uva_ids = &ranked_ids[hbm_exp..max_experts];
+        (ranked_ids[..hbm_exp].to_vec(), ranked_ids[hbm_exp..max_experts].to_vec())
+    };
+    let hbm_ids = hbm_ids_vec.as_slice();
+    let uva_ids = uva_ids_vec.as_slice();
+    let hbm_exp = hbm_ids.len();
+    let uva_exp = uva_ids.len();
 
     // 1. Pack hot HBM experts in sequential NVMe disk order `(shard_idx, file_offset)` across 72 Grace cores
     //    into their target `slot_idx` inside pinned staging, then ONE NVLink-C2C H2D copy!
@@ -2483,18 +2674,20 @@ fn load_layer_slabs(    store: &SafetensorsStore,
             stream,
         )?,
         q_norm: load_u16_hbm(store, &format!("{p}.attn.q_norm.weight"), stream)?,
-        wq_b: load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?,
+        wq_b: load_fp8_hbm_row_shard(store, &format!("{p}.attn.wq_b"), tp.rank, tp.world_size, stream)?,
         kv_norm: load_u16_hbm(store, &format!("{p}.attn.kv_norm.weight"), stream)?,
-        attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
-        wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
-        wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
+        attn_sink: load_f32_hbm_shard(store, &format!("{p}.attn.attn_sink"), tp.rank, tp.world_size, stream)?,
+        wo_a: load_fp8_hbm_row_shard(store, &format!("{p}.attn.wo_a"), tp.rank, tp.world_size, stream)?,
+        wo_b: load_fp8_hbm_col_shard(store, &format!("{p}.attn.wo_b"), tp.rank, tp.world_size, stream)?,
         gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
         gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
-        shared_w2: load_fp8_hbm(store, &format!("{p}.ffn.shared_experts.w2"), stream)?,
-        shared_w13: load_stacked_fp8_w13_hbm(
+        shared_w2: load_fp8_hbm_col_shard(store, &format!("{p}.ffn.shared_experts.w2"), tp.rank, tp.world_size, stream)?,
+        shared_w13: load_stacked_fp8_w13_hbm_row_shard(
             store,
             &format!("{p}.ffn.shared_experts.w1"),
             &format!("{p}.ffn.shared_experts.w3"),
+            tp.rank,
+            tp.world_size,
             stream,
         )?,
         hbm_expert_slab,
@@ -2789,21 +2982,70 @@ impl Gb300ModelRunner {
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
     pub fn load_single_layer_probe(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
-        let t0 = Instant::now();
         let device = Gb300Device::init()?;
-        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+        let tp = TpConfig::single(device.device_id);
+        Self::load_single_layer_probe_with_tp(store, max_batch, 16, 12, tp, device)
+    }
+
+    /// Load a single real DeepSeek-V4.1-Flash-1214 Layer-0 shard onto `tp.device_id` with explicit
+    /// expert counts and TP/EP configuration (used for 4-GPU TP=4 vs 1-GPU TP=1 parity & benchmarks).
+    ///
+    /// # Errors
+    ///
+    /// Propagates any CUDA, safetensors, or allocator error.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear setup sequence mirroring load_single_layer_probe"
+    )]
+    pub fn load_single_layer_probe_tp(
+        store: &SafetensorsStore,
+        max_batch: usize,
+        max_experts: usize,
+        hot_hbm_experts: usize,
+        tp: TpConfig,
+    ) -> Result<Self> {
+        let device = Gb300Device::init_device(tp.device_id)?;
+        Self::load_single_layer_probe_with_tp(store, max_batch, max_experts, hot_hbm_experts, tp, device)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear setup sequence mirroring load_single_layer_probe"
+    )]
+    fn load_single_layer_probe_with_tp(
+        store: &SafetensorsStore,
+        max_batch: usize,
+        max_experts: usize,
+        hot_hbm_experts: usize,
+        tp: TpConfig,
+        device: Gb300Device,
+    ) -> Result<Self> {
+        let t0 = Instant::now();
+        // SAFETY: initializes per-device cuBLASLt context on the device just bound above.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
         let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(16 * 1024 * 1024)?;
 
-        let mut staging = UvaPinnedBuf::<u8>::alloc(12 * EXP_STRIDE)?;
+        let stage_slots = if tp.world_size > 1 {
+            max_experts.div_ceil(tp.world_size)
+        } else {
+            hot_hbm_experts.min(max_experts)
+        }
+        .max(1);
+        let mut staging = UvaPinnedBuf::<u8>::alloc(stage_slots * EXP_STRIDE)?;
         let (l0, hbm_exp, uva_exp) = load_layer_slabs(
-            store, 0, 16, 12, None, &mut staging, &stream, &mut |_| {},
+            store,
+            0,
+            max_experts,
+            hot_hbm_experts,
+            None,
+            tp,
+            &mut staging,
+            &stream,
+            &mut |_| {},
         )?;
-        ensure!(hbm_exp == 12, "probe must have 12 HBM3e experts (75%)");
-        ensure!(uva_exp == 4, "probe must have 4 Grace-C2C UVA experts (25%)");
         let final_norm = load_u16_hbm(store, "norm.weight", &stream)?;
         let rope_cos_sin = precompute_yarn_cos_sin_ats_hbm_hot(
             ds41::QK_ROPE_HEAD_DIM,
@@ -2853,6 +3095,7 @@ impl Gb300ModelRunner {
         );
 
         Ok(Self {
+            tp,
             device,
             aux_stream,
             swap_stream,
@@ -3030,6 +3273,7 @@ impl Gb300ModelRunner {
                 ds41::N_ROUTED_EXPERTS,
                 layer_hot,
                 seed_cache.as_ref().map(|c| c[lid].as_slice()),
+                TpConfig::single(device.device_id),
                 &mut staging,
                 &stream,
                 on_phase,
@@ -3241,7 +3485,9 @@ impl Gb300ModelRunner {
             swap_events.push(CudaEvent::new()?);
         }
 
+        let tp = TpConfig::single(device.device_id);
         Ok(Self {
+            tp,
             device,
             aux_stream,
             swap_stream,
@@ -3497,5 +3743,6 @@ mod dspark;
 mod layers;
 mod prefill;
 mod prefix_cache;
+pub mod tp4;
 #[cfg(test)]
 mod tests;

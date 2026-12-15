@@ -281,8 +281,8 @@ __global__ void argmax_f32_stage2_kernel(
     }
 }
 
-static float* g_argmax_part_val = nullptr;
-static uint32_t* g_argmax_part_idx = nullptr;
+static float* g_argmax_part_val[DS_MAX_DEVS] = {};
+static uint32_t* g_argmax_part_idx[DS_MAX_DEVS] = {};
 static constexpr int ARGMAX_MAX_M = 64;
 static constexpr int ARGMAX_BLOCKS = 32;
 
@@ -403,7 +403,7 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
     if (fast_384) {
         for (int e = threadIdx.x; e < 384; e += blockDim.x) {
             uint32_t msk = s_mask[e];
-            if (msk != 0u) {
+            if (msk != 0u && experts[e].w1 != nullptr) {
                 bool is_hbm = (hbm_mask != nullptr)
                     ? (((s_hbm_bits[e >> 6] >> (e & 63)) & 1ULL) != 0ULL)
                     : (__ldg(&experts[e].is_hbm) != 0);
@@ -491,6 +491,7 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
             for (int sk = 0; sk < 6; ++sk) {
                 int raw_e = s_tok_idx[t][sk];
                 int e = full_384 ? raw_e : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
+                if (experts[e].w1 == nullptr) continue;
                 int g = s_slot[e];
                 if (g < 0 || s_cnt[g] >= 16) {
                     if (num_u < 128) {
@@ -623,6 +624,7 @@ __global__ void moe_gate_topk_and_group_kernel(
             for (int sk = 0; sk < topk; ++sk) {
                 int raw_e = s_tok_idx[t][sk];
                 int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
+                if (experts[e].w1 == nullptr) continue;
                 int found = -1;
                 for (int g = 0; g < num_u; ++g) {
                     if (s_exp[g] == e && s_cnt[g] < 16) {
@@ -810,15 +812,16 @@ int ds_argmax_f32(
     if (m <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (m <= ARGMAX_MAX_M && vocab >= 4096) {
-        if (!g_argmax_part_val) {
-            cudaMalloc(&g_argmax_part_val, ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(float));
-            cudaMalloc(&g_argmax_part_idx, ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(uint32_t));
+        int d = ds_cur_dev();
+        if (!g_argmax_part_val[d]) {
+            cudaMalloc(&g_argmax_part_val[d], ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(float));
+            cudaMalloc(&g_argmax_part_idx[d], ARGMAX_MAX_M * ARGMAX_BLOCKS * sizeof(uint32_t));
         }
         dim3 g1(ARGMAX_BLOCKS, m);
         argmax_f32_stage1_kernel<<<g1, 256, 0, st>>>(
-            logits, g_argmax_part_val, g_argmax_part_idx, vocab, ARGMAX_BLOCKS);
+            logits, g_argmax_part_val[d], g_argmax_part_idx[d], vocab, ARGMAX_BLOCKS);
         argmax_f32_stage2_kernel<<<m, 32, 0, st>>>(
-            g_argmax_part_val, g_argmax_part_idx, out_ids, ARGMAX_BLOCKS);
+            g_argmax_part_val[d], g_argmax_part_idx[d], out_ids, ARGMAX_BLOCKS);
         return static_cast<int>(cudaGetLastError());
     }
     argmax_f32_kernel<<<m, 256, 0, st>>>(logits, out_ids, vocab);

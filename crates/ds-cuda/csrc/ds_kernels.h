@@ -19,6 +19,24 @@ int ds_cuda_free_uva_pinned(void* ptr);
 int ds_cuda_malloc_managed(void** ptr, size_t bytes);
 int ds_cuda_free_managed(void* ptr);
 int ds_cuda_advise_cpu_preferred(const void* ptr, size_t bytes);
+int ds_cuda_set_device(int device_id);
+int ds_cuda_get_device_count(int* out_count);
+
+// Direct 4-GPU PCIe Gen5 P2P AllReduce (zero NCCL, 100% CUDA-Graph capturable)
+int ds_p2p_init(const int* device_ids, int world_size);
+int ds_p2p_allreduce_bf16(
+    int rank,
+    const uint16_t* in_bf16,
+    const uint16_t* add_residual_bf16,
+    uint16_t* out_bf16,
+    int n_elems,
+    ds_stream_t stream);
+int ds_p2p_allreduce_f32(
+    int rank,
+    const float* in_f32,
+    float* out_f32,
+    int n_elems,
+    ds_stream_t stream);
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);

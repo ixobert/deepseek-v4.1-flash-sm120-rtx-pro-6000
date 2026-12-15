@@ -312,6 +312,7 @@ __global__ void __launch_bounds__(128, 8) moe_routed_w13_swiglu_bf_m1_kernel(
     int raw_e = moe_indices[slot];
     int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
     DsMxfp4ExpertPtrs ep = experts[e];
+    if (ep.w1 == nullptr) return;
 
     int k_blks = k >> 5;
     int k_half = k >> 1;
@@ -423,6 +424,13 @@ __global__ void __launch_bounds__(128, 8) moe_routed_w2_bf_m1_kernel(
     int raw_e = moe_indices[slot];
     int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
     DsMxfp4ExpertPtrs ep = experts[e];
+    if (ep.w2 == nullptr) {
+        if (slane == 0 && r0 < hidden_dim) {
+            sub_out_f32[static_cast<size_t>(slot) * hidden_dim + r0] = 0.0f;
+            if (r1 < hidden_dim) sub_out_f32[static_cast<size_t>(slot) * hidden_dim + r1] = 0.0f;
+        }
+        return;
+    }
 
     int k_blks = inter_dim >> 5;
     int k_half = inter_dim >> 1;
@@ -1109,20 +1117,22 @@ static constexpr int K_TILE_BLKS = 32;
 static constexpr int K_TILE_PAIRS = K_TILE_BLKS * 16; // 512
 static constexpr int M1_K_BLKS = 64;
 
-// Persistent scratch buffers (allocated once before CUDA Graph capture!)
-static uint16_t* g_moe_w13_buf = nullptr;
-static __half* g_moe_a_f16 = nullptr;
+// Persistent scratch buffers (per-GPU, allocated once before CUDA Graph capture!)
+static uint16_t* g_moe_w13_buf[DS_MAX_DEVS] = {};
+static __half* g_moe_a_f16[DS_MAX_DEVS] = {};
 static inline uint16_t* get_moe_w13_buf() {
-    if (!g_moe_w13_buf) {
-        cudaMalloc(&g_moe_w13_buf, 64ULL * 6ULL * 4608ULL * sizeof(uint16_t));
+    int d = ds_cur_dev();
+    if (!g_moe_w13_buf[d]) {
+        cudaMalloc(&g_moe_w13_buf[d], 64ULL * 6ULL * 4608ULL * sizeof(uint16_t));
     }
-    return g_moe_w13_buf;
+    return g_moe_w13_buf[d];
 }
 static inline __half* get_moe_a_f16() {
-    if (!g_moe_a_f16) {
-        cudaMalloc(&g_moe_a_f16, 64ULL * 6ULL * 5120ULL * sizeof(__half));
+    int d = ds_cur_dev();
+    if (!g_moe_a_f16[d]) {
+        cudaMalloc(&g_moe_a_f16[d], 64ULL * 6ULL * 5120ULL * sizeof(__half));
     }
-    return g_moe_a_f16;
+    return g_moe_a_f16[d];
 }
 extern "C" __half* ds_moe_get_a_f16_ptr() { return get_moe_a_f16(); }
 
@@ -1997,7 +2007,7 @@ __global__ void moe_group_routes_hist_tiles_kernel(
         for (int j = 0; j < 4; ++j) {
             int raw_e = rs[j];
             int e = full_384 ? raw_e : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
-            if (e >= 0 && e < n_loaded_experts) {
+            if (e >= 0 && e < n_loaded_experts && experts[e].w1 != nullptr) {
                 atomicAdd(&s_cnt[e], 1);
             }
         }
@@ -2006,7 +2016,7 @@ __global__ void moe_group_routes_hist_tiles_kernel(
     for (int r = tail_start + tid; r < total_r; r += blockDim.x) {
         int raw_e = __ldg(moe_indices + r);
         int e = full_384 ? raw_e : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
-        if (e >= 0 && e < n_loaded_experts) {
+        if (e >= 0 && e < n_loaded_experts && experts[e].w1 != nullptr) {
             atomicAdd(&s_cnt[e], 1);
         }
     }
@@ -2167,7 +2177,7 @@ __global__ void moe_group_routes_hist_tiles_kernel(
     __syncthreads();
 
     if (tid < n_loaded_experts) {
-        d_cur[tid] = s_off[tid];
+        d_cur[tid] = (s_cnt[tid] > 0) ? s_off[tid] : -1;
     }
 }
 
@@ -2198,7 +2208,7 @@ __global__ void moe_group_routes_scatter_kernel(
         }
         int raw_e = __ldg(moe_indices + r);
         int e = full_384 ? raw_e : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
-        if (e >= 0 && e < n_loaded_experts) {
+        if (e >= 0 && e < n_loaded_experts && d_cur[e] >= 0) {
             int dst = atomicAdd(&d_cur[e], 1);
             all_pairs[dst] = (tok << 8) | sk;
         }
@@ -2206,11 +2216,12 @@ __global__ void moe_group_routes_scatter_kernel(
 }
 
 static int32_t* get_route_cur_buf() {
-    static int32_t* d_cur = nullptr;
-    if (d_cur == nullptr) {
-        cudaMalloc(&d_cur, MAX_PREFILL_EXPERTS * sizeof(int32_t));
+    static int32_t* d_cur[DS_MAX_DEVS] = {};
+    int d = ds_cur_dev();
+    if (d_cur[d] == nullptr) {
+        cudaMalloc(&d_cur[d], MAX_PREFILL_EXPERTS * sizeof(int32_t));
     }
-    return d_cur;
+    return d_cur[d];
 }
 
 struct DsStageExperts16 {
@@ -3600,9 +3611,10 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_tcgen05_kernel(
 }
 #endif // DS_ENABLE_TCGEN05
 
-static bool g_tc_smem_inited = false;
+static bool g_tc_smem_inited[DS_MAX_DEVS] = {};
 static inline void ensure_tc_smem_attr() {
-    if (!g_tc_smem_inited) {
+    int d = ds_cur_dev();
+    if (!g_tc_smem_inited[d]) {
         cudaFuncSetAttribute(
             moe_grouped_w13_async_tc_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3629,7 +3641,7 @@ static inline void ensure_tc_smem_attr() {
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Tcgen05W2Smem)));
 #endif
-        g_tc_smem_inited = true;
+        g_tc_smem_inited[d] = true;
     }
 }
 
@@ -3652,6 +3664,7 @@ __global__ void moe_group_routes_kernel(
             for (int sk = 0; sk < topk; ++sk) {
                 int raw_e = moe_indices[tok * topk + sk];
                 int e = (raw_e >= 0 ? raw_e : 0) % n_loaded_experts;
+                if (experts[e].w1 == nullptr) continue;
                 int found = -1;
                 for (int g = 0; g < num_u; ++g) {
                     if (s_exp[g] == e && s_cnt[g] < MAX_TOKS_PER_GROUP) {

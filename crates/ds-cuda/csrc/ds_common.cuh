@@ -7,6 +7,14 @@
 #include <math.h>
 #include <stdint.h>
 
+static constexpr int DS_MAX_DEVS = 8;
+
+static inline int ds_cur_dev() {
+    int d = 0;
+    cudaGetDevice(&d);
+    return (d >= 0 && d < DS_MAX_DEVS) ? d : 0;
+}
+
 // Fast UE8M0 (float8_e8m0fnu) -> float via single integer shift
 __device__ __forceinline__ float ue8m0_to_f32(uint8_t b) {
     if (b == 0xFF) return 0.0f;

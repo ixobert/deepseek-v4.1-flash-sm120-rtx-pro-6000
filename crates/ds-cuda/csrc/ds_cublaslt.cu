@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 
@@ -379,14 +380,22 @@ struct CublasLtCtx {
     }
 };
 
-static CublasLtCtx* g_lt_ptr = nullptr;
+static CublasLtCtx* g_lt_ptrs[DS_MAX_DEVS] = {};
+static std::mutex g_lt_init_mu;
 
 static inline CublasLtCtx& lt_ctx() {
-    if (!g_lt_ptr) {
-        g_lt_ptr = new CublasLtCtx();
-        g_lt_ptr->ensure_init();
+    int d = ds_cur_dev();
+    CublasLtCtx* p = g_lt_ptrs[d];
+    if (!p) {
+        std::lock_guard<std::mutex> lk(g_lt_init_mu);
+        p = g_lt_ptrs[d];
+        if (!p) {
+            p = new CublasLtCtx();
+            p->ensure_init();
+            g_lt_ptrs[d] = p;
+        }
     }
-    return *g_lt_ptr;
+    return *p;
 }
 
 static inline uint64_t make_key(int kind, int m, int n, int k, int batch) {
@@ -767,27 +776,37 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     size_t ws_bytes,
     cudaStream_t st,
     bool* ok) {
-    // Fast path: check persistent SM103 cuBLASLt algo cache (validated with AlgoCheck + 1 dry-run).
-    auto& dcache = lt_disk_cache();
-    dcache.ensure_loaded();
+    // Fast path: check persistent SM120 cuBLASLt algo cache (thread-safe across 4 GPU workers).
+    static std::mutex g_dcache_mu;
     uint64_t ckey = compute_lt_algo_cache_key(desc, lA, lB, lC, ws_bytes);
     cudaStreamCaptureStatus cap_pre = cudaStreamCaptureStatusNone;
     cudaStreamIsCapturing(st, &cap_pre);
-    auto it_c = dcache.map.find(ckey);
-    if (it_c != dcache.map.end()) {
+    bool have_cached = false;
+    cublasLtMatmulAlgo_t cached_algo{};
+    {
+        std::lock_guard<std::mutex> lk(g_dcache_mu);
+        auto& dcache = lt_disk_cache();
+        dcache.ensure_loaded();
+        auto it_c = dcache.map.find(ckey);
+        if (it_c != dcache.map.end()) {
+            cached_algo = it_c->second;
+            have_cached = true;
+        }
+    }
+    if (have_cached) {
         cublasLtMatmulHeuristicResult_t chk{};
-        if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &it_c->second, &chk) == CUBLAS_STATUS_SUCCESS
+        if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cached_algo, &chk) == CUBLAS_STATUS_SUCCESS
             && chk.workspaceSize <= ws_bytes) {
             if (cap_pre != cudaStreamCaptureStatusNone) {
                 *ok = true;
-                return it_c->second;
+                return cached_algo;
             }
             float a1 = 1.0f, b0 = 0.0f;
             if (cublasLtMatmul(
                     handle, desc, &a1, A, lA, B, lB, &b0, C, lC, C, lC,
-                    &it_c->second, ws, ws_bytes, st) == CUBLAS_STATUS_SUCCESS) {
+                    &cached_algo, ws, ws_bytes, st) == CUBLAS_STATUS_SUCCESS) {
                 *ok = true;
-                return it_c->second;
+                return cached_algo;
             }
             // Clear any sticky error and fall through to fresh autotune.
             cudaGetLastError();
@@ -906,6 +925,8 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     if (!found_valid) {
         *ok = false;
     } else {
+        std::lock_guard<std::mutex> lk(g_dcache_mu);
+        auto& dcache = lt_disk_cache();
         dcache.map[ckey] = best_algo;
         dcache.save();
     }

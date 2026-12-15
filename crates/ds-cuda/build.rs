@@ -23,6 +23,7 @@ fn main() {
         "csrc/ds_cublaslt.cu",
         "csrc/ds_megakernel.cu",
         "csrc/ds_vision.cu",
+        "csrc/ds_p2p.cu",
     ];
 
     println!("cargo:rerun-if-changed=csrc/ds_kernels.h");

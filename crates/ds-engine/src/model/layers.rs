@@ -17,6 +17,8 @@ impl Gb300ModelRunner {
     pub(super) fn record_layer_pre_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
         let d = count_i32(ds41::HIDDEN_SIZE);
         let hc = count_i32(ds41::HC_MULT);
+        let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
+        let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
         let s = stream.raw();
         let layer = &self.layers[lid];
 
@@ -644,7 +646,7 @@ impl Gb300ModelRunner {
                             self.scratch.d_pos_ids.as_ptr(),
                             self.scratch.attn_out.as_ptr().cast_mut(),
                             count_i32(b),
-                            count_i32(ds41::NUM_ATTENTION_HEADS),
+                            count_i32(local_heads),
                             count_i32(ds41::HEAD_DIM),
                             count_i32(ds41::QK_ROPE_HEAD_DIM),
                             count_i32(WINDOW_RING_CAP),
@@ -664,10 +666,10 @@ impl Gb300ModelRunner {
                             rope_ptr,
                             self.scratch.d_pos_ids.as_ptr(),
                             count_i32(b),
-                            count_i32(ds41::NUM_ATTENTION_HEADS),
+                            count_i32(local_heads),
                             count_i32(ds41::HEAD_DIM),
                             count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            count_i32(ds41::O_GROUPS),
+                            count_i32(local_o_groups),
                             count_i32(WINDOW_RING_CAP),
                             max_comp,
                             topk,
@@ -694,10 +696,10 @@ impl Gb300ModelRunner {
                         rope_ptr,
                         self.scratch.d_pos_ids.as_ptr(),
                         count_i32(b),
-                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(local_heads),
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
-                        count_i32(ds41::O_GROUPS),
+                        count_i32(local_o_groups),
                         8,
                         size_f32(ds41::HEAD_DIM).sqrt().recip(),
                         s,
@@ -765,9 +767,9 @@ impl Gb300ModelRunner {
                         layer.wo_a.scale.as_ptr(),
                         self.scratch.o_lora.as_ptr().cast_mut(),
                         count_i32(b),
-                        count_i32(ds41::O_GROUPS),
+                        count_i32(local_o_groups),
                         count_i32(ds41::O_LORA_RANK),
-                        count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
+                        count_i32(local_heads * ds41::HEAD_DIM / local_o_groups),
                         s,
                     )
                 } else {
@@ -776,9 +778,9 @@ impl Gb300ModelRunner {
                         layer.wo_a.scale_swizzled.as_ptr(),
                         self.scratch.o_lora.as_ptr().cast_mut(),
                         count_i32(b),
-                        count_i32(ds41::O_GROUPS),
+                        count_i32(local_o_groups),
                         count_i32(ds41::O_LORA_RANK),
-                        count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
+                        count_i32(local_heads * ds41::HEAD_DIM / local_o_groups),
                         s,
                     )
                 }
@@ -818,6 +820,22 @@ impl Gb300ModelRunner {
             },
             "wo_b",
         )?;
+        if self.tp.world_size > 1 {
+            check_cuda(
+                // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial outputs on each TP rank.
+                unsafe {
+                    ffi::ds_p2p_allreduce_bf16(
+                        count_i32(self.tp.rank),
+                        self.scratch.sub_out.as_ptr(),
+                        std::ptr::null(),
+                        self.scratch.sub_out.as_ptr().cast_mut(),
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "tp_allreduce_attn",
+            )?;
+        }
 
         // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
         self.ev_join_attn.wait_on(stream)?;
@@ -1030,7 +1048,7 @@ impl Gb300ModelRunner {
                         self.scratch.ffn_gate.as_ptr(),
                         self.scratch.ffn_act.as_ptr().cast_mut(),
                         count_i32(b),
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(layer.shared_w2.k),
                         ds41::SWIGLU_LIMIT,
                         self.aux_stream.raw(),
                     )
@@ -1038,7 +1056,7 @@ impl Gb300ModelRunner {
                     ffi::ds_swiglu_stacked_mxfp8_aux(
                         self.scratch.ffn_gate.as_ptr(),
                         count_i32(b),
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(layer.shared_w2.k),
                         ds41::SWIGLU_LIMIT,
                         self.aux_stream.raw(),
                     )
@@ -1182,17 +1200,50 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
+        if self.tp.world_size > 1 && b > 1 {
+            check_cuda(
+                // SAFETY: zeroing live `sub_out_f32` range on `stream` before EP-rank accumulation.
+                unsafe {
+                    ffi::ds_cuda_memset_async(
+                        self.scratch.sub_out_f32.as_ptr().cast_mut().cast(),
+                        0,
+                        b * ds41::HIDDEN_SIZE * std::mem::size_of::<f32>(),
+                        s,
+                    )
+                },
+                "tp_zero_sub_out_f32",
+            )?;
+        }
         check_cuda(
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
+                let (moe_sub_f32, moe_part_f32) = if self.tp.world_size > 1 {
+                    (
+                        self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                        if b == 1 {
+                            self.scratch.moe_w2_partial_f32.as_ptr().cast_mut()
+                        } else {
+                            std::ptr::null_mut()
+                        },
+                    )
+                } else {
+                    (
+                        if b <= 16 {
+                            std::ptr::null_mut()
+                        } else {
+                            self.scratch.sub_out_f32.as_ptr().cast_mut()
+                        },
+                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                    )
+                };
                 ffi::ds_moe_grouped_mxfp4_forward(
                     if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
                     layer.expert_ptr_table.as_ptr(),
                     if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.moe_indices.as_ptr() },
                     self.scratch.moe_weights.as_ptr(),
                     self.scratch.moe_act.as_ptr().cast_mut(),
-                    if b <= 16 { std::ptr::null_mut() } else { self.scratch.sub_out_f32.as_ptr().cast_mut() },
-                    self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                    moe_sub_f32,
+                    moe_part_f32,
                     self.scratch.moe_group_ws.as_ptr().cast_mut(),
                     std::ptr::null_mut(),
                     count_i32(b),
@@ -1207,6 +1258,35 @@ impl Gb300ModelRunner {
             "moe_grouped_mxfp4_forward",
         )?;
         self.ev_join_ffn.wait_on(stream)?;
+        if self.tp.world_size > 1 {
+            check_cuda(
+                // SAFETY: combines local `shared_w2` (`sub_out`) + local EP routed MoE (`sub_out_f32`),
+                // then AllReduces the combined FFN output across all TP/EP ranks in rank order 0+1+2+3.
+                unsafe {
+                    ffi::ds_add_f32_to_bf16_inplace(
+                        self.scratch.sub_out.as_ptr().cast_mut(),
+                        self.scratch.sub_out_f32.as_ptr(),
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "tp_combine_shared_and_moe",
+            )?;
+            check_cuda(
+                // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial FFN outputs on every rank.
+                unsafe {
+                    ffi::ds_p2p_allreduce_bf16(
+                        count_i32(self.tp.rank),
+                        self.scratch.sub_out.as_ptr(),
+                        std::ptr::null(),
+                        self.scratch.sub_out.as_ptr().cast_mut(),
+                        count_i32(b * ds41::HIDDEN_SIZE),
+                        s,
+                    )
+                },
+                "tp_allreduce_ffn",
+            )?;
+        }
         Ok(())
     }
 
@@ -1243,7 +1323,11 @@ impl Gb300ModelRunner {
         let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
 
         let is_last = lid + 1 == self.layers.len();
-        let fuse_next_attn = !(is_last || (real_kv && self.layers[lid + 1].engram.is_some()));        let (f32_ptr, add_mode, topk_p) = if b <= 16 {            (
+        let fuse_next_attn = !(is_last || (real_kv && self.layers[lid + 1].engram.is_some()));
+        let (f32_ptr, add_mode, topk_p) = if self.tp.world_size > 1 {
+            (std::ptr::null_mut(), 0, 0)
+        } else if b <= 16 {
+            (
                 self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 2,
                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -1290,7 +1374,19 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    if b <= 16 {
+                    if self.tp.world_size > 1 {
+                        ffi::ds_hc_post_bf16(
+                            self.scratch.sub_out.as_ptr(),
+                            h_b,
+                            self.scratch.post_mix.as_ptr(),
+                            self.scratch.comb_mix.as_ptr(),
+                            h_a,
+                            count_i32(b),
+                            d,
+                            hc,
+                            s,
+                        )
+                    } else if b <= 16 {
                         ffi::ds_hc_post_add_moe_partials_batch_bf16(
                             self.scratch.sub_out.as_ptr(),
                             self.scratch.moe_w2_partial_f32.as_ptr(),

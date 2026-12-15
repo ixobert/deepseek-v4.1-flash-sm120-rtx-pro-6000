@@ -345,14 +345,15 @@ __global__ void rmsnorm_bf16_kernel(
 // Stage 1: Grid (24 * 8 = 192, n_tokens) saturates all 160 SM103 SMs even at B=1!
 static constexpr int HC_K_SPLITS = 8;
 static constexpr int HC_MAX_SPLITS = 32;
-static float* g_hc_partials = nullptr;
+static float* g_hc_partials[DS_MAX_DEVS] = {};
 static constexpr size_t HC_PARTIALS_CAP = 8192ULL * 25ULL * HC_MAX_SPLITS;
 
 static inline float* get_hc_partials() {
-    if (!g_hc_partials) {
-        cudaMalloc(&g_hc_partials, HC_PARTIALS_CAP * sizeof(float));
+    int d = ds_cur_dev();
+    if (!g_hc_partials[d]) {
+        cudaMalloc(&g_hc_partials[d], HC_PARTIALS_CAP * sizeof(float));
     }
-    return g_hc_partials;
+    return g_hc_partials[d];
 }
 
 __global__ void hc_mixes_dot_splitk_kernel(

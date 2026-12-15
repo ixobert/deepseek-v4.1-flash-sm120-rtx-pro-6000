@@ -32,22 +32,24 @@ static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
 static constexpr int MEGA_HC_SPLITS = 5; // 25 x 5 = 125 CTAs (1 single wave on 160 SMs!) & CHUNK=512 = exact 2x256 (0 tail divergence!)
 static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
 
-static DsRouterHcSync* g_router_hc_sync = nullptr;
-static float* g_mega_hc_partials = nullptr; // [16, 25, 8] (row 24 = sum_sq!)
+static DsRouterHcSync* g_router_hc_sync[DS_MAX_DEVS] = {};
+static float* g_mega_hc_partials[DS_MAX_DEVS] = {}; // [16, 25, 8] (row 24 = sum_sq!)
 
 static inline DsRouterHcSync* get_router_hc_sync(int layer_id) {
-    if (!g_router_hc_sync) {
-        cudaMalloc(&g_router_hc_sync, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
-        cudaMemset(g_router_hc_sync, 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
+    int d = ds_cur_dev();
+    if (!g_router_hc_sync[d]) {
+        cudaMalloc(&g_router_hc_sync[d], MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
+        cudaMemset(g_router_hc_sync[d], 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
     }
-    return g_router_hc_sync + (layer_id % MEGA_MAX_LAYERS);
+    return g_router_hc_sync[d] + (layer_id % MEGA_MAX_LAYERS);
 }
 
 static inline float* get_mega_hc_partials() {
-    if (!g_mega_hc_partials) {
-        cudaMalloc(&g_mega_hc_partials, 16 * 25 * MEGA_HC_SPLITS * sizeof(float));
+    int d = ds_cur_dev();
+    if (!g_mega_hc_partials[d]) {
+        cudaMalloc(&g_mega_hc_partials[d], 16 * 25 * MEGA_HC_SPLITS * sizeof(float));
     }
-    return g_mega_hc_partials;
+    return g_mega_hc_partials[d];
 }
 
 __device__ __forceinline__ float r_sqrt_softplus(float x) {
@@ -329,7 +331,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
 
             for (int e = tid; e < 384; e += 256) {
                 uint32_t msk = s_mask[e];
-                if (msk != 0u) {
+                if (msk != 0u && experts[e].w1 != nullptr) {
                     bool is_hbm = (hbm_mask != nullptr)
                         ? (((s_hbm_bits[e >> 6] >> (e & 63)) & 1ULL) != 0ULL)
                         : (__ldg(&experts[e].is_hbm) != 0);
@@ -676,7 +678,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
 
             for (int e = tid; e < 384; e += 256) {
                 uint32_t msk = s_mask[e];
-                if (msk != 0u) {
+                if (msk != 0u && experts[e].w1 != nullptr) {
                     bool is_hbm = (hbm_mask != nullptr)
                         ? (((s_hbm_bits[e >> 6] >> (e & 63)) & 1ULL) != 0ULL)
                         : (__ldg(&experts[e].is_hbm) != 0);
@@ -1229,7 +1231,7 @@ __global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel(
 
         if (tid < 128) {
             uint32_t msk = s_mask[tid];
-            if (msk != 0u) {
+            if (msk != 0u && experts[tid].w1 != nullptr) {
                 bool is_hbm = (__ldg(&experts[tid].is_hbm) != 0);
                 if (!is_hbm) {
                     int pos = atomicAdd(&s_n_uva, 1);
@@ -1346,8 +1348,8 @@ int ds_ffn_router_hc_megakernel(
     return static_cast<int>(cudaGetLastError());
 }
 
-static DsRouterHcSync* g_attn_hc_sync = nullptr;
-static float* g_attn_hc_partials = nullptr;
+static DsRouterHcSync* g_attn_hc_sync[DS_MAX_DEVS] = {};
+static float* g_attn_hc_partials[DS_MAX_DEVS] = {};
 
 int ds_hc_mixes_sinkhorn_fused_bf16(
     const uint16_t* x_hc,
@@ -1363,25 +1365,27 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
     float hc_eps,
     ds_stream_t stream) {
     if (m <= 0 || m > 16) return -1;
-    if (!g_attn_hc_sync) {
-        cudaMalloc(&g_attn_hc_sync, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
-        cudaMemset(g_attn_hc_sync, 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
+    int d = ds_cur_dev();
+    if (!g_attn_hc_sync[d]) {
+        cudaMalloc(&g_attn_hc_sync[d], MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
+        cudaMemset(g_attn_hc_sync[d], 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
     }
-    if (!g_attn_hc_partials) {
-        cudaMalloc(&g_attn_hc_partials, 16 * 25 * MEGA_HC_SPLITS * sizeof(float));
+    if (!g_attn_hc_partials[d]) {
+        cudaMalloc(&g_attn_hc_partials[d], 16 * 25 * MEGA_HC_SPLITS * sizeof(float));
     }
     auto st = static_cast<cudaStream_t>(stream);
-    DsRouterHcSync* sync = g_attn_hc_sync + (layer_id % MEGA_MAX_LAYERS);
+    DsRouterHcSync* sync = g_attn_hc_sync[d] + (layer_id % MEGA_MAX_LAYERS);
+    float* partials = g_attn_hc_partials[d];
     switch (m) {
-        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, norm_eps, hc_eps); break;
-        default: hc_mixes_sinkhorn_fused_16_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, g_attn_hc_partials, sync, m, norm_eps, hc_eps); break;
+        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        default: hc_mixes_sinkhorn_fused_16_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps); break;
     }
     return static_cast<int>(cudaGetLastError());
 }

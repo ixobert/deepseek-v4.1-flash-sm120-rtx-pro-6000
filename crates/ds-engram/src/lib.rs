@@ -201,7 +201,13 @@ fn prefetch_read_l1(ptr: *const u8) {
             options(nostack, readonly, preserves_flags)
         );
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: `_mm_prefetch` is a non-faulting cache prefetch hint (`prefetcht0`) with no
+    // architectural side effects.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr.cast::<i8>(), std::arch::x86_64::_MM_HINT_T0);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         let _ = ptr;
     }
@@ -304,7 +310,39 @@ fn dequant_block32(
             }
             return;
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(target_arch = "x86_64", target_feature = "avx512bw"))]
+        {
+            use std::arch::x86_64::{
+                _mm512_loadu_si512, _mm512_mask_add_epi16, _mm512_set1_epi16,
+                _mm512_storeu_si512, _mm512_test_epi16_mask,
+            };
+            // Gather all 32 BF16 bit patterns from the 256-entry LUT and apply the masked
+            // exponent delta in a single 512-bit AVX-512BW register op (0 loops, 100% bit-exact).
+            let mut raw = [0u16; 32];
+            for (slot, &w) in raw.iter_mut().zip(w_blk.iter()) {
+                *slot = bf16_lut[usize::from(w)];
+            }
+            // SAFETY: `raw` is a live 32-element `u16` (64-byte) array and `dst_blk` is an
+            // exclusively borrowed 32-element `bf16` (64-byte) slice; AVX-512BW is statically
+            // guaranteed by `target_feature = "avx512bw"`.
+            #[expect(
+                clippy::multiple_unsafe_ops_per_block,
+                reason = "register-only AVX-512BW sequence over the single 64-byte block"
+            )]
+            unsafe {
+                let v = _mm512_loadu_si512(raw.as_ptr().cast());
+                let v_abs_mask = _mm512_set1_epi16(0x7FFF);
+                let v_delta = _mm512_set1_epi16(exp_delta.cast_signed());
+                let nz_mask = _mm512_test_epi16_mask(v, v_abs_mask);
+                let out_v = _mm512_mask_add_epi16(v, nz_mask, v, v_delta);
+                _mm512_storeu_si512(dst_blk.as_mut_ptr().cast(), out_v);
+            }
+            return;
+        }
+        #[cfg(not(any(
+            target_arch = "aarch64",
+            all(target_arch = "x86_64", target_feature = "avx512bw")
+        )))]
         {
             for (w, dst) in w_blk.iter().zip(dst_blk.iter_mut()) {
                 let bits = bf16_lut[usize::from(*w)];

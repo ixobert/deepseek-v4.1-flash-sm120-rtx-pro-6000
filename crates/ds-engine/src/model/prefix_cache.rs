@@ -980,6 +980,10 @@ impl Gb300ModelRunner {
 
         macro_rules! time_op {
             ($label:expr, $body:expr) => {{
+                for _ in 0..3 {
+                    // SAFETY: warmup primes cuBLASLt plan selection before timing begins.
+                    check_cuda(unsafe { $body }, $label)?;
+                }
                 self.stream.sync()?;
                 let t0 = Instant::now();
                 for _ in 0..iters {

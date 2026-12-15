@@ -149,6 +149,29 @@ pub mod ffi {
         pub fn ds_cuda_free_managed(ptr: *mut c_void) -> i32;
         /// Advises CUDA UVM that a sub-range prefers host RAM residency (`cudaMemLocationTypeHost`).
         pub fn ds_cuda_advise_cpu_preferred(ptr: *const c_void, bytes: usize) -> i32;
+        /// Selects the active CUDA device ordinal for the calling thread.
+        pub fn ds_cuda_set_device(device_id: i32) -> i32;
+        /// Reports the count of visible CUDA devices.
+        pub fn ds_cuda_get_device_count(out_count: *mut i32) -> i32;
+        /// Enables all-to-all PCIe P2P peer access and allocates symmetric staging slabs on `device_ids[0..world_size]`.
+        pub fn ds_p2p_init(device_ids: *const i32, world_size: i32) -> i32;
+        /// Direct PCIe P2P BF16 AllReduce (one-shot for decode, two-shot for prefill) with optional fused residual add.
+        pub fn ds_p2p_allreduce_bf16(
+            rank: i32,
+            in_bf16: *const u16,
+            add_residual_bf16: *const u16,
+            out_bf16: *mut u16,
+            n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Direct PCIe P2P FP32 AllReduce (deterministic rank-ordered sum).
+        pub fn ds_p2p_allreduce_f32(
+            rank: i32,
+            in_f32: *const f32,
+            out_f32: *mut f32,
+            n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Queues a host-to-device copy on `stream` (asynchronous when the source is not cached-pinned).
         pub fn ds_cuda_memcpy_h2d(
             dst: *mut c_void,
@@ -1564,6 +1587,28 @@ impl Gb300Device {
         check_cuda(code, "ds_cuda_init_gb300")?;
         Ok(Self {
             device_id: dev,
+            initial_free_bytes: free_b,
+            total_bytes: total_b,
+        })
+    }
+
+    /// Initialize and bind a specific SM 12.0 CUDA device ordinal (used by multi-GPU TP=4 workers).
+    ///
+    /// # Errors
+    ///
+    /// Fails when `cudaSetDevice` or `cudaMemGetInfo` fails for `device_id`.
+    pub fn init_device(device_id: i32) -> Result<Self> {
+        // SAFETY: setting a valid device ordinal on the calling thread.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(device_id) }, "ds_cuda_set_device")?;
+        let mut free_b = 0usize;
+        let mut total_b = 0usize;
+        // SAFETY: both out-pointers are stack locals written by CUDA.
+        check_cuda(
+            unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) },
+            "ds_cuda_mem_info",
+        )?;
+        Ok(Self {
+            device_id,
             initial_free_bytes: free_b,
             total_bytes: total_b,
         })
@@ -3907,18 +3952,146 @@ mod tests {
 
     #[test]
     fn uva_ats_buf_bind_range_node0_works() {
-        // 8 MiB anonymous ATS mmap: leave first 1 MiB untouched (simulating hot 0..8192 HBM prefix),
-        // bind trailing 7 MiB strictly to NUMA Node 0 (Grace LPDDR5x) without faulting pages.
+        // 8 MiB demand-paged CUDA Managed buffer: advise trailing 7 MiB host-preferred.
         let n_elems = 4 * 1024 * 1024; // 8 MiB of u16
         let buf = UvaAtsBuf::<u16>::alloc(n_elems).expect("UvaAtsBuf::alloc");
         let hot_elems = 512 * 1024; // 1 MiB
         let bound = buf
             .bind_range_node0(hot_elems, n_elems - hot_elems)
-            .expect("mbind(MPOL_BIND, node0) must succeed on Grace Linux");
+            .expect("cudaMemAdvise(Host) must succeed on SM120");
         assert!(
             bound >= 6 * 1024 * 1024,
-            "expected >= 6 MiB bound to Node 0, got {bound} bytes"
+            "expected >= 6 MiB advised to Host, got {bound} bytes"
         );
+    }
+
+    #[test]
+    fn test_p2p_4gpu_allreduce_oneshot_twoshot_and_cudagraph() {
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            // Skip cleanly when invoked with single-GPU CUDA_VISIBLE_DEVICES.
+            return;
+        }
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init across 4x RTX PRO 6000");
+
+        // Test both One-Shot decode shapes (B=1: 5120 BF16 = 10 KB, B=6: 30720 BF16 = 60 KB)
+        // and Two-Shot prefill shape (M=64: 327680 BF16 = 640 KB), plus F32 AllReduce!
+        for &(label, n_elems) in &[
+            ("oneshot_b1_10kb", 5_120usize),
+            ("oneshot_b6_60kb", 6 * 5_120usize),
+            ("twoshot_m64_640kb", 64 * 5_120usize),
+        ] {
+            let mut in_bufs = Vec::with_capacity(4);
+            let mut out_bufs = Vec::with_capacity(4);
+            let mut streams = Vec::with_capacity(4);
+            let mut host_inputs: Vec<Vec<u16>> = Vec::with_capacity(4);
+            for rank in 0..4usize {
+                check_cuda(
+                    // SAFETY: valid device ordinal 0..4.
+                    unsafe { ffi::ds_cuda_set_device(d32(rank)) },
+                    "set_device",
+                )
+                .unwrap();
+                let st = CudaStream::new().unwrap();
+                let h: Vec<u16> = (0..n_elems)
+                    .map(|i| {
+                        let v = ((i % 29) as f32 - 14.0) * 0.125 + (rank as f32 + 1.0) * 0.5;
+                        bf16::from_f32(v).to_bits()
+                    })
+                    .collect();
+                in_bufs.push(DeviceBuf::from_slice(&h, &st).unwrap());
+                out_bufs.push(DeviceBuf::<u16>::alloc(n_elems).unwrap());
+                st.sync().unwrap();
+                streams.push(st);
+                host_inputs.push(h);
+            }
+
+            // Expected bit-exact FP32 sum in strict rank order 0 + 1 + 2 + 3 -> BF16
+            let expected: Vec<u16> = (0..n_elems)
+                .map(|i| {
+                    let mut acc = 0.0f32;
+                    for h in &host_inputs {
+                        acc += bf16::from_bits(h[i]).to_f32();
+                    }
+                    bf16::from_f32(acc).to_bits()
+                })
+                .collect();
+
+            // Launch simultaneously across all 4 GPUs (warmup + 100 timed iters via CUDA Graph!)
+            let mut graphs = Vec::with_capacity(4);
+            for rank in 0..4usize {
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device").unwrap();
+                let g = CudaGraphExec::capture(&streams[rank], |_| {
+                    check_cuda(
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                d32(rank),
+                                in_bufs[rank].as_ptr(),
+                                std::ptr::null(),
+                                out_bufs[rank].as_mut_ptr(),
+                                d32(n_elems),
+                                streams[rank].raw(),
+                            )
+                        },
+                        "p2p_allreduce_bf16",
+                    )
+                })
+                .expect("capture p2p graph");
+                graphs.push(g);
+            }
+            // Warmup 10 graph replays
+            for _ in 0..10 {
+                for rank in 0..4usize {
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device").unwrap();
+                    graphs[rank].launch(&streams[rank]).unwrap();
+                }
+            }
+            for rank in 0..4usize {
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device").unwrap();
+                streams[rank].sync().unwrap();
+            }
+
+            // Timed 100 graph replays
+            let iters = 100usize;
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                for rank in 0..4usize {
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device").unwrap();
+                    graphs[rank].launch(&streams[rank]).unwrap();
+                }
+            }
+            for rank in 0..4usize {
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device").unwrap();
+                streams[rank].sync().unwrap();
+            }
+            let avg_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            eprintln!("P2P 4-GPU {label} (n={n_elems} BF16, CUDA-Graph): {avg_us:.2} us/call");
+
+            // Verify 100% BIT-EXACT equality across ALL 4 GPUs and CPU oracle!
+            for rank in 0..4usize {
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device").unwrap();
+                let mut got = vec![0u16; n_elems];
+                out_bufs[rank].copy_to_host(&mut got, &streams[rank]).unwrap();
+                streams[rank].sync().unwrap();
+                assert_eq!(
+                    got, expected,
+                    "P2P 4-GPU {label} rank={rank} mismatch vs exact rank-ordered FP32 oracle"
+                );
+            }
+        }
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "restore_dev0").unwrap();
     }
 
     #[test]
