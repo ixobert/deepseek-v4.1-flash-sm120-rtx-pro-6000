@@ -654,7 +654,7 @@ struct LtDiskCache {
         std::string dir = std::string(home) + "/.cache/deepseek-scratch";
         mkdir((std::string(home) + "/.cache").c_str(), 0755);
         mkdir(dir.c_str(), 0755);
-        path = dir + "/cublaslt-sm103-v2.bin";
+        path = dir + "/cublaslt-sm120-v1.bin";
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) return;
         char magic[8];

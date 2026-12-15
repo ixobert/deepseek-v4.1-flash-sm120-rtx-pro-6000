@@ -2213,17 +2213,20 @@ static int32_t* get_route_cur_buf() {
     return d_cur;
 }
 
-// Fused 2-Stage cp.async 32x64 SM103 Tensor Core MXFP4 W1 + W3 + SwiGLU + moe_weights kernel!
+struct DsStageExperts16 {
+    int32_t se[16];
+};
+
+static constexpr int TC32_TILE_MAX = 32;
+
+// Fused 2-Stage cp.async 32x64 Tensor Core MXFP4 W1 + W3 + SwiGLU + moe_weights kernel!
 // Eliminates the 113 MiB w13_bf16_ws buffer and separate SwiGLU launch/HBM round-trip completely.
-// Supports both HBM-direct (stage_bank_base==NULL) and HBM-staged cold batches (stage_bank_base!=NULL).
+// Supports both HBM-direct (stage_bank_base==NULL) and staged cold batches (stage_bank_base!=NULL).
 __global__ void __launch_bounds__(128, 4) moe_prefill_w13_swiglu_tc32_kernel(
     const __half* __restrict__ a_f16,
     const DsMxfp4ExpertPtrs* __restrict__ experts,
     const uint8_t* __restrict__ stage_bank_base,
-    int se0,
-    int se1,
-    int se2,
-    int se3,
+    DsStageExperts16 se_map,
     const float* __restrict__ moe_weights,
     const int32_t* __restrict__ group_ws,
     __half* __restrict__ out_act_f16,
@@ -2259,7 +2262,11 @@ __global__ void __launch_bounds__(128, 4) moe_prefill_w13_swiglu_tc32_kernel(
     const uint8_t* w3_base;
     const uint8_t* w3_sc_base;
     if (stage_bank_base != nullptr) {
-        int slot = (e == se0) ? 0 : (e == se1) ? 1 : (e == se2) ? 2 : 3;
+        int slot = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (e == se_map.se[i]) slot = i;
+        }
         const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
         w1_base = eb + PREFILL_EXP_W1_OFF;
         w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
@@ -2494,10 +2501,7 @@ __global__ void __launch_bounds__(128, 4) moe_prefill_w2_tc32_kernel(
     const __half* __restrict__ act_f16,
     const DsMxfp4ExpertPtrs* __restrict__ experts,
     const uint8_t* __restrict__ stage_bank_base,
-    int se0,
-    int se1,
-    int se2,
-    int se3,
+    DsStageExperts16 se_map,
     const int32_t* __restrict__ group_ws,
     float* __restrict__ sub_out_f32,
     int tile_start,
@@ -2529,7 +2533,11 @@ __global__ void __launch_bounds__(128, 4) moe_prefill_w2_tc32_kernel(
     const uint8_t* w2_base;
     const uint8_t* w2_sc_base;
     if (stage_bank_base != nullptr) {
-        int slot = (e == se0) ? 0 : (e == se1) ? 1 : (e == se2) ? 2 : 3;
+        int slot = 0;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            if (e == se_map.se[i]) slot = i;
+        }
         const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
         w2_base = eb + PREFILL_EXP_W2_OFF;
         w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
@@ -2725,6 +2733,7 @@ __global__ void __launch_bounds__(128, 4) moe_prefill_w2_tc32_kernel(
     }
 }
 
+#ifdef DS_ENABLE_TCGEN05
 // =============================================================================
 // 4c. Native Blackwell SM103 tcgen05 (5th-Gen Tensor Core + TMEM) Block-Scaled
 //     MXFP4 (E2M1 weight) x MXFP8 (E4M3 activation) with UE8M0 block-32 scales!
@@ -2924,9 +2933,7 @@ struct alignas(128) Tcgen05W2Smem {
     uint32_t tmem_base;
 };
 
-struct DsStageExperts16 {
-    int32_t se[16];
-};
+// DsStageExperts16 defined above section 4b for both tc32 (SM120) and tcgen05 (SM103).
 
 // Native SM103 tcgen05 v4 (UTCQMMA 5 PFLOPs) Fused W1 + W3 + SwiGLU + MXFP8 Quant!
 // - 256 threads (8 warps = 2 warps/scheduler on SM103 -> 2x cp.async LSU bandwidth & dual-warpgroup epilogue!)
@@ -3591,6 +3598,7 @@ __global__ void __launch_bounds__(512, 1) moe_prefill_w2_tcgen05_kernel(
         asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem));
     }
 }
+#endif // DS_ENABLE_TCGEN05
 
 static bool g_tc_smem_inited = false;
 static inline void ensure_tc_smem_attr() {
@@ -3611,6 +3619,7 @@ static inline void ensure_tc_smem_attr() {
             moe_prefill_w2_tc32_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(TC32_SMEM_BYTES));
+#ifdef DS_ENABLE_TCGEN05
         cudaFuncSetAttribute(
             moe_prefill_w13_swiglu_tcgen05_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3619,6 +3628,7 @@ static inline void ensure_tc_smem_attr() {
             moe_prefill_w2_tcgen05_kernel,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Tcgen05W2Smem)));
+#endif
         g_tc_smem_inited = true;
     }
 }
@@ -5137,6 +5147,7 @@ int ds_moe_prefill_mxfp4_forward(
     ensure_tc_smem_attr();
     auto st = static_cast<cudaStream_t>(stream);
 
+#ifdef DS_ENABLE_TCGEN05
     uint8_t* a_fp8 = reinterpret_cast<uint8_t*>(a_f16_ws);
     uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
     int k_blks = hidden_dim >> 5;
@@ -5166,6 +5177,34 @@ int ds_moe_prefill_mxfp4_forward(
     moe_prefill_w2_tcgen05_kernel<<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
+#else
+    __half* a_f16 = reinterpret_cast<__half*>(a_f16_ws);
+    int a_elems = m * hidden_dim;
+    int n8 = a_elems >> 3;
+    moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+
+    int32_t* d_cur = get_route_cur_buf();
+    moe_group_routes_hist_tiles_kernel<<<1, 1024, 0, st>>>(
+        moe_indices, experts, hbm_mask, group_ws, nullptr, d_cur, m, topk, n_loaded_experts, TC32_TILE_MAX);
+    int scatter_blks = max(1, min(32, (m * topk + 255) / 256));
+    moe_group_routes_scatter_kernel<<<scatter_blks, 256, 0, st>>>(
+        moe_indices, d_cur, group_ws + 1 + 3 * MAX_PREFILL_TILES, m, topk, n_loaded_experts);
+
+    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / TC32_TILE_MAX, MAX_PREFILL_TILES));
+    __half* act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
+    DsStageExperts16 empty_se;
+    for (int i = 0; i < 16; ++i) empty_se.se[i] = -1;
+    dim3 g1((inter_dim + 63) / 64, max_tiles);
+    moe_prefill_w13_swiglu_tc32_kernel<<<g1, 128, TC32_SMEM_BYTES, st>>>(
+        a_f16, experts, nullptr, empty_se, moe_weights, group_ws,
+        act_f16, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+
+    cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    dim3 g2((hidden_dim + 63) / 64, max_tiles);
+    moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
+        act_f16, experts, nullptr, empty_se, group_ws, sub_out_f32,
+        0, 0, topk, hidden_dim, inter_dim);
+#endif
 
     return static_cast<int>(cudaGetLastError());
 }
@@ -5198,6 +5237,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     ensure_tc_smem_attr();
     auto st = static_cast<cudaStream_t>(stream);
 
+#ifdef DS_ENABLE_TCGEN05
     uint8_t* a_fp8 = reinterpret_cast<uint8_t*>(a_f16_ws);
     uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
     int k_blks = hidden_dim >> 5;
@@ -5235,6 +5275,42 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     moe_prefill_w2_tcgen05_kernel<<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
         0, 0, topk, hidden_dim, inter_dim);
+#else
+    __half* a_f16 = reinterpret_cast<__half*>(a_f16_ws);
+    int a_elems = m * hidden_dim;
+    int n8 = a_elems >> 3;
+    moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+
+    int32_t* d_cur = get_route_cur_buf();
+    moe_group_routes_hist_tiles_kernel<<<1, 1024, 0, st>>>(
+        moe_indices, experts, hbm_mask, group_ws, cold_meta_uva, d_cur, m, topk, n_loaded_experts, TC32_TILE_MAX);
+
+    if (routes_ready_ev != nullptr) {
+        cudaError_t ev_err = cudaEventRecord(static_cast<cudaEvent_t>(routes_ready_ev), st);
+        if (ev_err != cudaSuccess) return static_cast<int>(ev_err);
+    }
+
+    int scatter_blks = max(1, min(32, (m * topk + 255) / 256));
+    moe_group_routes_scatter_kernel<<<scatter_blks, 256, 0, st>>>(
+        moe_indices, d_cur, group_ws + 1 + 3 * MAX_PREFILL_TILES, m, topk, n_loaded_experts);
+
+    int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / TC32_TILE_MAX, MAX_PREFILL_TILES));
+    __half* act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
+    DsStageExperts16 empty_se;
+    for (int i = 0; i < 16; ++i) empty_se.se[i] = -1;
+    dim3 g1((inter_dim + 63) / 64, max_tiles);
+    moe_prefill_w13_swiglu_tc32_kernel<<<g1, 128, TC32_SMEM_BYTES, st>>>(
+        a_f16, experts, nullptr, empty_se, moe_weights, group_ws,
+        act_f16, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
+
+    if (zero_sub_out != 0) {
+        cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+    }
+    dim3 g2((hidden_dim + 63) / 64, max_tiles);
+    moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
+        act_f16, experts, nullptr, empty_se, group_ws, sub_out_f32,
+        0, 0, topk, hidden_dim, inter_dim);
+#endif
 
     return static_cast<int>(cudaGetLastError());
 }
@@ -5274,6 +5350,7 @@ int ds_moe_prefill_mxfp4_cold_range(
         se_map.se[i] = (se_list != nullptr && i < n_se) ? se_list[i] : -1;
     }
 
+#ifdef DS_ENABLE_TCGEN05
     const uint8_t* a_fp8 = reinterpret_cast<const uint8_t*>(a_f16_ws);
     const uint8_t* a_sf  = a_fp8 + static_cast<size_t>(m) * hidden_dim;
     uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
@@ -5287,6 +5364,19 @@ int ds_moe_prefill_mxfp4_cold_range(
     moe_prefill_w2_tcgen05_kernel<<<g2, 512, sizeof(Tcgen05W2Smem), st>>>(
         act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, sub_out_f32,
         tile_start, tile_end, topk, hidden_dim, inter_dim);
+#else
+    const __half* a_f16 = reinterpret_cast<const __half*>(a_f16_ws);
+    __half* act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
+    dim3 g1((inter_dim + 63) / 64, n_tiles);
+    moe_prefill_w13_swiglu_tc32_kernel<<<g1, 128, TC32_SMEM_BYTES, st>>>(
+        a_f16, experts, stage_bank_base, se_map, moe_weights, group_ws,
+        act_f16, tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
+
+    dim3 g2((hidden_dim + 63) / 64, n_tiles);
+    moe_prefill_w2_tc32_kernel<<<g2, 128, TC32_SMEM_BYTES, st>>>(
+        act_f16, experts, stage_bank_base, se_map, group_ws, sub_out_f32,
+        tile_start, tile_end, topk, hidden_dim, inter_dim);
+#endif
 
     return static_cast<int>(cudaGetLastError());
 }

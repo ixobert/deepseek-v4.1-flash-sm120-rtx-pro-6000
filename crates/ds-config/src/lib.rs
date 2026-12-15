@@ -1,5 +1,5 @@
-//! Exact model configuration and DGX Station GB300 hardware constants for
-//! `deepseek-ai/DeepSeek-V4.1-Flash-1017`.
+//! Exact model configuration and `sfuture` 4× RTX PRO 6000 Blackwell (`sm_120a`) hardware
+//! constants for `deepseek-ai/DeepSeek-V4.1-Flash-1214`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,43 +9,47 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 /// Fixed checkpoint symlink, relative to the repository root. Run commands there.
-pub const DEFAULT_MODEL_DIR: &str = "models/deepseek-4.1-flash-1017";
+pub const DEFAULT_MODEL_DIR: &str = "models/deepseek-4.1-flash-1214";
 
 /// Recovery instructions only: inference never runs a downloader or scans caches.
 const MODEL_DOWNLOAD_HELP: &str = "\
-Download the checkpoint manually:\n  hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
-If hf is unavailable: uvx hf download deepseek-ai/DeepSeek-V4.1-Flash-1017\n\
-Link the downloaded directory directly at ./models/deepseek-4.1-flash-1017.\n\
+Download the checkpoint manually:\n  hf download deepseek-ai/DeepSeek-V4.1-Flash-1214\n\
+If hf is unavailable: uvx hf download deepseek-ai/DeepSeek-V4.1-Flash-1214\n\
+Link the downloaded directory directly at ./models/deepseek-4.1-flash-1214.\n\
 Preserve valid existing links.";
 
-/// Verified UUID of this host's NVIDIA GB300 (Blackwell Ultra, SM 10.3, ATS-coherent).
-pub const GB300_UUID: &str = "GPU-266a22fe-380a-3200-afa4-40faf996ff4a";
+/// Verified UUIDs of `sfuture`'s 4× NVIDIA RTX PRO 6000 Blackwell Workstation Edition GPUs (`sm_120a`).
+pub const SFUTURE_SM120_UUIDS: [&str; 4] = [
+    "GPU-24d2a155-348c-1016-875e-3895bccada5d",
+    "GPU-364f04bf-2f72-9c20-6991-c708b756aa50",
+    "GPU-e5195f4f-609a-9412-ee7e-ba95a0751fff",
+    "GPU-19d65244-03c7-beba-b546-d2d21101273c",
+];
 
-/// Verified UUID of this host's display GPU (RTX PRO 2000 Blackwell) — NEVER use for inference.
+/// Primary SM 12.0 GPU UUID on `sfuture` (retained under legacy symbol name for minimal churn).
+pub const GB300_UUID: &str = SFUTURE_SM120_UUIDS[0];
+
+/// Legacy display GPU UUID constant (unused on `sfuture` 4× Blackwell).
 pub const RTX_DISPLAY_UUID: &str = "GPU-286193ac-34a5-bcf6-1b1d-516e184c0e00";
 
-/// Hardware constants for this exact DGX Station GB300.
+/// Hardware constants for `sfuture` (4× RTX PRO 6000 Blackwell `sm_120a`, Threadripper PRO 9955WX).
 pub mod hw {
-    /// Major SM version of the GB300 compute die (Blackwell Ultra, `sm_103a`).
-    pub const SM_MAJOR: i32 = 10;
-    /// Minor SM version of the GB300 compute die (Blackwell Ultra, `sm_103a`).
-    pub const SM_MINOR: i32 = 3;
-    /// Total GB300 high-bandwidth memory in MiB (approximately 250.7 GiB).
-    pub const GB300_HBM_MIB: usize = 256_703;
-    /// Total GB300 high-bandwidth memory in bytes, derived from [`GB300_HBM_MIB`].
+    /// Major SM version of RTX PRO 6000 Blackwell (`sm_120a`).
+    pub const SM_MAJOR: i32 = 12;
+    /// Minor SM version of RTX PRO 6000 Blackwell (`sm_120a`).
+    pub const SM_MINOR: i32 = 0;
+    /// Total GDDR7 memory per RTX PRO 6000 Blackwell GPU in MiB (~95.6 GiB).
+    pub const GB300_HBM_MIB: usize = 97_887;
+    /// Total GDDR7 memory per GPU in bytes, derived from [`GB300_HBM_MIB`].
     pub const GB300_HBM_BYTES: usize = GB300_HBM_MIB * 1024 * 1024;
-    /// Grace Neoverse-V2 ARM cores available beside the GB300.
-    pub const GRACE_CPU_CORES: usize = 72;
-    /// Coherent Grace `LPDDR5x` RMA tier usable for weights/KV staging, in GiB.
-    pub const GRACE_RAM_GIB: usize = 488;
-    /// Default hot routed experts pinned in `HBM3e` per backbone layer (out of 384).
-    /// At `18,800,640 B` per expert this packs 330/384 (85.9%) routed experts into `HBM3e`
-    /// (~231.1 GiB) beside ~8.2 GiB dense, up to ~7.2 GiB DSpark-5 MTP experts, and ~4 GiB
-    /// scratch/cuBLASLt. MLA KV is **not** part of this budget: it lives in ATS-coherent Grace
-    /// UVA (`ds-engine` `ScratchBuffers::alloc`) at 3.12 GiB per 1,048,576-token request, with
-    /// only the first 8,192 tokens/slot GPU-first-touched into `HBM3e`. The split here is the
-    /// load-time plan only; runtime residency is dynamic via `expert_ptr_table` patching.
-    pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 330;
+    /// Number of RTX PRO 6000 Blackwell GPUs on `sfuture`.
+    pub const NUM_GPUS: usize = 4;
+    /// Threadripper PRO 9955WX logical CPU threads available on `sfuture`.
+    pub const GRACE_CPU_CORES: usize = 32;
+    /// Host DDR5 RAM on `sfuture` in GiB.
+    pub const GRACE_RAM_GIB: usize = 125;
+    /// Routed experts per layer (all 384/384 fit in VRAM across 4× 96 GiB GPUs under TP=4).
+    pub const DEFAULT_HOT_EXPERTS_PER_LAYER: usize = 384;
 }
 
 /// Compile-time exact architecture constants for DeepSeek-V4.1-Flash-1017.
@@ -496,7 +500,7 @@ mod tests {
     fn model_location_is_fixed_and_relative() {
         assert_eq!(
             default_model_dir(),
-            PathBuf::from("models/deepseek-4.1-flash-1017")
+            PathBuf::from("models/deepseek-4.1-flash-1214")
         );
     }
 
@@ -516,7 +520,7 @@ mod tests {
             validate_model_symlink(&entry)
                 .unwrap_err()
                 .to_string()
-                .contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017")
+                .contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214")
         );
         fs::create_dir(&entry).unwrap();
         assert!(
@@ -534,8 +538,8 @@ mod tests {
                 .contains("broken")
         );
         let error = validate_model_symlink(&entry).unwrap_err().to_string();
-        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"));
-        assert!(error.contains("./models/deepseek-4.1-flash-1017"));
+        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214"));
+        assert!(error.contains("./models/deepseek-4.1-flash-1214"));
         fs::write(root.join("checkpoint"), b"not a directory").unwrap();
         assert!(
             validate_model_symlink(&entry)
@@ -556,7 +560,7 @@ mod tests {
         let error = validate_model_symlink(&models.join("model"))
             .unwrap_err()
             .to_string();
-        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1017"));
+        assert!(error.contains("hf download deepseek-ai/DeepSeek-V4.1-Flash-1214"));
     }
 
     #[test]

@@ -139,10 +139,16 @@ pub mod ffi {
         pub fn ds_cuda_malloc(ptr: *mut *mut c_void, bytes: usize) -> i32;
         /// Releases an HBM allocation obtained from `ds_cuda_malloc`.
         pub fn ds_cuda_free(ptr: *mut c_void) -> i32;
-        /// Allocates ATS-coherent Grace (UVA) memory that the GB300 reads directly over NVLink-C2C.
+        /// Allocates zero-copy mapped pinned host memory addressable by SM120 kernels over PCIe UVA.
         pub fn ds_cuda_malloc_uva_pinned(ptr: *mut *mut c_void, bytes: usize) -> i32;
-        /// Releases an ATS-coherent Grace allocation obtained from `ds_cuda_malloc_uva_pinned`.
+        /// Releases a mapped pinned host allocation obtained from `ds_cuda_malloc_uva_pinned`.
         pub fn ds_cuda_free_uva_pinned(ptr: *mut c_void) -> i32;
+        /// Allocates demand-paged CUDA Unified Memory (`cudaMallocManaged`) for SM120.
+        pub fn ds_cuda_malloc_managed(ptr: *mut *mut c_void, bytes: usize) -> i32;
+        /// Releases a managed allocation obtained from `ds_cuda_malloc_managed`.
+        pub fn ds_cuda_free_managed(ptr: *mut c_void) -> i32;
+        /// Advises CUDA UVM that a sub-range prefers host RAM residency (`cudaMemLocationTypeHost`).
+        pub fn ds_cuda_advise_cpu_preferred(ptr: *const c_void, bytes: usize) -> i32;
         /// Queues a host-to-device copy on `stream` (asynchronous when the source is not cached-pinned).
         pub fn ds_cuda_memcpy_h2d(
             dst: *mut c_void,
@@ -1513,16 +1519,6 @@ fn page_addr(v: usize) -> *mut libc::c_void {
     v as *mut libc::c_void
 }
 
-/// Narrows a small bit width into the `c_ulong` a syscall argument slot expects.
-#[expect(
-    clippy::as_conversions,
-    reason = "the value is a small bit count that fits `c_ulong` on this 64-bit target"
-)]
-#[inline]
-fn c_ulong_of(v: u64) -> libc::c_ulong {
-    v as libc::c_ulong
-}
-
 /// Priority a stream gets against the other streams competing for HBM bandwidth and SM time.
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
@@ -1561,7 +1557,7 @@ impl Gb300Device {
         let code = unsafe { ffi::ds_cuda_init_gb300(&raw mut dev, &raw mut free_b, &raw mut total_b) };
         if code == -2 {
             bail!(
-                "NVIDIA GB300 (SM 10.3) not found! Set CUDA_VISIBLE_DEVICES={} or CUDA_DEVICE_MODALITY=ATS",
+                "NVIDIA RTX PRO 6000 Blackwell (SM 12.0) not found! Check CUDA_VISIBLE_DEVICES (e.g. {})",
                 ds_config::GB300_UUID
             );
         }
@@ -2227,29 +2223,11 @@ impl<T: Copy> UvaAtsBuf<T> {
                 bytes: 0,
             });
         }
-        // SAFETY: an anonymous private mapping of a fresh byte count cannot alias live host state;
-        // the kernel only installs a virtual range, no page is populated here.
-        let raw = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                bytes,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if raw == libc::MAP_FAILED {
-            bail!(
-                "UvaAtsBuf mmap({bytes} bytes) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        // SAFETY: `raw` is the mapping just created above and `bytes` is its exact length, so the
-        // advice stays inside our own reserved range.
-        unsafe {
-            let _ = libc::madvise(raw, bytes, libc::MADV_HUGEPAGE);
-        }
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `raw` is a valid stack out-pointer; `ds_cuda_malloc_managed` reserves demand-paged
+        // CUDA Unified Memory accessible from both host CPU and SM120 GPU without ATS hardware.
+        let err = unsafe { ffi::ds_cuda_malloc_managed(&raw mut raw, bytes) };
+        check_cuda(err, "ds_cuda_malloc_managed")?;
         Ok(Self {
             ptr: raw.cast::<T>(),
             len,
@@ -2257,20 +2235,13 @@ impl<T: Copy> UvaAtsBuf<T> {
         })
     }
 
-    /// Bind an element sub-range `[elem_offset .. elem_offset + elem_count)` strictly to Linux
-    /// NUMA Node 0 (Grace `LPDDR5x`) via `mbind(MPOL_BIND)` so ATS GPU first-touch on long contexts
-    /// (`>= 8,192` tokens) demand-pages into 494 GiB Grace RAM instead of draining `HBM3e` (Node 1).
-    ///
-    /// Aligns the start UP and end DOWN to the OS page size so adjacent hot pages (e.g. `0..8192`
-    /// prefaulted in `HBM3e`) are never touched or remigrated. No physical pages are faulted.
+    /// Advise an element sub-range `[elem_offset .. elem_offset + elem_count)` to prefer host RAM
+    /// residency on SM120 UVM so long-context overflow tails do not evict hot VRAM pages.
     ///
     /// # Errors
     ///
-    /// Fails when the kernel refuses the NUMA bind of the page-aligned sub-range.
+    /// Fails when `cudaMemAdvise` returns a CUDA error.
     pub fn bind_range_node0(&self, elem_offset: usize, elem_count: usize) -> Result<usize> {
-        // Linux `MPOL_BIND` is the "bind" memory policy (bit 0 of the nodemask is NUMA Node 0,
-        // the Grace `LPDDR5x` tier this buffer wants long contexts to fault into).
-        const MPOL_BIND: libc::c_int = 2;
         if self.ptr.is_null() || elem_count == 0 || elem_offset >= self.len {
             return Ok(0);
         }
@@ -2287,26 +2258,12 @@ impl<T: Copy> UvaAtsBuf<T> {
             return Ok(0);
         }
         let bind_len = aligned_end - aligned_start;
-        let nodemask: libc::c_ulong = c_ulong_of(1u64);
-        // SAFETY: every argument is a plain integer or a page-aligned address inside the mapping
-        // this buffer owns, and `mbind` only advises the kernel about a range we still hold.
+        // SAFETY: `aligned_start..aligned_end` is a page-aligned sub-range inside our live managed
+        // allocation.
         let ret = unsafe {
-            libc::syscall(
-                libc::SYS_mbind,
-                page_addr(aligned_start),
-                bind_len,
-                MPOL_BIND,
-                &raw const nodemask,
-                c_ulong_of(64u64),
-                0u32,
-            )
+            ffi::ds_cuda_advise_cpu_preferred(page_addr(aligned_start), bind_len)
         };
-        if ret != 0 {
-            bail!(
-                "UvaAtsBuf::bind_range_node0 mbind({bind_len} B) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+        check_cuda(ret, "ds_cuda_advise_cpu_preferred")?;
         Ok(bind_len)
     }
 
@@ -2362,10 +2319,9 @@ impl<T: Copy> UvaAtsBuf<T> {
 impl<T: Copy> Drop for UvaAtsBuf<T> {
     fn drop(&mut self) {
         if !self.ptr.is_null() && self.bytes > 0 {
-            // SAFETY: `Drop` runs exactly once and `bytes` is the exact length of the mapping this
-            // buffer still owns, so no kernel or Grace consumer can reference it afterwards.
+            // SAFETY: `Drop` runs exactly once on the live managed allocation we own.
             unsafe {
-                let _ = libc::munmap(self.ptr.cast(), self.bytes);
+                let _ = ffi::ds_cuda_free_managed(self.ptr.cast());
             }
         }
     }

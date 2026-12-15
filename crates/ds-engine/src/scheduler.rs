@@ -1574,7 +1574,7 @@ impl EngineHandle {
                 join: Some(join),
             }),
             mode,
-            model_name: "deepseek-ai/DeepSeek-V4.1-Flash-1017".to_string(),
+            model_name: "deepseek-ai/DeepSeek-V4.1-Flash-1214".to_string(),
             max_num_seqs: max_batch,
         })
     }

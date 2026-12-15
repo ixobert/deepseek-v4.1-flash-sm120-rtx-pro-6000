@@ -9,13 +9,16 @@ extern "C" {
 
 typedef void* ds_stream_t;
 
-// Device & memory management (GB300 SM103 ATS)
+// Device & memory management (SM120 Blackwell)
 int ds_cuda_init_gb300(int* out_device_id, size_t* out_free_bytes, size_t* out_total_bytes);
 int ds_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes);
 int ds_cuda_malloc(void** ptr, size_t bytes);
 int ds_cuda_free(void* ptr);
 int ds_cuda_malloc_uva_pinned(void** ptr, size_t bytes);
 int ds_cuda_free_uva_pinned(void* ptr);
+int ds_cuda_malloc_managed(void** ptr, size_t bytes);
+int ds_cuda_free_managed(void* ptr);
+int ds_cuda_advise_cpu_preferred(const void* ptr, size_t bytes);
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2h(void* dst, const void* src, size_t bytes, ds_stream_t stream);
 int ds_cuda_memcpy_d2d(void* dst, const void* src, size_t bytes, ds_stream_t stream);

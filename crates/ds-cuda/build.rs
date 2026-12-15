@@ -1,8 +1,8 @@
-//! Build script for the native SM103 CUDA kernels.
+//! Build script for the native SM120 (`sm_120a`) CUDA kernels.
 //!
-//! Compiles every `.cu` in `csrc/` with `nvcc -arch=sm_103a` (plus the Blackwell `-Xptxas=-v`
-//! report, which is writen to `ptxas_sm103.log`), archives the objs into `libds_kernels.a`
-//! and advertises the native search paths and linked libs to `rustc`.
+//! Compiles every `.cu` in `csrc/` with `nvcc -gencode=arch=compute_120a,code=sm_120a` (plus the
+//! Blackwell `-Xptxas=-v` report, written to `ptxas_sm120.log`), archives the objs into
+//! `libds_kernels.a` and advertises the native search paths and linked libs to `rustc`.
 use std::env;
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -46,13 +46,13 @@ fn main() {
                 f,
                 "-o",
                 obj.to_str().expect("output objs live in a UTF-8 path"),
-                "-gencode=arch=compute_103a,code=sm_103a",
+                "-gencode=arch=compute_120a,code=sm_120a",
                 "-O3",
                 "--use_fast_math",
                 "-Xptxas=-v",
                 "-std=c++20",
                 "-Xcompiler",
-                "-fPIC,-O3,-mcpu=neoverse-v2",
+                "-fPIC,-O3,-march=native",
                 "-I",
                 "csrc",
                 "-I",
@@ -69,8 +69,8 @@ fn main() {
         let _ = write!(&mut ptxas_report, "{report}");
         objs.push(obj);
     }
-    let _ = std::fs::write(out_dir.join("ptxas_sm103.log"), &ptxas_report);
-    let _ = std::fs::write("/tmp/ds_ptxas_sm103.log", &ptxas_report);
+    let _ = std::fs::write(out_dir.join("ptxas_sm120.log"), &ptxas_report);
+    let _ = std::fs::write("/tmp/ds_ptxas_sm120.log", &ptxas_report);
 
     let lib_path = out_dir.join("libds_kernels.a");
     let mut ar = Command::new("ar");

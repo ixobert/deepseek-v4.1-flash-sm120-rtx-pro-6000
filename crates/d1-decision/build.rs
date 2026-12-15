@@ -28,7 +28,7 @@ fn main() {
             "-Xptxas=-v",
             "-std=c++20",
             "-Xcompiler",
-            "-fPIC,-O3,-mcpu=neoverse-v2",
+            "-fPIC,-O3,-march=native",
             "-I",
             "csrc",
             "-I",

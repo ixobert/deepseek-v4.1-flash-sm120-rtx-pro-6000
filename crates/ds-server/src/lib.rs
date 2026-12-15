@@ -1390,7 +1390,7 @@ mod tests {
             arenas: ArenaPool::new(256 * 1024, 2, 4),
             served_models: vec![
                 "current".into(),
-                "deepseek-ai/DeepSeek-V4.1-Flash-1017".into(),
+                "deepseek-ai/DeepSeek-V4.1-Flash-1214".into(),
             ],
         });
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();

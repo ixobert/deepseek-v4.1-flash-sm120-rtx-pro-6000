@@ -600,12 +600,13 @@ mod tests {
             .expect("open real safetensors store");
         let summary = store.residency_summary();
         assert!(summary.total_tensors > 90_000);
-        // Verify HBM footprint fits comfortably inside 250 GiB HBM3e leaving room for KV cache!
+        // Verify total GPU weight footprint fits inside 4x 96 GiB RTX PRO 6000 Blackwell (384 GiB)
+        // with all 384/384 routed experts VRAM-resident (~71.1 GiB/GPU under TP=4) and 0 cold UVA!
         let hbm_gib = gibi(summary.hbm_bytes);
         let uva_gib = gibi(summary.grace_uva_bytes);
         let engram_gib = gibi(summary.grace_host_bytes);
-        assert!(hbm_gib > 225.0 && hbm_gib < 252.0, "unexpected hbm_gib={hbm_gib:.2}");
-        assert!(uva_gib > 30.0 && uva_gib < 55.0, "unexpected uva_gib={uva_gib:.2}");
+        assert!(hbm_gib > 275.0 && hbm_gib < 295.0, "unexpected hbm_gib={hbm_gib:.2}");
+        assert!(uva_gib < 2.0, "unexpected uva_gib={uva_gib:.2}");
         assert!(engram_gib > 185.0 && engram_gib < 192.0, "unexpected engram_gib={engram_gib:.2}");
         // Verify zero-copy access to a real weight tensor.
         let sink = store.tensor_bytes("layers.0.attn.attn_sink").unwrap();

@@ -3218,6 +3218,7 @@ static inline int choose_mla_splits(int m, int n_heads, int topk) {
     return max(1, sp);
 }
 
+#ifdef DS_ENABLE_TCGEN05
 // =============================================================================
 // Blackwell SM103 native tcgen05 BF16 FlashMLA (KV_TILE=128, M=128 QK & PV)
 //
@@ -3821,6 +3822,7 @@ sparse_mla_tc5_kv128_m128_kernel(
         asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0, 512;\n" :: "r"(tmem));
     }
 }
+#endif // DS_ENABLE_TCGEN05
 
 template <bool FUSED_ROPE, bool WRITE_MXFP8, bool DUAL_KV>
 static inline int launch_mla_fused_dispatch(
@@ -3844,6 +3846,7 @@ static inline int launch_mla_fused_dispatch(
     int topk,
     float softmax_scale,
     cudaStream_t st) {
+#ifdef DS_ENABLE_TCGEN05
     if constexpr (FUSED_ROPE && WRITE_MXFP8 && DUAL_KV) {
         if (m >= 128 && (n_heads & 63) == 0 && o_groups * 8 == n_heads && rope_dim == 64 && topk >= 128) {
             ensure_mla_smem_attr(reinterpret_cast<const void*>(sparse_mla_tc5_kv128_m128_kernel), sizeof(MlaTc5Kv128Smem));
@@ -3863,7 +3866,9 @@ static inline int launch_mla_fused_dispatch(
             q_bf16, kv_bf16, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
             o_bf16, o_fp8_grouped, o_sf_grouped, m, n_heads, rope_dim, o_groups,
             window_size, max_comp_len, topk, softmax_scale);
-    } else if (m >= 64 && (n_heads & 31) == 0) {
+    } else
+#endif
+    if (m >= 64 && (n_heads & 31) == 0) {
         dim3 g(n_heads >> 5, m);
         sparse_mla_tc_fused_kernel<FUSED_ROPE, WRITE_MXFP8, DUAL_KV, 2, 2>
             <<<g, 256, sizeof(MlaWgSmem<2, 2>), st>>>(
