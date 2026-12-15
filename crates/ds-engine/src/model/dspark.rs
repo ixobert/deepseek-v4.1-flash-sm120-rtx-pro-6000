@@ -505,29 +505,8 @@ impl Gb300ModelRunner {
                 },
                 "dspark_router_megakernel",
             )?;
-            if self.tp.world_size > 1 {
-                check_cuda(
-                    // SAFETY: zeroes `[b, HIDDEN_SIZE]` FP32 before EP routed MoE accumulation.
-                    unsafe {
-                        ffi::ds_cuda_memset_async(
-                            self.scratch.sub_out_f32.as_ptr().cast_mut().cast(),
-                            0,
-                            b * ds41::HIDDEN_SIZE * std::mem::size_of::<f32>(),
-                            s,
-                        )
-                    },
-                    "dspark_zero_sub_out_f32",
-                )?;
-            }
-            let (moe_sub_f32, moe_part_f32) = if self.tp.world_size > 1 {
-                (self.scratch.sub_out_f32.as_ptr().cast_mut(), std::ptr::null_mut())
-            } else {
-                (std::ptr::null_mut(), self.scratch.moe_w2_partial_f32.as_ptr().cast_mut())
-            };
             check_cuda(
-                // SAFETY: `ds_moe_grouped_mxfp4_forward` runs on the step stream over buffers whose
-                // residency this runner holds for the whole step, so every pointer and shape is
-                // live and no other writer races it.
+                // SAFETY: zero-atomic deterministic direct partials `[b, 3, HIDDEN_SIZE]` FP32.
                 unsafe {
                     ffi::ds_moe_grouped_mxfp4_forward(
                         std::ptr::null(), // moe_f16 already written!
@@ -535,8 +514,8 @@ impl Gb300ModelRunner {
                         std::ptr::null(), // group_ws already built by dspark_router_megakernel!
                         self.scratch.moe_weights.as_ptr(),
                         self.scratch.moe_act.as_ptr().cast_mut(),
-                        moe_sub_f32,
-                        moe_part_f32,
+                        std::ptr::null_mut(),
+                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                         self.scratch.moe_group_ws.as_ptr().cast_mut(),
                         std::ptr::null_mut(),
                         count_i32(b),
@@ -552,17 +531,20 @@ impl Gb300ModelRunner {
             )?;
             if self.tp.world_size > 1 {
                 check_cuda(
-                    // SAFETY: `sub_out_f32` holds `[b, HIDDEN_SIZE]` FP32 local EP routed MoE output.
+                    // SAFETY: fuses zero-atomic EP-owned DSpark partials into Two-Shot FP32 P2P AllReduce!
                     unsafe {
-                        ffi::ds_p2p_allreduce_f32(
+                        ffi::ds_p2p_allreduce_f32_moe_partials(
                             count_i32(self.tp.rank),
-                            self.scratch.sub_out_f32.as_ptr(),
+                            self.scratch.moe_w2_partial_f32.as_ptr(),
+                            self.scratch.moe_indices.as_ptr(),
                             self.scratch.sub_out_f32.as_ptr().cast_mut(),
-                            count_i32(b * ds41::HIDDEN_SIZE),
+                            count_i32(b),
+                            d,
+                            count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                             s,
                         )
                     },
-                    "dspark_ep_allreduce_f32",
+                    "dspark_ep_allreduce_f32_partials",
                 )?;
             }
             self.ev_join_ffn.wait_on(stream)?;
@@ -633,6 +615,21 @@ impl Gb300ModelRunner {
                 },
                 "dspark_lm_head",
             )?;
+            if !math.samples() {
+                check_cuda(
+                    // SAFETY: computes base argmax `v0[0..b]` in ~15us for bit-exact Cauchy-Schwarz Markov pruning.
+                    unsafe {
+                        ffi::ds_argmax_f32(
+                            logits_dst,
+                            dsp.d_base_v0.as_ptr().cast_mut(),
+                            count_i32(k_steps.min(b)),
+                            count_i32(ds41::VOCAB_SIZE),
+                            s,
+                        )
+                    },
+                    "dspark_base_argmax_v0",
+                )?;
+            }
             for i in 0..k_steps.min(b) {
                 // SAFETY: `i < min(k_steps, b) <= 5`, so the `i * VOCAB_SIZE` row offset stays inside
                 // the draft logits slab `[5, VOCAB_SIZE]`.
@@ -668,23 +665,25 @@ impl Gb300ModelRunner {
                         "dspark_markov_prob_step",
                     )?;
                 } else {
+                    // SAFETY: `d_base_v0` has length 5 and `i < 5`.
+                    let base_v0 = unsafe { dsp.d_base_v0.as_ptr().add(i) };
                     check_cuda(
-                        // SAFETY: `ds_dspark_markov_add_argmax_f32` runs on the step stream over buffers whose
-                        // residency this runner holds for the whole step, so every pointer and shape is
-                        // live and no other writer races it.
+                        // SAFETY: bit-exact Cauchy-Schwarz pruned Markov argmax (skips >99% of 66MB markov_head).
                         unsafe {
-                            ffi::ds_dspark_markov_add_argmax_f32(
+                            ffi::ds_dspark_markov_pruned_argmax_f32(
                                 logits_row,
                                 dsp.markov_embed.as_ptr(),
                                 dsp.markov_head.as_ptr(),
+                                dsp.markov_head_norm.as_ptr(),
                                 out_id,
+                                base_v0,
                                 out_id_next,
                                 count_i32(ds41::VOCAB_SIZE),
                                 count_i32(ds41::DSPARK_MARKOV_RANK),
                                 s,
                             )
                         },
-                        "dspark_markov_step",
+                        "dspark_markov_pruned_step",
                     )?;
                 }
             }

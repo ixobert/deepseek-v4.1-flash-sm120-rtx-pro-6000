@@ -172,6 +172,29 @@ pub mod ffi {
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Fused zero-atomic EP MoE partials + shared BF16 + PCIe P2P BF16 AllReduce.
+        pub fn ds_p2p_allreduce_bf16_moe_partials(
+            rank: i32,
+            shared_bf16: *const u16,
+            moe_partials_f32: *const f32,
+            moe_indices: *const i32,
+            out_bf16: *mut u16,
+            m: i32,
+            hidden_dim: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Fused zero-atomic EP MoE partials -> PCIe P2P FP32 Two-Shot AllReduce (DSpark).
+        pub fn ds_p2p_allreduce_f32_moe_partials(
+            rank: i32,
+            moe_partials_f32: *const f32,
+            moe_indices: *const i32,
+            out_f32: *mut f32,
+            m: i32,
+            hidden_dim: i32,
+            topk: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Queues a host-to-device copy on `stream` (asynchronous when the source is not cached-pinned).
         pub fn ds_cuda_memcpy_h2d(
             dst: *mut c_void,

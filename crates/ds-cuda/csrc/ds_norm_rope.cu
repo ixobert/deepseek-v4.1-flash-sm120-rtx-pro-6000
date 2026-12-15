@@ -2400,7 +2400,7 @@ __global__ void build_dspark_topk_idxs_kernel(
 }
 
 // DSpark Markov head: logits[v] += dot(markov_embed[prev_tok], markov_head[v]) + fused stage1 argmax!
-static constexpr int DSPARK_AM_BLOCKS = 640; // Exact 4 CTAs/SM x 160 SMs (SM120: 188 SMs)
+static constexpr int DSPARK_AM_BLOCKS = 752; // Exact 4 CTAs/SM x 188 SMs on RTX PRO 6000 SM120!
 static float* g_dspark_am_val_arr[DS_MAX_DEVS] = {};
 static uint32_t* g_dspark_am_idx_arr[DS_MAX_DEVS] = {};
 static uint32_t* g_dspark_am_done_arr[DS_MAX_DEVS] = {};
@@ -2611,7 +2611,7 @@ __global__ void dspark_markov_argmax_s2_kernel(
 }
 
 // (g_dspark_am_done_arr declared per-device above)
-static constexpr int DSPARK_PRUNED_BLOCKS = 160; // Exact 1 CTA/SM on GB300!
+static constexpr int DSPARK_PRUNED_BLOCKS = 188; // Exact 1 CTA/SM on RTX PRO 6000 SM120!
 
 // 100% mathematically bit-exact Cauchy-Schwarz pruned + fused 1-launch DSpark Markov argmax!
 // Precomputed m_head_norm[v] = ||m_head[v]||_2 * 1.001 + 1e-4 guarantees |dot(e, h_v)| <= e_norm * m_head_norm[v].
@@ -6474,7 +6474,7 @@ static inline DsDistMeta* get_dspark_reject_meta() {
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
 constexpr int MB_MAX_ROWS = 32;
-constexpr int MB_MAX_BLKS = 160;
+constexpr int MB_MAX_BLKS = 188;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
 
@@ -7537,7 +7537,7 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
         dspark_markov_add_max_zero_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
             logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr,
             am_val, am_idx, am_done, ws, vocab);
-        int n_blks = 160;
+        int n_blks = 188;
         dim3 g(n_blks, 1);
         mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, top_p_ptr, 0, ws, n_blks, vocab);
         mb_hist_find_bstar_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, ws);
@@ -7587,7 +7587,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
     if (vocab >= 4096) {
         MbSampleWorkspace* ws = get_mb_ws();
         int n_rows = 2 * k_drafts + 1;
-        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows));
+        int n_blks = min(MB_MAX_BLKS, max(16, 188 / n_rows));
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, ws, n_blks);
@@ -7597,7 +7597,7 @@ extern "C" int ds_dspark_reject_sample_k_f32(
         mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, ws, out_tokens, out_count, k_drafts, vocab);
-        int tail_blks = 160;
+        int tail_blks = 188;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
@@ -7653,7 +7653,7 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
     if (vocab >= 4096) {
         MbSampleWorkspace* ws = get_mb_ws();
         int n_rows = k_drafts + 1;
-        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows));
+        int n_blks = min(MB_MAX_BLKS, max(16, 188 / n_rows));
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, ws, n_blks);
@@ -7664,7 +7664,7 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
         mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(ws, n_rows, draft_meta_base, k_drafts);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, ws, out_tokens, out_count, k_drafts, vocab);
-        int tail_blks = 160;
+        int tail_blks = 188;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
@@ -7733,7 +7733,7 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
     if (vocab >= 4096) {
         MbSampleWorkspace* ws = get_mb_ws();
         int n_rows = 6;
-        int n_blks = 26;
+        int n_blks = 31; // 6 * 31 = 186 CTAs = 1 full wave on 188 SM120 SMs!
         dim3 g(n_blks, n_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, ws, n_blks, vocab);
         mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, ws, n_blks);
@@ -7743,7 +7743,7 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
         mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws, -1);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
             target_logits, draft_logits, draft_ids, params, ws, out_tokens, out_count, 5, vocab);
-        int tail_blks = 160;
+        int tail_blks = 188;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
             target_logits, draft_logits, ws, 5, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(

@@ -1181,6 +1181,27 @@ int ds_vision_inject_hc_bf16(
     const uint16_t* img_nl, const uint8_t* types, const int32_t* img_idxs,
     int chunk_offset, int span_len, int d, int hc_mult, ds_stream_t stream);
 
+int ds_p2p_allreduce_bf16_moe_partials(
+    int rank,
+    const uint16_t* shared_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    uint16_t* out_bf16,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+
+int ds_p2p_allreduce_f32_moe_partials(
+    int rank,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    float* out_f32,
+    int m,
+    int hidden_dim,
+    int topk,
+    ds_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

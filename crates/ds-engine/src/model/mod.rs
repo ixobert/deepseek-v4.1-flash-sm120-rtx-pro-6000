@@ -1394,6 +1394,10 @@ pub struct DsparkState {
     pub markov_embed: DeviceBuf<u16>,
     /// `[129280, 256]` `BF16`
     pub markov_head: DeviceBuf<u16>,
+    /// `[129280]` `F32` exact row L2-norm upper bounds (`||h_v||_2 * 1.001 + 1e-4`) for bit-exact Cauchy-Schwarz Markov pruning.
+    pub markov_head_norm: DeviceBuf<f32>,
+    /// `[5]` `U32` base logit argmax indices (`v0`) per draft position for pruned Markov argmax.
+    pub d_base_v0: DeviceBuf<u32>,
     /// 3 MTP layers
     pub layers: Vec<DsparkLayerWeights>,
     /// [`max_batch`, 3 * 5120] `BF16`
@@ -2734,6 +2738,24 @@ impl DsparkState {
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
         let markov_embed = load_u16_hbm(store, "mtp.2.markov_head.embed.weight", stream)?;
         let markov_head = load_u16_hbm(store, "mtp.2.markov_head.head.weight", stream)?;
+        let markov_head_norm = {
+            let raw = store.tensor_bytes("mtp.2.markov_head.head.weight")?;
+            let w_u16: &[u16] = alined_slice(raw).context("mtp.2.markov_head.head.weight")?;
+            let m_rank = ds41::DSPARK_MARKOV_RANK;
+            let norms: Vec<f32> = w_u16
+                .par_chunks_exact(m_rank)
+                .map(|row| {
+                    let mut s2 = 0.0f32;
+                    for &bits in row {
+                        let v = f32::from_bits(u32::from(bits) << 16);
+                        s2 += v * v;
+                    }
+                    s2.sqrt() * 1.001 + 1e-4
+                })
+                .collect();
+            DeviceBuf::from_slice(&norms, stream)?
+        };
+        let d_base_v0 = DeviceBuf::<u32>::alloc(ds41::DSPARK_BLOCK_SIZE)?;
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
@@ -2955,6 +2977,8 @@ impl DsparkState {
             final_norm,
             markov_embed,
             markov_head,
+            markov_head_norm,
+            d_base_v0,
             layers,
             main_hidden: DeviceBuf::alloc(max_batch * 3 * ds41::HIDDEN_SIZE)?,
             main_x_raw: DeviceBuf::alloc(max_batch * ds41::HIDDEN_SIZE)?,

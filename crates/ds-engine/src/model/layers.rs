@@ -1200,7 +1200,7 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
-        if self.tp.world_size > 1 && b > 1 {
+        if self.tp.world_size > 1 && b > 16 {
             check_cuda(
                 // SAFETY: zeroing live `sub_out_f32` range on `stream` before EP-rank accumulation.
                 unsafe {
@@ -1217,25 +1217,14 @@ impl Gb300ModelRunner {
         check_cuda(
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
-                let (moe_sub_f32, moe_part_f32) = if self.tp.world_size > 1 {
-                    (
-                        self.scratch.sub_out_f32.as_ptr().cast_mut(),
-                        if b == 1 {
-                            self.scratch.moe_w2_partial_f32.as_ptr().cast_mut()
-                        } else {
-                            std::ptr::null_mut()
-                        },
-                    )
-                } else {
-                    (
-                        if b <= 16 {
-                            std::ptr::null_mut()
-                        } else {
-                            self.scratch.sub_out_f32.as_ptr().cast_mut()
-                        },
-                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
-                    )
-                };
+                let (moe_sub_f32, moe_part_f32) = (
+                    if b <= 16 {
+                        std::ptr::null_mut()
+                    } else {
+                        self.scratch.sub_out_f32.as_ptr().cast_mut()
+                    },
+                    self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                );
                 ffi::ds_moe_grouped_mxfp4_forward(
                     if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
                     layer.expert_ptr_table.as_ptr(),
@@ -1259,33 +1248,53 @@ impl Gb300ModelRunner {
         )?;
         self.ev_join_ffn.wait_on(stream)?;
         if self.tp.world_size > 1 {
-            check_cuda(
-                // SAFETY: combines local `shared_w2` (`sub_out`) + local EP routed MoE (`sub_out_f32`),
-                // then AllReduces the combined FFN output across all TP/EP ranks in rank order 0+1+2+3.
-                unsafe {
-                    ffi::ds_add_f32_to_bf16_inplace(
-                        self.scratch.sub_out.as_ptr().cast_mut(),
-                        self.scratch.sub_out_f32.as_ptr(),
-                        count_i32(b * ds41::HIDDEN_SIZE),
-                        s,
-                    )
-                },
-                "tp_combine_shared_and_moe",
-            )?;
-            check_cuda(
-                // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial FFN outputs on every rank.
-                unsafe {
-                    ffi::ds_p2p_allreduce_bf16(
-                        count_i32(self.tp.rank),
-                        self.scratch.sub_out.as_ptr(),
-                        std::ptr::null(),
-                        self.scratch.sub_out.as_ptr().cast_mut(),
-                        count_i32(b * ds41::HIDDEN_SIZE),
-                        s,
-                    )
-                },
-                "tp_allreduce_ffn",
-            )?;
+            if b <= 16 {
+                check_cuda(
+                    // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local `shared_w2`
+                    // directly into the Ring-Bijection P2P AllReduce (0 memsets, 0 atomicAdd!).
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16_moe_partials(
+                            count_i32(self.tp.rank),
+                            self.scratch.sub_out.as_ptr(),
+                            self.scratch.moe_w2_partial_f32.as_ptr(),
+                            self.scratch.moe_indices.as_ptr(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            count_i32(b),
+                            d,
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            s,
+                        )
+                    },
+                    "tp_allreduce_ffn_moe_partials",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: combines local `shared_w2` (`sub_out`) + local EP routed MoE (`sub_out_f32`).
+                    unsafe {
+                        ffi::ds_add_f32_to_bf16_inplace(
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            self.scratch.sub_out_f32.as_ptr(),
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "tp_combine_shared_and_moe",
+                )?;
+                check_cuda(
+                    // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial FFN outputs on every rank.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16(
+                            count_i32(self.tp.rank),
+                            self.scratch.sub_out.as_ptr(),
+                            std::ptr::null(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "tp_allreduce_ffn",
+                )?;
+            }
         }
         Ok(())
     }
