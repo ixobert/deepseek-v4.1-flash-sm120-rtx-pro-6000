@@ -296,7 +296,7 @@ fn load_probe_runner(
     free_gib: f64,
 ) -> Result<(Gb300ModelRunner, bool)> {
     let dir = ds_config::require_model_dir()?;
-    let full_40_mode = free_gib >= 220.0;
+    let full_40_mode = free_gib >= 80.0;
     if !full_40_mode {
         let store = SafetensorsStore::open(&dir, 12)?;
         return Ok((Gb300ModelRunner::load_single_layer_probe(&store, 16)?, false));

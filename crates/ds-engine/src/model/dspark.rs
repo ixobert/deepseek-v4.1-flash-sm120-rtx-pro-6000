@@ -1,6 +1,6 @@
 use crate::nums::{count_i32, id_usize, size_f32};
 
-use super::{Context, CudaGraphExec, CudaStream, DsparkState, Gb300ModelRunner, Result, WINDOW_RING_CAP, bail, check_cuda, ds41, ensure, ffi, next_uniform_f32};
+use super::{Context, CudaGraphExec, CudaStream, DsparkState, Gb300ModelRunner, Result, WINDOW_RING_CAP, bail, check_cuda, ds41, ensure, ffi, next_uniform_f32, tp4};
 
 
 /// Which Markov sampling kernel the recorded DSpark-5 draft graph launches.
@@ -85,6 +85,13 @@ impl Gb300ModelRunner {
         if self.dspark.is_none() || n_tokens == 0 {
             return Ok(());
         }
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::DsparkSeedKv {
+                seq_slot,
+                start_pos,
+                n_tokens,
+            })?;
+        }
         {
             let dsp = self.dspark_mut();
             let pos_sl = dsp.d_seed_pos.as_mut_slice();
@@ -104,6 +111,9 @@ impl Gb300ModelRunner {
                 self.record_dspark_seed(n_tokens, st)
             })?;
             self.dspark_mut().seed_graphs.insert(n_tokens, graph);
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
         }
         Ok(())
     }
@@ -495,6 +505,25 @@ impl Gb300ModelRunner {
                 },
                 "dspark_router_megakernel",
             )?;
+            if self.tp.world_size > 1 {
+                check_cuda(
+                    // SAFETY: zeroes `[b, HIDDEN_SIZE]` FP32 before EP routed MoE accumulation.
+                    unsafe {
+                        ffi::ds_cuda_memset_async(
+                            self.scratch.sub_out_f32.as_ptr().cast_mut().cast(),
+                            0,
+                            b * ds41::HIDDEN_SIZE * std::mem::size_of::<f32>(),
+                            s,
+                        )
+                    },
+                    "dspark_zero_sub_out_f32",
+                )?;
+            }
+            let (moe_sub_f32, moe_part_f32) = if self.tp.world_size > 1 {
+                (self.scratch.sub_out_f32.as_ptr().cast_mut(), std::ptr::null_mut())
+            } else {
+                (std::ptr::null_mut(), self.scratch.moe_w2_partial_f32.as_ptr().cast_mut())
+            };
             check_cuda(
                 // SAFETY: `ds_moe_grouped_mxfp4_forward` runs on the step stream over buffers whose
                 // residency this runner holds for the whole step, so every pointer and shape is
@@ -506,8 +535,8 @@ impl Gb300ModelRunner {
                         std::ptr::null(), // group_ws already built by dspark_router_megakernel!
                         self.scratch.moe_weights.as_ptr(),
                         self.scratch.moe_act.as_ptr().cast_mut(),
-                        std::ptr::null_mut(), // zero-atomic deterministic direct partials!
-                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                        moe_sub_f32,
+                        moe_part_f32,
                         self.scratch.moe_group_ws.as_ptr().cast_mut(),
                         std::ptr::null_mut(),
                         count_i32(b),
@@ -521,6 +550,21 @@ impl Gb300ModelRunner {
                 },
                 "dspark_moe_forward",
             )?;
+            if self.tp.world_size > 1 {
+                check_cuda(
+                    // SAFETY: `sub_out_f32` holds `[b, HIDDEN_SIZE]` FP32 local EP routed MoE output.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_f32(
+                            count_i32(self.tp.rank),
+                            self.scratch.sub_out_f32.as_ptr(),
+                            self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "dspark_ep_allreduce_f32",
+                )?;
+            }
             self.ev_join_ffn.wait_on(stream)?;
 
             let is_last = m_lid + 1 == dsp.layers.len();
@@ -530,6 +574,15 @@ impl Gb300ModelRunner {
                 dsp.layers[m_lid + 1].attn_norm.as_ptr()
             };
             let out_extra = if is_last { 0 } else { 2 };
+            let (hc_f32_ptr, hc_add_mode, hc_topk_p) = if self.tp.world_size > 1 {
+                (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
+            } else {
+                (
+                    self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                    2,
+                    count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                )
+            };
             check_cuda(
                 // SAFETY: `ds_hc_post_pre_rmsnorm_5120_bf16` runs on the step stream over buffers whose
                 // residency this runner holds for the whole step, so every pointer and shape is
@@ -537,7 +590,7 @@ impl Gb300ModelRunner {
                 unsafe {
                     ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                         self.scratch.sub_out.as_ptr(),
-                        self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                        hc_f32_ptr,
                         h_b,
                         self.scratch.post_mix.as_ptr(),
                         self.scratch.comb_mix.as_ptr(),
@@ -546,8 +599,8 @@ impl Gb300ModelRunner {
                         norm_w,
                         self.scratch.h_norm.as_ptr().cast_mut(),
                         count_i32(b),
-                        2,
-                        count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                        hc_add_mode,
+                        hc_topk_p,
                         out_extra,
                         ds41::RMS_NORM_EPS,
                         s,
@@ -732,6 +785,13 @@ impl Gb300ModelRunner {
             "dspark_draft_5 first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::DsparkDraft5 {
+                seq_slot,
+                start_pos,
+                first_tok,
+            })?;
+        }
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
@@ -758,6 +818,9 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
             let graph = CudaGraphExec::capture(&self.stream, |st| self.record_dspark_draft(DsparkDraftMath::Greedy, 5, st))?;
             self.dspark_mut().draft_graph = Some(graph);
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
         }
         let draft = {
             let out = self.dspark().d_out_ids.as_slice();
@@ -816,6 +879,19 @@ impl Gb300ModelRunner {
             "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
+        let rng_snapshot = *rng_state;
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::DsparkDraftKProb {
+                seq_slot,
+                start_pos,
+                first_tok,
+                temperature,
+                top_p,
+                rng_state: rng_snapshot,
+                k_steps,
+                stash_batch_idx,
+            })?;
+        }
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let tids = dsp.d_draft_tids.as_mut_slice();
@@ -943,6 +1019,9 @@ impl Gb300ModelRunner {
                 )?;
                 self.stream.sync()?;
             }
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
         }
         let draft = {
             let out = self.dspark().d_out_ids.as_slice();

@@ -965,7 +965,7 @@ impl PrefillScratch {
     ///
     /// Fails when `max_m` leaves `1..=PREFILL_MAX_M`, and propagates the `HBM3e` allocator error of
     /// any buffer that cannot be sized.
-    pub fn alloc(max_m: usize, stream: &CudaStream) -> Result<Self> {
+    pub fn alloc(max_m: usize, need_cold_stage: bool, stream: &CudaStream) -> Result<Self> {
         ensure!(
             max_m > 0 && max_m <= PREFILL_MAX_M,
             "PrefillScratch::alloc max_m ({max_m}) must be in 1..={PREFILL_MAX_M}"
@@ -1015,7 +1015,11 @@ impl PrefillScratch {
             let mut total_pre = 0usize;
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_pre, &raw mut total_pre) };
-            let min_stage = 2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+            let min_stage = if need_cold_stage {
+                2 * PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE
+            } else {
+                0
+            };
             let need = est_act_bytes + min_stage + PREFILL_HBM_RESERVE_BYTES;
             ensure!(
                 free_pre >= need,
@@ -1079,28 +1083,30 @@ impl PrefillScratch {
         let mut cold_stage_banks = 0usize;
         let mut cold_stage_per_bank = 0usize;
 
-        let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
-        let target_banks8 = (avail_stage / bank8_bytes).min(PREFILL_STAGE_MAX_BANKS);
-        if target_banks8 >= 2 {
-            for nb in (2..=target_banks8).rev() {
-                if let Ok(buf) = DeviceBuf::<u8>::alloc(nb * bank8_bytes) {
-                    cold_stage_slab = Some(buf);
-                    cold_stage_banks = nb;
-                    cold_stage_per_bank = PREFILL_STAGE_MAX_PER_BANK;
-                    break;
-                }
-            }
-        }
-        if cold_stage_slab.is_none() {
-            for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
-                let bytes = 2 * per_bank * EXP_STRIDE;
-                if bytes <= avail_stage
-                    && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
+        if need_cold_stage {
+            let bank8_bytes = PREFILL_STAGE_MAX_PER_BANK * EXP_STRIDE;
+            let target_banks8 = (avail_stage / bank8_bytes).min(PREFILL_STAGE_MAX_BANKS);
+            if target_banks8 >= 2 {
+                for nb in (2..=target_banks8).rev() {
+                    if let Ok(buf) = DeviceBuf::<u8>::alloc(nb * bank8_bytes) {
                         cold_stage_slab = Some(buf);
-                        cold_stage_banks = 2;
-                        cold_stage_per_bank = per_bank;
+                        cold_stage_banks = nb;
+                        cold_stage_per_bank = PREFILL_STAGE_MAX_PER_BANK;
                         break;
                     }
+                }
+            }
+            if cold_stage_slab.is_none() {
+                for &per_bank in &[8usize, 4usize, 2usize, 1usize] {
+                    let bytes = 2 * per_bank * EXP_STRIDE;
+                    if bytes <= avail_stage
+                        && let Ok(buf) = DeviceBuf::<u8>::alloc(bytes) {
+                            cold_stage_slab = Some(buf);
+                            cold_stage_banks = 2;
+                            cold_stage_per_bank = per_bank;
+                            break;
+                        }
+                }
             }
         }
 
@@ -1893,8 +1899,8 @@ pub struct Gb300ModelRunner {
     pub ev_join_ffn: CudaEvent,
     /// Per-step pinned Grace arena for metadata, KV tables and request formatting.
     pub step_arena: PinnedArena,
-    /// Embedding table in Grace `UVa` (zero `HBM3e` bytys).
-    pub embed_weight: Option<UvaPinnedBuf<u16>>,
+    /// Embedding table in portable pinned host memory (shared across TP ranks via `Arc`).
+    pub embed_weight: Option<Arc<UvaPinnedBuf<u16>>>,
     /// Final RMS-norm `BF16` weight `[5120]`.
     pub final_norm: DeviceBuf<u16>,
     /// Output head `BF16` weight `[vocab, 5120]`.
@@ -1924,12 +1930,16 @@ pub struct Gb300ModelRunner {
     /// Cached raw mmap byte views for layers.{1,14}.engram.embed.{weight,scale} (kept alive by `store`).
     engram_table_ptrs: Option<[(usize, usize, usize, usize); 2]>,
     engram_epoch: u32,
+    /// True on TP follower ranks (`rank > 0`): rank 0 populates `engram_emb_uva` and `d_engram_ready`.
+    engram_external_feeder: bool,
+    /// Persistent follower worker pool (`ranks 1..world_size`) when running multi-GPU TP=4 + EP=4.
+    pub(super) tp_followers: Option<tp4::TpFollowers>,
     /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
     /// `ViT` + Aligner encoder weights, absent for a text-only checkpoint.
     pub vision: Option<crate::vision::VisionState>,
-    /// Bounded LRU Grace-UVA shared-prefix KV cache (0 HBM, ~35us NVLink-C2C restore!).
-    prefix_cache: Vec<PrefixSnapshot>,
+    /// Bounded LRU shared-prefix KV cache (shared via `Arc` so TP=4 restores to all 4 GPUs in parallel).
+    prefix_cache: Vec<(Arc<PrefixSnapshot>, u64)>,
     prefix_cache_clock: u64,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
@@ -2718,7 +2728,7 @@ impl DsparkState {
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
-    fn load(store: &SafetensorsStore, max_batch: usize, stream: &CudaStream) -> Result<Self> {
+    fn load(store: &SafetensorsStore, max_batch: usize, tp: TpConfig, stream: &CudaStream) -> Result<Self> {
         let main_proj = load_fp8_hbm(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
@@ -2728,16 +2738,20 @@ impl DsparkState {
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
         let mut free_b = 0usize;
         let mut total_b = 0usize;
-        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+        // SAFETY: queries CUDA free/total memory on the currently bound device.
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
-        // Reserve 4.7 GiB HBM safety headroom because DSpark loads BEFORE dual 1M RoPE (~0.1 GiB),
-        // 32k/slot HBM3e MLA KV + decode scratch (~3.1 GiB), and M=8192 prefill scratch + headroom (~1.5 GiB).
-        // With 328 backbone experts/layer this still fits ALL 128/128 (100%) DSpark MTP experts in HBM3e!
         let reserve_b: usize = 5_046_586_572; // 4.7 GiB
         let avail_for_exp = free_b.saturating_sub(reserve_b);
-        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(n_exp);
-        let uva_exp = n_exp - hbm_exp;
+        let max_local_exp = if tp.world_size > 1 {
+            n_exp / tp.world_size
+        } else {
+            n_exp
+        };
+        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(max_local_exp);
+        let uva_exp = if tp.world_size > 1 { 0 } else { n_exp - hbm_exp };
         info!(
+            rank = tp.rank,
+            world_size = tp.world_size,
             free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
             hbm_exp,
             n_exp,
@@ -2748,38 +2762,48 @@ impl DsparkState {
         let mut layers = Vec::with_capacity(ds41::NUM_MTP_LAYERS);
         for m_lid in 0..ds41::NUM_MTP_LAYERS {
             let p = format!("mtp.{m_lid}");
-            let mut ranked_ids: Vec<usize> = (0..n_exp).collect();
-            if let (Ok(bias_bytes), Ok(w_bytes)) = (
-                store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
-                store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
-            ) {
-                let biases: &[f32] = alined_slice(bias_bytes)
-                    .with_context(|| format!("{p}.ffn.gate.bias"))?;
-                let w_u16: &[u16] = alined_slice(w_bytes)
-                    .with_context(|| format!("{p}.ffn.gate.weight"))?;
-                let d = ds41::HIDDEN_SIZE;
-                let scores: Vec<f32> = (0..n_exp)
-                    .into_par_iter()
-                    .map(|e| {
-                        let row = &w_u16[e * d..(e + 1) * d];
-                        let mut s2 = 0.0f32;
-                        for &bits in row {
-                            let v = f32::from_bits(u32::from(bits) << 16);
-                            s2 += v * v;
-                        }
-                        let z = 2.15f32 * s2.sqrt();
-                        let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
-                        sp.sqrt() + biases[e]
-                    })
+            let (hbm_ids_vec, uva_ids_vec): (Vec<usize>, Vec<usize>) = if tp.world_size > 1 {
+                let owned: Vec<usize> = (0..n_exp)
+                    .filter(|&e| e % tp.world_size == tp.rank)
                     .collect();
-                ranked_ids.sort_by(|&a, &b| {
-                    scores[b]
-                        .partial_cmp(&scores[a])
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-            }
-            let hbm_ids = &ranked_ids[..hbm_exp];
-            let uva_ids = &ranked_ids[hbm_exp..];
+                (owned, Vec::new())
+            } else {
+                let mut ranked_ids: Vec<usize> = (0..n_exp).collect();
+                if let (Ok(bias_bytes), Ok(w_bytes)) = (
+                    store.tensor_bytes(&format!("{p}.ffn.gate.bias")),
+                    store.tensor_bytes(&format!("{p}.ffn.gate.weight")),
+                ) {
+                    let biases: &[f32] = alined_slice(bias_bytes)
+                        .with_context(|| format!("{p}.ffn.gate.bias"))?;
+                    let w_u16: &[u16] = alined_slice(w_bytes)
+                        .with_context(|| format!("{p}.ffn.gate.weight"))?;
+                    let d = ds41::HIDDEN_SIZE;
+                    let scores: Vec<f32> = (0..n_exp)
+                        .into_par_iter()
+                        .map(|e| {
+                            let row = &w_u16[e * d..(e + 1) * d];
+                            let mut s2 = 0.0f32;
+                            for &bits in row {
+                                let v = f32::from_bits(u32::from(bits) << 16);
+                                s2 += v * v;
+                            }
+                            let z = 2.15f32 * s2.sqrt();
+                            let sp = if z > 20.0 { z } else { z.exp().ln_1p() };
+                            sp.sqrt() + biases[e]
+                        })
+                        .collect();
+                    ranked_ids.sort_by(|&a, &b| {
+                        scores[b]
+                            .partial_cmp(&scores[a])
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                }
+                (ranked_ids[..hbm_exp].to_vec(), ranked_ids[hbm_exp..].to_vec())
+            };
+            let hbm_ids = hbm_ids_vec.as_slice();
+            let uva_ids = uva_ids_vec.as_slice();
+            let hbm_exp = hbm_ids.len();
+            let uva_exp = uva_ids.len();
 
             let hbm_slab = if hbm_exp > 0 {
                 let hbm_bytes = hbm_exp * EXP_STRIDE;
@@ -3132,6 +3156,8 @@ impl Gb300ModelRunner {
             engram_hasher: None,
             engram_table_ptrs: None,
             engram_epoch: 0,
+            engram_external_feeder: false,
+            tp_followers: None,
             dspark: None,
             vision: None,
             prefix_cache: Vec::new(),
@@ -3189,40 +3215,129 @@ impl Gb300ModelRunner {
         max_batch: usize,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        let mut dev_count = 0i32;
+        // SAFETY: stack out-pointer written by `cudaGetDeviceCount`.
+        let count_ok = unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) } == 0;
+        let requested_tp = std::env::var("DS_TP_SIZE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok());
+        let world_size = match requested_tp {
+            Some(ws) if ws == 1 || ws == 4 => ws,
+            _ if count_ok && dev_count >= 4 => 4,
+            _ => 1,
+        };
+
+        if world_size > 1 {
+            on_phase("Initializing 4-GPU SM120 PCIe Gen5 P2P world (TP=4 + EP=4)");
+            tp4::init_p2p_world(world_size)?;
+            let store_arc = match owned_store {
+                Some(s) => s,
+                None => Arc::new(SafetensorsStore::open(
+                    store.model_dir(),
+                    ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER,
+                )?),
+            };
+            on_phase("Loading shared embedding table into portable pinned host memory");
+            let shared_embed = Arc::new(load_u16_uva(&store_arc, "embed.weight")?);
+            let pending_followers = tp4::TpFollowers::spawn_async(
+                world_size,
+                Arc::clone(&store_arc),
+                Arc::clone(&shared_embed),
+                max_batch,
+            )?;
+            let mut rank0 = Self::load_full_rank_shard(
+                &store_arc,
+                Some(Arc::clone(&store_arc)),
+                engram_hasher,
+                Some(shared_embed),
+                max_batch,
+                TpConfig {
+                    rank: 0,
+                    world_size,
+                    device_id: 0,
+                },
+                false,
+                on_phase,
+            )?;
+            on_phase("Waiting for TP follower ranks 1..3 to finish loading");
+            let followers = pending_followers.finish()?;
+            rank0.tp_followers = Some(followers);
+            return Ok(rank0);
+        }
+
+        Self::load_full_rank_shard(
+            store,
+            owned_store,
+            engram_hasher,
+            None,
+            max_batch,
+            TpConfig::single(0),
+            false,
+            on_phase,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "rank-shard loader receives shared store/embed/engram handles plus TP coordinates"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    pub(super) fn load_full_rank_shard(
+        store: &SafetensorsStore,
+        owned_store: Option<Arc<SafetensorsStore>>,
+        engram_hasher: Option<Arc<EngramHasher>>,
+        shared_embed: Option<Arc<UvaPinnedBuf<u16>>>,
+        max_batch: usize,
+        tp: TpConfig,
+        engram_external_feeder: bool,
+        on_phase: &mut dyn FnMut(&str),
+    ) -> Result<Self> {
         let t0 = Instant::now();
-        on_phase("Initializing GB300 SM103 (ATS NVLink-C2C)");
-        let device = Gb300Device::init()?;
+        on_phase("Initializing SM120 Blackwell GPU");
+        let device = Gb300Device::init_device(tp.device_id)?;
         let (free_b, total_b) = device.mem_info()?;
         let free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0);
-        if free_gib < 215.0 {
+        let min_free_gib = if tp.world_size > 1 { 80.0 } else { 215.0 };
+        if free_gib < min_free_gib {
             bail!(
-                "Full DeepSeek-V4.1-Flash-1017 requires >=215 GiB free HBM3e on GB300, but only {:.2}/{:.2} GiB is free (another process such as vllm-current.service is holding HBM). Use `--engine probe` or free GB300 HBM first.",
+                "Full DeepSeek-V4.1-Flash-1214 (TP={}, rank={}) requires >={min_free_gib:.0} GiB free VRAM on GPU {}, but only {:.2}/{:.2} GiB is free (another process such as vllm-slot-0 is holding VRAM). Stop it or use `--engine probe`.",
+                tp.world_size,
+                tp.rank,
+                tp.device_id,
                 free_gib,
                 size_f64(total_b) / (1024.0 * 1024.0 * 1024.0)
             );
         }
 
-        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+        // SAFETY: `ds_cublaslt_init` initializes per-device cuBLASLt handle/workspace for `tp.device_id`.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
         let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(64 * 1024 * 1024)?;
 
-        on_phase("Loading embeddings (Grace UVA) & LM head weights");
-        let embed_weight = Some(load_u16_uva(store, "embed.weight")?);
+        on_phase("Loading embeddings & LM head weights");
+        let embed_weight = Some(match shared_embed {
+            Some(emb) => emb,
+            None => Arc::new(load_u16_uva(store, "embed.weight")?),
+        });
         let final_norm = load_u16_hbm(store, "norm.weight", &stream)?;
         let head_weight = Some(load_u16_hbm(store, "head.weight", &stream)?);
 
-        on_phase("Preparing 40-layer weight staging (HBM + Grace UVA)");
-        store.advise_engram_random();
-        // Global-optimal water-filling per-layer HBM expert budget from `hot-experts-v1.bin`:
-        // ranks all 40*384 experts globally by observed hit count and pins the top `total_hbm_budget`
-        // (12,880 = same HBM as flat 40x322, clamped to [256, 384] per layer -> mathematically
-        // minimizes total cold Grace-C2C expert misses across all 40 layers, 100% lossless!).
+        on_phase("Preparing 40-layer weight staging");
+        if tp.rank == 0 {
+            store.advise_engram_random();
+        }
         let total_hbm_budget: usize = ds41::NUM_HIDDEN_LAYERS
             * ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(12);
-        let seed_cache = load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS);
+        let seed_cache = if tp.world_size > 1 {
+            None
+        } else {
+            load_hot_expert_cache(ds41::NUM_HIDDEN_LAYERS, ds41::N_ROUTED_EXPERTS)
+        };
         let mut per_layer_hot = [ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER.saturating_sub(8);
             ds41::NUM_HIDDEN_LAYERS];
         if let Some(ref counts) = seed_cache {
@@ -3242,7 +3357,8 @@ impl Gb300ModelRunner {
                 clippy::unnecessary_sort_by,
                 reason = "the comparator sorts the hottest layer first, and an ascending key sort cannot express that order"
             )]
-            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * MIN_HOT);
+            extra.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            let rem_budget = total_hbm_budget.saturating_sub(ds41::NUM_HIDDEN_LAYERS * MIN_HOT);
             for &(_, lid) in extra.iter().take(rem_budget) {
                 per_layer_hot[lid] += 1;
             }
@@ -3257,13 +3373,17 @@ impl Gb300ModelRunner {
                 "Seeding global-optimal water-filling HBM hot-expert placement from hot-experts-v1.bin"
             );
         }
-        let mut staging = UvaPinnedBuf::<u8>::alloc(ds41::N_ROUTED_EXPERTS * EXP_STRIDE)?;
+        let stage_experts = if tp.world_size > 1 {
+            ds41::N_ROUTED_EXPERTS / tp.world_size
+        } else {
+            ds41::N_ROUTED_EXPERTS
+        };
+        let mut staging = UvaPinnedBuf::<u8>::alloc(stage_experts * EXP_STRIDE)?;
         let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
         let mut hbm_total = 0usize;
         let mut uva_total = 0usize;
         for lid in 0..ds41::NUM_HIDDEN_LAYERS {
-            // Asynchronous NVMe lookahead 2 layers ahead keeps all 4 KIOXIA Gen5 queues saturated!
-            if lid + 2 < ds41::NUM_HIDDEN_LAYERS {
+            if tp.rank == 0 && lid + 2 < ds41::NUM_HIDDEN_LAYERS {
                 store.prefetch_layer(lid + 2);
             }
             let layer_hot = per_layer_hot[lid];
@@ -3273,7 +3393,7 @@ impl Gb300ModelRunner {
                 ds41::N_ROUTED_EXPERTS,
                 layer_hot,
                 seed_cache.as_ref().map(|c| c[lid].as_slice()),
-                TpConfig::single(device.device_id),
+                tp,
                 &mut staging,
                 &stream,
                 on_phase,
@@ -3281,29 +3401,37 @@ impl Gb300ModelRunner {
             hbm_total += h;
             uva_total += u;
             layers.push(lw);
-            if (lid + 1) % 4 == 0 {
+            if tp.rank == 0 && (lid + 1) % 4 == 0 {
                 store.drop_non_engram_page_cache();
             }
             if lid % 10 == 0 || lid == ds41::NUM_HIDDEN_LAYERS - 1 {
-                info!(layer = lid, hbm_experts = hbm_total, uva_experts = uva_total, "loaded layer");
+                info!(
+                    rank = tp.rank,
+                    layer = lid,
+                    hbm_experts = hbm_total,
+                    uva_experts = uva_total,
+                    "loaded layer"
+                );
             }
         }
         drop(staging);
 
         let max_batch = max_batch.max(16);
-        on_phase("Loading DSpark-5 MTP draft head (3 layers + 128 HBM experts)");
-        let dspark = match DsparkState::load(store, max_batch, &stream) {
+        on_phase("Loading DSpark-5 MTP draft head (3 layers + EP=4 experts)");
+        let dspark = match DsparkState::load(store, max_batch, tp, &stream) {
             Ok(ds) => {
-                info!("Loaded native DSpark-5 (3-layer MTP) draft engine");
+                info!(rank = tp.rank, "Loaded native DSpark-5 (3-layer MTP) draft engine");
                 Some(ds)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "DSPARK_LOAD_FAILED; continuing with AR=1");
+                tracing::warn!(rank = tp.rank, error = %e, "DSPARK_LOAD_FAILED; continuing with AR=1");
                 None
             }
         };
-        store.drop_non_engram_page_cache();
-        store.warm_engram_page_cache_bg();
+        if tp.rank == 0 {
+            store.drop_non_engram_page_cache();
+            store.warm_engram_page_cache_bg();
+        }
         stream.sync()?;
 
         // === All weights are now resident in HBM3e + Grace UVA. Now set up runtime memory! ===
@@ -3414,8 +3542,9 @@ impl Gb300ModelRunner {
         on_phase("Allocating reusable M=8192 large-chunk prefill scratch");
         let prefill_scratch = {
             let mut chosen = None;
+            let need_cold_stage = uva_total > 0;
             for &try_m in &[PREFILL_MAX_M, 4096usize, 2048usize, 512usize] {
-                match PrefillScratch::alloc(try_m, &stream) {
+                match PrefillScratch::alloc(try_m, need_cold_stage, &stream) {
                     Ok(ps) => {
                         info!(
                             max_m = ps.max_m,
@@ -3439,7 +3568,11 @@ impl Gb300ModelRunner {
             }
             chosen
         };
-        let win_bounce = Some(WinBlockBouncePool::alloc(layers.len())?);
+        let win_bounce = if tp.rank == 0 {
+            Some(WinBlockBouncePool::alloc(layers.len())?)
+        } else {
+            None
+        };
         // Pre-allocate ~11.2 MiB pinned bounce buffer ONCE for zero-cudaHostAlloc prefix save/restore!
         let prefix_bounce_elems = (layers.len() + ds41::NUM_MTP_LAYERS)
             * WINDOW_RING_CAP
@@ -3485,7 +3618,6 @@ impl Gb300ModelRunner {
             swap_events.push(CudaEvent::new()?);
         }
 
-        let tp = TpConfig::single(device.device_id);
         Ok(Self {
             tp,
             device,
@@ -3527,17 +3659,23 @@ impl Gb300ModelRunner {
             engram_hasher,
             engram_table_ptrs,
             engram_epoch: 0,
+            engram_external_feeder,
+            tp_followers: None,
             dspark,
-            vision: match crate::vision::VisionState::load(store) {
-                Ok(Some(v)) => {
-                    info!("Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (Grace UVA, 0 HBM)");
-                    Some(v)
+            vision: if tp.rank == 0 {
+                match crate::vision::VisionState::load(store) {
+                    Ok(Some(v)) => {
+                        info!("Loaded native DeepSeek-V4.1 ViT + 3x3 Aligner vision encoder (UVA, 0 VRAM)");
+                        Some(v)
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "Vision encoder load skipped; running text-only");
+                        None
+                    }
                 }
-                Ok(None) => None,
-                Err(e) => {
-                    tracing::warn!(error = %e, "Vision encoder load skipped; running text-only");
-                    None
-                }
+            } else {
+                None
             },
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
@@ -3573,6 +3711,9 @@ impl Gb300ModelRunner {
         if !self.prefill_async_in_flight {
             return Ok(());
         }
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::FlushAsyncPrefill)?;
+        }
         let fg = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::FlushAsyncPrefill, 0);
         fg.set_subop(FlightSubop::StreamSync);
         self.stream.sync()?;
@@ -3584,6 +3725,9 @@ impl Gb300ModelRunner {
         fg.set_subop(FlightSubop::WinBounceDrain);
         self.flush_pending_win_blocks()?;
         self.prefill_async_in_flight = false;
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
+        }
         Ok(())
     }
 

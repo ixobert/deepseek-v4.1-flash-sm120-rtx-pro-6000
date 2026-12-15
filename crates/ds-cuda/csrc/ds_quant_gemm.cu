@@ -2096,7 +2096,7 @@ __global__ void moe_group_routes_hist_tiles_kernel(
             int pre_h = ((warp > 0) ? s_w_hnt[warp - 1] : 0) + wh - hnt;
             int pre_u = ((warp > 0) ? s_w_unt[warp - 1] : 0) + wu - unt;
             int pre_f = ((warp > 0) ? s_w_ufl[warp - 1] : 0) + wf - ufl;
-            d_cur[tid] = pre_c;
+            d_cur[tid] = (c > 0) ? pre_c : -1;
             if (c > 0) {
                 int32_t* tile_exp = group_ws + 1;
                 int32_t* tile_off = group_ws + 1 + MAX_PREFILL_TILES;

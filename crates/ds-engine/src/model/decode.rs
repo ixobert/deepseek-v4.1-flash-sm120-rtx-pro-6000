@@ -1,6 +1,6 @@
 
 use crate::alined::alined_slice_mut;
-use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP};
+use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, tp4};
 use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
 
 
@@ -15,7 +15,7 @@ impl Gb300ModelRunner {
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
     pub(super) fn step_async_hot_swap(&mut self, max_swaps: usize, min_hits: u16) -> Result<()> {
-        if self.is_probe_mode || self.in_warmup {
+        if self.is_probe_mode || self.in_warmup || self.loaded_uva_experts == 0 {
             return Ok(());
         }
         self.swap_step_clock = self.swap_step_clock.wrapping_add(1);
@@ -295,6 +295,12 @@ impl Gb300ModelRunner {
         validate_forward_step_inputs(token_ids, pos_ids, self.scratch.max_batch, max_pos_len)?;
         let b = token_ids.len();
         let mut next_tokens = vec![0u32; b];
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::ForwardStep {
+                token_ids: token_ids.to_vec(),
+                pos_ids: pos_ids.to_vec(),
+            })?;
+        }
 
         // Write validated ATS-coherent UVA inputs BEFORE any cold-graph warm-up/capture
         // so RoPE/KV indexing never reads uninitialized pinned host memory.
@@ -322,8 +328,11 @@ impl Gb300ModelRunner {
         {
             self.graphs[&b].launch(&self.stream)?;
             self.stream.sync()?;
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
 
-            if self.head_weight.is_some() {
+            if self.head_weight.is_some() && self.tp.rank == 0 {
                 next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
                 self.validate_output_tokens("forward_step", &next_tokens)?;
             }
@@ -487,10 +496,20 @@ impl Gb300ModelRunner {
         };
 
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
-        //    and overlap Grace-CPU Engram gathers (L1 ~90us, L14 ~90us) completely behind GPU L0..L13!
+        //    and overlap CPU Engram gathers (L1, L14) completely behind GPU L0..L13!
+        let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         if self.real_graphs.contains_key(&b) {
-            // Commit any hot-swaps that already completed (e.g., all 14 swaps copied during 770us draft_graph!)
-            // BEFORE launching the verify graph -> 1-step commit latency & 0 dead HBM slots!
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealStep {
+                    token_ids: token_ids.to_vec(),
+                    pos_ids: pos_ids.to_vec(),
+                    seq_slots: seq_slots.to_vec(),
+                    engram_histories: engram_histories.to_vec(),
+                    temperatures: temperatures.to_vec(),
+                    top_ps: top_ps.to_vec(),
+                    rng_states: rng_states.to_vec(),
+                })?;
+            }
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
@@ -506,39 +525,100 @@ impl Gb300ModelRunner {
                     done0: false,
                     done1: false,
                 };
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+                let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
+                if g0.is_err() {
+                    if let Some(ref followers) = self.tp_followers {
+                        followers.signal_engram_ready(0, epoch);
+                        followers.signal_engram_ready(1, epoch);
+                    }
+                    g0?;
+                }
+                // SAFETY: `rp` is a live pinned host flag cell owned by the runner.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        0,
+                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
                 guard.done0 = true;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-                )]
-                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+                let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
+                if g1.is_err() {
+                    if let Some(ref followers) = self.tp_followers {
+                        followers.signal_engram_ready(1, epoch);
+                    }
+                    g1?;
+                }
+                // SAFETY: `rp.add(1)` is a live pinned host flag cell owned by the runner.
                 unsafe {
                     uva_store_release(rp.add(1), epoch);
                 }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        1,
+                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
                 guard.done1 = true;
+            } else if !self.engram_external_feeder {
+                // SAFETY: unblock any wait flag when Engram tables are disabled.
+                unsafe {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    uva_store_release(rp, epoch);
+                    uva_store_release(rp.add(1), epoch);
+                }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
+                }
             }
             flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
         } else {
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        0,
+                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                    followers.publish_engram(
+                        1,
+                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
+            } else if let Some(ref followers) = self.tp_followers {
+                followers.signal_engram_ready(0, epoch);
+                followers.signal_engram_ready(1, epoch);
             }
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-            )]
-            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
+            if !self.engram_external_feeder {
+                // SAFETY: `rp` holds 2 pinned host flag words owned by this runner.
+                unsafe {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    uva_store_release(rp, epoch);
+                    uva_store_release(rp.add(1), epoch);
+                }
+            }
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealStep {
+                    token_ids: token_ids.to_vec(),
+                    pos_ids: pos_ids.to_vec(),
+                    seq_slots: seq_slots.to_vec(),
+                    engram_histories: engram_histories.to_vec(),
+                    temperatures: temperatures.to_vec(),
+                    top_ps: top_ps.to_vec(),
+                    rng_states: rng_states.to_vec(),
+                })?;
             }
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
@@ -554,6 +634,9 @@ impl Gb300ModelRunner {
                 Ok(())
             })?;
             self.real_graphs.insert(b, graph);
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
             flight.set_subop(FlightSubop::HotSwap);
@@ -575,7 +658,7 @@ impl Gb300ModelRunner {
         let mut next_tokens = vec![0u32; b];
         let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
-        if self.head_weight.is_some() {
+        if self.head_weight.is_some() && self.tp.rank == 0 {
             if mask_rows > 0 {
                 let s = self.stream.raw();
                 let vocab = ds41::VOCAB_SIZE;
@@ -663,6 +746,7 @@ impl Gb300ModelRunner {
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
+        let rng_snapshot = *rng_state;
         {
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let p = dsp.d_reject_params.as_mut_slice();
@@ -710,11 +794,23 @@ impl Gb300ModelRunner {
             )
         };
 
+        let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         let has_graph = self
             .dspark
             .as_ref()
             .is_some_and(|d| d.verify_prob_graph_b6.is_some());
         if has_graph {
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealVerifyProbB6 {
+                    token_ids: *token_ids,
+                    pos_ids: *pos_ids,
+                    seq_slots: *seq_slots,
+                    engram_histories: *engram_histories,
+                    temperature,
+                    top_p,
+                    rng_state: rng_snapshot,
+                })?;
+            }
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
@@ -723,7 +819,8 @@ impl Gb300ModelRunner {
                 .expect("dspark loaded for the B=6 verifi-graph path")
                 .verify_prob_graph_b6
                 .as_ref()
-                .expect("the B=6 verifi-prob graph was captured at load")                .launch(&self.stream)?;
+                .expect("the B=6 verifi-prob graph was captured at load")
+                .launch(&self.stream)?;
             let _ = self.stream.is_idle();
             flight.set_subop(FlightSubop::EngramGather);
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
@@ -734,39 +831,100 @@ impl Gb300ModelRunner {
                     done0: false,
                     done1: false,
                 };
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+                let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
+                if g0.is_err() {
+                    if let Some(ref followers) = self.tp_followers {
+                        followers.signal_engram_ready(0, epoch);
+                        followers.signal_engram_ready(1, epoch);
+                    }
+                    g0?;
+                }
+                // SAFETY: `rp` is a live pinned host flag cell owned by the runner.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        0,
+                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
                 guard.done0 = true;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-                )]
-                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+                let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
+                if g1.is_err() {
+                    if let Some(ref followers) = self.tp_followers {
+                        followers.signal_engram_ready(1, epoch);
+                    }
+                    g1?;
+                }
+                // SAFETY: `rp.add(1)` is a live pinned host flag cell owned by the runner.
                 unsafe {
                     uva_store_release(rp.add(1), epoch);
                 }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        1,
+                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
                 guard.done1 = true;
+            } else if !self.engram_external_feeder {
+                // SAFETY: unblock wait flags when Engram is disabled.
+                unsafe {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    uva_store_release(rp, epoch);
+                    uva_store_release(rp.add(1), epoch);
+                }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
+                }
             }
             flight.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
         } else {
             if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        0,
+                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                    followers.publish_engram(
+                        1,
+                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
+            } else if let Some(ref followers) = self.tp_followers {
+                followers.signal_engram_ready(0, epoch);
+                followers.signal_engram_ready(1, epoch);
             }
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-            )]
-            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
+            if !self.engram_external_feeder {
+                // SAFETY: `rp` holds 2 pinned host flag words owned by this runner.
+                unsafe {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    uva_store_release(rp, epoch);
+                    uva_store_release(rp.add(1), epoch);
+                }
+            }
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealVerifyProbB6 {
+                    token_ids: *token_ids,
+                    pos_ids: *pos_ids,
+                    seq_slots: *seq_slots,
+                    engram_histories: *engram_histories,
+                    temperature,
+                    top_p,
+                    rng_state: rng_snapshot,
+                })?;
             }
             let n_layers = self.layers.len();
             for lid in 0..n_layers {
@@ -784,7 +942,11 @@ impl Gb300ModelRunner {
             self.dspark
                 .as_mut()
                 .expect("dspark loaded for the B=6 verifi-graph path")
-                .verify_prob_graph_b6 = Some(graph);        }
+                .verify_prob_graph_b6 = Some(graph);
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
+        }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
         flight.set_subop(FlightSubop::HotSwap);
@@ -883,7 +1045,16 @@ impl Gb300ModelRunner {
             )
         };
 
+        let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         if self.real_prefill_graphs.contains_key(&b) {
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
+                    token_ids: token_ids.to_vec(),
+                    pos_ids: pos_ids.to_vec(),
+                    seq_slots: seq_slots.to_vec(),
+                    engram_histories: engram_histories.to_vec(),
+                })?;
+            }
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
@@ -899,46 +1070,107 @@ impl Gb300ModelRunner {
                     done0: false,
                     done1: false,
                 };
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+                let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
+                if g0.is_err() {
+                    if let Some(ref followers) = self.tp_followers {
+                        followers.signal_engram_ready(0, epoch);
+                        followers.signal_engram_ready(1, epoch);
+                    }
+                    g0?;
+                }
+                // SAFETY: `rp` is a live pinned host flag cell owned by the runner.
                 unsafe {
                     uva_store_release(rp, epoch);
                 }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        0,
+                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
                 guard.done0 = true;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-                )]
-                // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+                let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
+                if g1.is_err() {
+                    if let Some(ref followers) = self.tp_followers {
+                        followers.signal_engram_ready(1, epoch);
+                    }
+                    g1?;
+                }
+                // SAFETY: `rp.add(1)` is a live pinned host flag cell owned by the runner.
                 unsafe {
                     uva_store_release(rp.add(1), epoch);
                 }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        1,
+                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
                 guard.done1 = true;
+            } else if !self.engram_external_feeder {
+                // SAFETY: unblock wait flags when Engram is disabled.
+                unsafe {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    uva_store_release(rp, epoch);
+                    uva_store_release(rp.add(1), epoch);
+                }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
+                }
             }
             self.stream.sync()?;
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
         } else {
             if let (Some(ptrs), Some(hasher)) =
                 (self.engram_table_ptrs, self.engram_hasher.as_deref())
             {
                 gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
                 gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+                if let Some(ref followers) = self.tp_followers {
+                    followers.publish_engram(
+                        0,
+                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                    followers.publish_engram(
+                        1,
+                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
+                        epoch,
+                    );
+                }
+            } else if let Some(ref followers) = self.tp_followers {
+                followers.signal_engram_ready(0, epoch);
+                followers.signal_engram_ready(1, epoch);
             }
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-            )]
-            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
-            unsafe {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                uva_store_release(rp, epoch);
-                uva_store_release(rp.add(1), epoch);
+            if !self.engram_external_feeder {
+                // SAFETY: `rp` holds 2 pinned host flag words owned by this runner.
+                unsafe {
+                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                    uva_store_release(rp, epoch);
+                    uva_store_release(rp.add(1), epoch);
+                }
+            }
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
+                    token_ids: token_ids.to_vec(),
+                    pos_ids: pos_ids.to_vec(),
+                    seq_slots: seq_slots.to_vec(),
+                    engram_histories: engram_histories.to_vec(),
+                })?;
             }
             self.record_real_prefill_step(b, &self.stream)?;
             self.stream.sync()?;
             let graph =
                 CudaGraphExec::capture(&self.stream, |st| self.record_real_prefill_step(b, st))?;
             self.real_prefill_graphs.insert(b, graph);
+            if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()?;
+            }
         }
 
         if !self.is_probe_mode && !self.in_warmup {

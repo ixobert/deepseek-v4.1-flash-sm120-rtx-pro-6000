@@ -70,8 +70,8 @@ int ds_cuda_free(void* ptr) {
 }
 
 int ds_cuda_malloc_uva_pinned(void** ptr, size_t bytes) {
-    // Zero-copy mapped pinned host memory directly addressable by SM120 kernels over PCIe UVA.
-    return static_cast<int>(cudaHostAlloc(ptr, bytes, cudaHostAllocMapped));
+    // Zero-copy portable mapped pinned host memory directly addressable by all SM120 GPUs over PCIe UVA.
+    return static_cast<int>(cudaHostAlloc(ptr, bytes, cudaHostAllocPortable | cudaHostAllocMapped));
 }
 
 int ds_cuda_free_uva_pinned(void* ptr) {
@@ -2400,9 +2400,25 @@ __global__ void build_dspark_topk_idxs_kernel(
 }
 
 // DSpark Markov head: logits[v] += dot(markov_embed[prev_tok], markov_head[v]) + fused stage1 argmax!
-static float* g_dspark_am_val = nullptr;
-static uint32_t* g_dspark_am_idx = nullptr;
-static constexpr int DSPARK_AM_BLOCKS = 640; // Exact 4 CTAs/SM x 160 SMs on GB300!
+static constexpr int DSPARK_AM_BLOCKS = 640; // Exact 4 CTAs/SM x 160 SMs (SM120: 188 SMs)
+static float* g_dspark_am_val_arr[DS_MAX_DEVS] = {};
+static uint32_t* g_dspark_am_idx_arr[DS_MAX_DEVS] = {};
+static uint32_t* g_dspark_am_done_arr[DS_MAX_DEVS] = {};
+
+static inline void ensure_dspark_am(float** val, uint32_t** idx, uint32_t** done) {
+    int d = ds_cur_dev();
+    if (!g_dspark_am_val_arr[d]) {
+        cudaMalloc(&g_dspark_am_val_arr[d], DSPARK_AM_BLOCKS * sizeof(float));
+        cudaMalloc(&g_dspark_am_idx_arr[d], DSPARK_AM_BLOCKS * sizeof(uint32_t));
+    }
+    if (!g_dspark_am_done_arr[d]) {
+        cudaMalloc(&g_dspark_am_done_arr[d], sizeof(uint32_t));
+        cudaMemset(g_dspark_am_done_arr[d], 0, sizeof(uint32_t));
+    }
+    *val = g_dspark_am_val_arr[d];
+    *idx = g_dspark_am_idx_arr[d];
+    *done = g_dspark_am_done_arr[d];
+}
 
 // Zero-CE-blocking Compute-Engine expert table + HBM mask patcher (~1.5us over ATS UVA).
 // Never touches the hardware H2D Copy Engine, eliminating 500-700us head-of-line blocking behind swap_stream!
@@ -2594,7 +2610,7 @@ __global__ void dspark_markov_argmax_s2_kernel(
     }
 }
 
-static uint32_t* g_dspark_am_done = nullptr;
+// (g_dspark_am_done_arr declared per-device above)
 static constexpr int DSPARK_PRUNED_BLOCKS = 160; // Exact 1 CTA/SM on GB300!
 
 // 100% mathematically bit-exact Cauchy-Schwarz pruned + fused 1-launch DSpark Markov argmax!
@@ -5237,6 +5253,10 @@ int ds_hc_post_pre_rmsnorm_5120_bf16(
         hc_post_pre_rmsnorm_5120_kernel<false, false, true, false><<<n_tokens, 640, 0, st>>>(
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
             next_pre_mix, norm_weight, out_norm, dst_f16, nullptr, nullptr, 0, eps);
+    } else if (add_mode == 0 && out_extra == 2) {
+        hc_post_pre_rmsnorm_5120_kernel<false, false, false, true><<<n_tokens, 640, 0, st>>>(
+            sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, 0, eps);
     } else if (add_mode == 0 && out_extra == 3) {
         hc_post_pre_rmsnorm_5120_kernel<false, false, true, true><<<n_tokens, 640, 0, st>>>(
             sub_out, sub_out_f32, residual, post_mix, comb_mix, out_hc,
@@ -5766,17 +5786,13 @@ int ds_dspark_markov_add_argmax_f32(
     int rank,
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
-    if (!g_dspark_am_val) {
-        cudaMalloc(&g_dspark_am_val, DSPARK_AM_BLOCKS * sizeof(float));
-        cudaMalloc(&g_dspark_am_idx, DSPARK_AM_BLOCKS * sizeof(uint32_t));
-    }
-    if (!g_dspark_am_done) {
-        cudaMalloc(&g_dspark_am_done, sizeof(uint32_t));
-        cudaMemset(g_dspark_am_done, 0, sizeof(uint32_t));
-    }
+    float* am_val = nullptr;
+    uint32_t* am_idx = nullptr;
+    uint32_t* am_done = nullptr;
+    ensure_dspark_am(&am_val, &am_idx, &am_done);
     dspark_markov_add_argmax_s1_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
-        logits_row, m_embed, m_head, prev_tok_ptr, g_dspark_am_val, g_dspark_am_idx,
-        g_dspark_am_done, out_tok_ptr, vocab, rank);
+        logits_row, m_embed, m_head, prev_tok_ptr, am_val, am_idx,
+        am_done, out_tok_ptr, vocab, rank);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -5796,17 +5812,13 @@ int ds_dspark_markov_pruned_argmax_f32(
         return ds_dspark_markov_add_argmax_f32(
             const_cast<float*>(logits_row), m_embed, m_head, prev_tok_ptr, out_tok_ptr, vocab, rank, stream);
     }
-    if (!g_dspark_am_val) {
-        cudaMalloc(&g_dspark_am_val, DSPARK_AM_BLOCKS * sizeof(float));
-        cudaMalloc(&g_dspark_am_idx, DSPARK_AM_BLOCKS * sizeof(uint32_t));
-    }
-    if (!g_dspark_am_done) {
-        cudaMalloc(&g_dspark_am_done, sizeof(uint32_t));
-        cudaMemset(g_dspark_am_done, 0, sizeof(uint32_t));
-    }
+    float* am_val = nullptr;
+    uint32_t* am_idx = nullptr;
+    uint32_t* am_done = nullptr;
+    ensure_dspark_am(&am_val, &am_idx, &am_done);
     dspark_markov_pruned_argmax_kernel<<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
         logits_row, m_embed, m_head, m_head_norm, prev_tok_ptr, base_v0_ptr,
-        g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, out_tok_ptr, vocab);
+        am_val, am_idx, am_done, out_tok_ptr, vocab);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -6444,7 +6456,15 @@ __global__ void __launch_bounds__(SAMPLE_THREADS, 1) dspark_reject_decide_f32_ke
     }
 }
 
-static DsDistMeta* g_dspark_reject_meta = nullptr;
+static DsDistMeta* g_dspark_reject_meta_arr[DS_MAX_DEVS] = {};
+
+static inline DsDistMeta* get_dspark_reject_meta() {
+    int d = ds_cur_dev();
+    if (!g_dspark_reject_meta_arr[d]) {
+        cudaMalloc(&g_dspark_reject_meta_arr[d], 11 * sizeof(DsDistMeta));
+    }
+    return g_dspark_reject_meta_arr[d];
+}
 
 // ============================================================================
 // Multi-Block SM103 Parallel Sampler & Rejection Sampler (16..64 CTAs/row!)
@@ -6472,12 +6492,14 @@ struct MbSampleWorkspace {
     int      rej_invalid;
 };
 
-static MbSampleWorkspace* g_mb_ws = nullptr;
+static MbSampleWorkspace* g_mb_ws_arr[DS_MAX_DEVS] = {};
 
-static inline void ensure_mb_ws() {
-    if (!g_mb_ws) {
-        cudaMalloc(&g_mb_ws, sizeof(MbSampleWorkspace));
+static inline MbSampleWorkspace* get_mb_ws() {
+    int d = ds_cur_dev();
+    if (!g_mb_ws_arr[d]) {
+        cudaMalloc(&g_mb_ws_arr[d], sizeof(MbSampleWorkspace));
     }
+    return g_mb_ws_arr[d];
 }
 
 __device__ __forceinline__ double mb_block_sum_f64(double v, double* s_warp) {
@@ -7474,17 +7496,17 @@ extern "C" int ds_sample_top_p_f32(
     if (m <= 0 || vocab <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (m <= MB_MAX_ROWS && vocab >= 4096) {
-        ensure_mb_ws();
+        MbSampleWorkspace* ws = get_mb_ws();
         int n_blks = (m == 1) ? 64 : (m <= 4 ? 32 : 16);
         dim3 g(n_blks, m);
-        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, g_mb_ws, n_blks, vocab);
-        mb_max_reduce_zero_kernel<<<m, 256, 0, st>>>(temps, 0, g_mb_ws, n_blks);
-        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, top_ps, 0, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<m, 256, 0, st>>>(temps, top_ps, 0, g_mb_ws);
-        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<m, 256, 0, st>>>(temps, top_ps, 0, g_mb_ws);
-        mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits, g_mb_ws, n_blks, vocab);
-        mb_sample_pick_kernel<<<m, MB_THREADS, 0, st>>>(logits, rng_u, out_ids, g_mb_ws, n_blks, vocab);
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, ws, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<m, 256, 0, st>>>(temps, 0, ws, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, top_ps, 0, ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<m, 256, 0, st>>>(temps, top_ps, 0, ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<m, 256, 0, st>>>(temps, top_ps, 0, ws);
+        mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits, ws, n_blks, vocab);
+        mb_sample_pick_kernel<<<m, MB_THREADS, 0, st>>>(logits, rng_u, out_ids, ws, n_blks, vocab);
         return static_cast<int>(cudaGetLastError());
     }
     sample_top_p_f32_kernel<<<m, SAMPLE_THREADS, 0, st>>>(
@@ -7507,26 +7529,22 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
     if (rank == 256 && vocab >= 4096) {
-        ensure_mb_ws();
-        if (!g_dspark_am_val) {
-            cudaMalloc(&g_dspark_am_val, DSPARK_AM_BLOCKS * sizeof(float));
-            cudaMalloc(&g_dspark_am_idx, DSPARK_AM_BLOCKS * sizeof(uint32_t));
-        }
-        if (!g_dspark_am_done) {
-            cudaMalloc(&g_dspark_am_done, sizeof(uint32_t));
-            cudaMemset(g_dspark_am_done, 0, sizeof(uint32_t));
-        }
+        MbSampleWorkspace* ws = get_mb_ws();
+        float* am_val = nullptr;
+        uint32_t* am_idx = nullptr;
+        uint32_t* am_done = nullptr;
+        ensure_dspark_am(&am_val, &am_idx, &am_done);
         dspark_markov_add_max_zero_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
             logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr,
-            g_dspark_am_val, g_dspark_am_idx, g_dspark_am_done, g_mb_ws, vocab);
-        int n_blks = 160; // Saturates all 160 SM103 SMs (2.5x fewer elements/CTA vs 64)!
+            am_val, am_idx, am_done, ws, vocab);
+        int n_blks = 160;
         dim3 g(n_blks, 1);
-        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, top_p_ptr, 0, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws);
-        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, g_mb_ws, save_meta_slot);
-        mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, g_mb_ws, n_blks, vocab);
-        mb_sample_pick_kernel<<<1, MB_THREADS, 0, st>>>(logits_row, rng_u_ptr, out_tok_ptr, g_mb_ws, n_blks, vocab);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, top_p_ptr, 0, ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, nullptr, 1, ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<1, 256, 0, st>>>(temp_ptr, top_p_ptr, 0, ws, save_meta_slot);
+        mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits_row, ws, n_blks, vocab);
+        mb_sample_pick_kernel<<<1, MB_THREADS, 0, st>>>(logits_row, rng_u_ptr, out_tok_ptr, ws, n_blks, vocab);
         return static_cast<int>(cudaGetLastError());
     }
     dspark_markov_add_inplace_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
@@ -7567,34 +7585,32 @@ extern "C" int ds_dspark_reject_sample_k_f32(
     if (k_drafts < 1 || k_drafts > 5) return 1;
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        ensure_mb_ws();
+        MbSampleWorkspace* ws = get_mb_ws();
         int n_rows = 2 * k_drafts + 1;
-        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows)); // Saturates all 160 SM103 SMs in 1 wave!
+        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows));
         dim3 g(n_blks, n_rows);
-        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, g_mb_ws, n_blks, vocab);
-        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
-        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, params + 1, 1, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
-        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, ws, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, ws, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, params + 1, 1, ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, draft_logits, k_drafts + 1, ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
-            target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
+            target_logits, draft_logits, draft_ids, params, ws, out_tokens, out_count, k_drafts, vocab);
         int tail_blks = 160;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
-            target_logits, draft_logits, g_mb_ws, k_drafts, tail_blks, vocab);
+            target_logits, draft_logits, ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
-            target_logits, draft_logits, params, g_mb_ws, out_tokens, out_count, k_drafts, tail_blks, vocab);
+            target_logits, draft_logits, params, ws, out_tokens, out_count, k_drafts, tail_blks, vocab);
         return static_cast<int>(cudaGetLastError());
     }
-    if (!g_dspark_reject_meta) {
-        cudaMalloc(&g_dspark_reject_meta, 11 * sizeof(DsDistMeta));
-    }
+    DsDistMeta* reject_meta = get_dspark_reject_meta();
     dspark_reject_prep_f32_kernel<<<2 * k_drafts + 1, SAMPLE_THREADS, 0, st>>>(
-        target_logits, draft_logits, params, g_dspark_reject_meta, k_drafts, vocab);
+        target_logits, draft_logits, params, reject_meta, k_drafts, vocab);
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
     dspark_reject_decide_f32_kernel<<<1, SAMPLE_THREADS, 0, st>>>(
-        target_logits, draft_logits, draft_ids, params, g_dspark_reject_meta,
+        target_logits, draft_logits, draft_ids, params, reject_meta,
         out_tokens, out_count, k_drafts, vocab);
     return static_cast<int>(cudaGetLastError());
 }
@@ -7615,9 +7631,9 @@ extern "C" int ds_dspark_stash_draft_meta(
     int dst_base,
     int k_drafts,
     ds_stream_t stream) {
-    ensure_mb_ws();
+    MbSampleWorkspace* ws = get_mb_ws();
     auto st = static_cast<cudaStream_t>(stream);
-    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, dst_base, 6, k_drafts);
+    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(ws, dst_base, 6, k_drafts);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -7635,24 +7651,24 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
     if (k_drafts < 1 || k_drafts > 5) return 1;
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        ensure_mb_ws();
-        int n_rows = k_drafts + 1; // target rows only; draft DsDistMeta reused from draft_meta_base!
-        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows)); // 4*40=160 CTAs at B=4!
+        MbSampleWorkspace* ws = get_mb_ws();
+        int n_rows = k_drafts + 1;
+        int n_blks = min(MB_MAX_BLKS, max(16, 160 / n_rows));
         dim3 g(n_blks, n_rows);
-        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, g_mb_ws, n_blks, vocab);
-        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
-        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, params + 1, 1, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
-        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws, -1);
-        mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(g_mb_ws, n_rows, draft_meta_base, k_drafts);
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, ws, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, ws, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, params + 1, 1, ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, n_rows, ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws, -1);
+        mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(ws, n_rows, draft_meta_base, k_drafts);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
-            target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, k_drafts, vocab);
+            target_logits, draft_logits, draft_ids, params, ws, out_tokens, out_count, k_drafts, vocab);
         int tail_blks = 160;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
-            target_logits, draft_logits, g_mb_ws, k_drafts, tail_blks, vocab);
+            target_logits, draft_logits, ws, k_drafts, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
-            target_logits, draft_logits, params, g_mb_ws, out_tokens, out_count, k_drafts, tail_blks, vocab);
+            target_logits, draft_logits, params, ws, out_tokens, out_count, k_drafts, tail_blks, vocab);
         return static_cast<int>(cudaGetLastError());
     }
     return ds_dspark_reject_sample_k_f32(
@@ -7715,23 +7731,23 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        ensure_mb_ws();
-        int n_rows = 6;  // target rows 0..5 only; draft rows 6..10 already in g_mb_ws->meta[6..10]!
-        int n_blks = 26; // 6 * 26 = 156 CTAs = 1 single wave on 160 SM103 SMs!
+        MbSampleWorkspace* ws = get_mb_ws();
+        int n_rows = 6;
+        int n_blks = 26;
         dim3 g(n_blks, n_rows);
-        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, g_mb_ws, n_blks, vocab);
-        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, g_mb_ws, n_blks);
-        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, params + 1, 1, g_mb_ws, n_blks, vocab);
-        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws);
-        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, g_mb_ws, n_blks, vocab);
-        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, g_mb_ws, -1);
+        mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, ws, n_blks, vocab);
+        mb_max_reduce_zero_kernel<<<n_rows, 256, 0, st>>>(params, 1, ws, n_blks);
+        mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, params + 1, 1, ws, n_blks, vocab);
+        mb_hist_find_bstar_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws);
+        mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, 6, ws, n_blks, vocab);
+        mb_subhist_finalize_kernel<<<n_rows, 256, 0, st>>>(params, params + 1, 1, ws, -1);
         mb_reject_decide_scalar_kernel<<<1, 32, 0, st>>>(
-            target_logits, draft_logits, draft_ids, params, g_mb_ws, out_tokens, out_count, 5, vocab);
+            target_logits, draft_logits, draft_ids, params, ws, out_tokens, out_count, 5, vocab);
         int tail_blks = 160;
         mb_reject_tail_sum_kernel<<<tail_blks, MB_THREADS, 0, st>>>(
-            target_logits, draft_logits, g_mb_ws, 5, tail_blks, vocab);
+            target_logits, draft_logits, ws, 5, tail_blks, vocab);
         mb_reject_tail_pick_kernel<<<1, MB_THREADS, 0, st>>>(
-            target_logits, draft_logits, params, g_mb_ws, out_tokens, out_count, 5, tail_blks, vocab);
+            target_logits, draft_logits, params, ws, out_tokens, out_count, 5, tail_blks, vocab);
         return static_cast<int>(cudaGetLastError());
     }
     return ds_dspark_reject_sample_k_f32(

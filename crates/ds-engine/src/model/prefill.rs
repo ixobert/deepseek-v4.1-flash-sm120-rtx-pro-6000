@@ -9,7 +9,7 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
     ptr_usize_mut, total_u64,
 };
 
-use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32};
+use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32, Arc, tp4};
 
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`512` with `PrefillScratch`, else `<= 16`).
@@ -201,6 +201,133 @@ impl Gb300ModelRunner {
         encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
+        if self.tp_followers.is_some() {
+            let k = tokens.len();
+            let pregathered: Option<Arc<[Vec<u16>; 2]>> =
+                if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+                    let mut hists = Vec::with_capacity(k);
+                    let mut cur_h = init_hist;
+                    for &tid in tokens {
+                        hists.push(cur_h);
+                        let cid = hasher.compress_id(tid);
+                        cur_h = [cur_h[1], cur_h[2], cid];
+                    }
+                    let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                    let mut v0 = vec![0u16; elems];
+                    let mut v1 = vec![0u16; elems];
+                    for (eng_idx, dst_vec) in [(&mut v0), (&mut v1)].into_iter().enumerate() {
+                        let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                        // SAFETY: `self.store` owns the immutable mmap backing these views.
+                        let (w_bytes, s_bytes) = unsafe {
+                            (
+                                std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                            )
+                        };
+                        // SAFETY: `u16` and `bf16` share identical size and alignment.
+                        let out_bf16: &mut [bf16] = unsafe {
+                            std::slice::from_raw_parts_mut(dst_vec.as_mut_ptr().cast::<bf16>(), elems)
+                        };
+                        hasher.hash_and_gather_dequant_bf16(
+                            eng_idx,
+                            tokens,
+                            &hists,
+                            w_bytes,
+                            s_bytes,
+                            out_bf16,
+                        )?;
+                    }
+                    Some(Arc::new([v0, v1]))
+                } else {
+                    None
+                };
+
+            let rng_snap = *rng_state;
+            let in_warmup = self.in_warmup;
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::ForwardRealPrefillLarge {
+                    seq_slot,
+                    start_pos,
+                    tokens: tokens.to_vec(),
+                    init_hist,
+                    temperature,
+                    top_p,
+                    is_final,
+                    prompt_len,
+                    shared_target,
+                    rng_state: rng_snap,
+                    in_warmup,
+                    pregathered_engram: pregathered.clone(),
+                })?;
+            }
+            let res = self.forward_real_prefill_large_impl(
+                seq_slot,
+                start_pos,
+                tokens,
+                None,
+                init_hist,
+                temperature,
+                top_p,
+                is_final,
+                prompt_len,
+                shared_target,
+                encoded_images,
+                rng_state,
+                pregathered.as_deref(),
+            );
+            if let Some(ref followers) = self.tp_followers {
+                let f_res = followers.wait_all();
+                res.and_then(|v| f_res.map(|()| v))
+            } else {
+                res
+            }
+        } else {
+            self.forward_real_prefill_large_impl(
+                seq_slot,
+                start_pos,
+                tokens,
+                next_tokens,
+                init_hist,
+                temperature,
+                top_p,
+                is_final,
+                prompt_len,
+                shared_target,
+                encoded_images,
+                rng_state,
+                None,
+            )
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the large-chunk prefill implementation threads slot, range, tokens, optional pregathered Engram, and sampling state"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear 40-layer prefill strip sequence with stream ordering invariants"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "flags select terminal/KV path variants"
+    )]
+    pub(super) fn forward_real_prefill_large_impl(
+        &mut self,
+        seq_slot: i32,
+        start_pos: usize,
+        tokens: &[u32],
+        next_tokens: Option<&[u32]>,
+        init_hist: [i64; 3],
+        temperature: f32,
+        top_p: f32,
+        is_final: bool,
+        prompt_len: usize,
+        shared_target: Option<usize>,
+        encoded_images: Option<&[crate::vision::EncodedImage]>,
+        rng_state: &mut u64,
+        pregathered_engram: Option<&[Vec<u16>; 2]>,
+    ) -> Result<(u32, [i64; 3])> {
         let k = tokens.len();
         ensure!(
             seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_batch,
@@ -353,6 +480,11 @@ impl Gb300ModelRunner {
                     pos_sl[i] = count_i32(start_pos + i);
                     slot_sl[i] = seq_slot;
                 }
+                if let Some(eng) = pregathered_engram {
+                    let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                    bank.engram_emb_uva[0].as_mut_slice()[..elems].copy_from_slice(&eng[0][..elems]);
+                    bank.engram_emb_uva[1].as_mut_slice()[..elems].copy_from_slice(&eng[1][..elems]);
+                }
             }
             let ptrs = [
                 prefill.input_banks[idx].engram_emb_uva[0].as_mut_slice().as_mut_ptr(),
@@ -381,7 +513,7 @@ impl Gb300ModelRunner {
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let engram_elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         let engram_dst_addrs = [ptr_usize(engram_dst_ptrs[0]), ptr_usize(engram_dst_ptrs[1])];
-        let cur_engram_done = !can_engram || engram_prefetched;
+        let cur_engram_done = !can_engram || engram_prefetched || pregathered_engram.is_some();
         let engram_ready = [
             std::sync::atomic::AtomicBool::new(cur_engram_done),
             std::sync::atomic::AtomicBool::new(cur_engram_done),
@@ -1191,8 +1323,9 @@ impl Gb300ModelRunner {
                     }
                 }
 
-                // 4. Tensor Core Sparse MLA + grouped_wo_a + wo_b + hc_attn_mixes on main_stream
-                //    (eliminates cross-stream sync overhead & L2 contention on 1024-tok strips!)
+                // 4. Tensor Core Sparse MLA + grouped_wo_a + wo_b + (TP AllReduce) + hc_attn_mixes
+                let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
+                let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1206,10 +1339,10 @@ impl Gb300ModelRunner {
                             rope_ptr,
                             pos_strip,
                             sm,
-                            count_i32(ds41::NUM_ATTENTION_HEADS),
+                            count_i32(local_heads),
                             count_i32(ds41::HEAD_DIM),
                             count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            count_i32(ds41::O_GROUPS),
+                            count_i32(local_o_groups),
                             count_i32(PREFILL_WIN_RING),
                             max_comp,
                             topk,
@@ -1227,9 +1360,9 @@ impl Gb300ModelRunner {
                             layer.wo_a.scale_swizzled.as_ptr(),
                             prefill.o_lora.as_ptr().cast_mut(),
                             sm,
-                            count_i32(ds41::O_GROUPS),
+                            count_i32(local_o_groups),
                             count_i32(ds41::O_LORA_RANK),
-                            count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
+                            count_i32(local_heads * ds41::HEAD_DIM / local_o_groups),
                             s,
                         )
                     },
@@ -1251,6 +1384,22 @@ impl Gb300ModelRunner {
                     },
                     "prefill_wo_b",
                 )?;
+                if self.tp.world_size > 1 {
+                    check_cuda(
+                        // SAFETY: `sub_out_s` holds `[sub_m, HIDDEN_SIZE]` BF16 partial attention output.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                count_i32(self.tp.rank),
+                                sub_out_s,
+                                std::ptr::null(),
+                                sub_out_s,
+                                sm * d,
+                                s,
+                            )
+                        },
+                        "prefill_tp_allreduce_attn",
+                    )?;
+                }
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1321,7 +1470,7 @@ impl Gb300ModelRunner {
                         ffi::ds_swiglu_stacked_mxfp8_aux(
                             prefill.ffn_gate.as_ptr(),
                             sm,
-                            count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                            count_i32(layer.shared_w2.k),
                             ds41::SWIGLU_LIMIT,
                             s,
                         )
@@ -1684,6 +1833,23 @@ impl Gb300ModelRunner {
                 }
             }
 
+            // Reduce partial shared_w2 + EP routed MoE FP32 sums across all TP/EP ranks!
+            if self.tp.world_size > 1 {
+                check_cuda(
+                    // SAFETY: `prefill.sub_out_f32` holds `[k, HIDDEN_SIZE]` FP32 local FFN sum.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_f32(
+                            count_i32(self.tp.rank),
+                            prefill.sub_out_f32.as_ptr(),
+                            prefill.sub_out_f32.as_ptr().cast_mut(),
+                            m * d,
+                            s,
+                        )
+                    },
+                    "prefill_tp_allreduce_ffn_f32",
+                )?;
+            }
+
             // Ensure aux_stream win_kv_commit + WindowBlock D2H finished before next layer reuses prefill_win_kv!
             self.ev_join_kv.wait_on(&self.stream)?;
 
@@ -1985,7 +2151,7 @@ impl Gb300ModelRunner {
             self.prefill_async_in_flight = false;
             let masked = self.logit_mask_rows > 0;
             self.logit_mask_rows = 0;
-            if self.head_weight.is_some() {
+            if self.head_weight.is_some() && self.tp.rank == 0 {
                 if masked {
                     let s = self.stream.raw();
                     let logits_ptr = self.scratch.logits.as_ptr().cast_mut();

@@ -1,7 +1,7 @@
 use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::{count_i32};
 
-use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_SNAPSHOT_BYTES, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32};
+use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_SNAPSHOT_BYTES, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4};
 
 impl Gb300ModelRunner {
     /// Reports whether this runner carries `DSpark-5` speculative-decoding weights.
@@ -200,7 +200,7 @@ impl Gb300ModelRunner {
         }
         self.flush_async_prefill()?;
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
-        if self.prefix_cache.iter().any(|s| s.prefix_tokens.as_slice() == prefix_tokens) {
+        if self.prefix_cache.iter().any(|(s, _)| s.prefix_tokens.as_slice() == prefix_tokens) {
             return Ok(());
         }
         // Ensure all asynchronously captured WindowBlocks and GPU ATS KV writes are visible to Grace CPU.
@@ -381,7 +381,7 @@ impl Gb300ModelRunner {
                 || self
                     .prefix_cache
                     .iter()
-                    .map(|sn| sn.approx_bytes)
+                    .map(|(sn, _)| sn.approx_bytes)
                     .sum::<usize>()
                     .saturating_add(approx_bytes)
                     > MAX_PREFIX_SNAPSHOT_BYTES)
@@ -390,28 +390,31 @@ impl Gb300ModelRunner {
                 .prefix_cache
                 .iter()
                 .enumerate()
-                .min_by_key(|(_, snap)| snap.last_used)
+                .min_by_key(|(_, (_, last_used))| *last_used)
             {
-                let evicted = self.prefix_cache.swap_remove(lru_idx);
-                if let Some(ref mut pool) = self.win_bounce {
-                    pool.recycle_blocks(evicted.window_blocks);
+                let (evicted, _) = self.prefix_cache.swap_remove(lru_idx);
+                if let (Some(pool), Ok(inner)) = (&mut self.win_bounce, Arc::try_unwrap(evicted)) {
+                    pool.recycle_blocks(inner.window_blocks);
                 }
             }
         }
         if approx_bytes <= MAX_PREFIX_SNAPSHOT_BYTES {
-            self.prefix_cache.push(PrefixSnapshot {
-                prefix_tokens: prefix_tokens.to_vec(),
-                engram_hist,
-                window_kv,
-                mtp_window_kv,
-                window_blocks,
-                compress_kv,
-                index_k,
-                comp_kv_state,
-                comp_sc_state,
-                approx_bytes,
-                last_used: self.prefix_cache_clock,
-            });
+            self.prefix_cache.push((
+                Arc::new(PrefixSnapshot {
+                    prefix_tokens: prefix_tokens.to_vec(),
+                    engram_hist,
+                    window_kv,
+                    mtp_window_kv,
+                    window_blocks,
+                    compress_kv,
+                    index_k,
+                    comp_kv_state,
+                    comp_sc_state,
+                    approx_bytes,
+                    last_used: self.prefix_cache_clock,
+                }),
+                self.prefix_cache_clock,
+            ));
         }
         Ok(())
     }
@@ -463,7 +466,7 @@ impl Gb300ModelRunner {
         let mut best_len = 0usize;
         let mut best_exact = false;
 
-        for (i, snap) in self.prefix_cache.iter().enumerate() {
+        for (i, (snap, _)) in self.prefix_cache.iter().enumerate() {
             let slen = snap.prefix_tokens.len();
             let lcp = snap
                 .prefix_tokens
@@ -507,19 +510,17 @@ impl Gb300ModelRunner {
 
         self.prefix_cache_clock += 1;
         let clock = self.prefix_cache_clock;
-        let n_layers = self.layers.len();
-        let max_b = self.scratch.max_batch;
-        let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
-        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
-        let s = self.stream.raw();
         let pad_cid = self
             .engram_hasher
             .as_ref()
             .map_or(2, |h| h.pad_compressed_id());
         let engram_hasher = self.engram_hasher.clone();
 
-        let snap = &mut self.prefix_cache[idx];
-        snap.last_used = clock;
+        let snap = {
+            let entry = &mut self.prefix_cache[idx];
+            entry.1 = clock;
+            Arc::clone(&entry.0)
+        };
         let slen = snap.prefix_tokens.len();
 
         let hist = if best_exact {
@@ -539,6 +540,43 @@ impl Gb300ModelRunner {
         let use_tail_ring = best_exact
             || best_len.saturating_sub(PREFIX_WIN_BLOCK)
                 >= slen.saturating_sub(WINDOW_RING_CAP);
+
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::RestorePrefixSnapshot {
+                seq_slot,
+                snap: Arc::clone(&snap),
+                best_len,
+                best_exact,
+                use_tail_ring,
+            })?;
+        }
+        let dspark_restored = self.restore_prefix_snapshot_apply(
+            seq_slot,
+            &snap,
+            best_len,
+            best_exact,
+            use_tail_ring,
+        )?;
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
+        }
+        Ok(Some((best_len, hist, dspark_restored)))
+    }
+
+    /// Apply a chosen `PrefixSnapshot` into `seq_slot` on this GPU rank.
+    pub(super) fn restore_prefix_snapshot_apply(
+        &mut self,
+        seq_slot: usize,
+        snap: &PrefixSnapshot,
+        best_len: usize,
+        best_exact: bool,
+        use_tail_ring: bool,
+    ) -> Result<bool> {
+        let n_layers = self.layers.len();
+        let max_b = self.scratch.max_batch;
+        let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+        let s = self.stream.raw();
         let mut dspark_restored = self.dspark.is_some();
         let win_total = n_layers * win_elems;
         let mtp_total = ds41::NUM_MTP_LAYERS * win_elems;
@@ -759,7 +797,7 @@ impl Gb300ModelRunner {
         }
 
         self.stream.sync()?;
-        Ok(Some((best_len, hist, dspark_restored)))
+        Ok(dspark_restored)
     }
 
     /// Fast boot warmup: capture ONLY the critical-path `B=1` + `DSpark` `draft`/`B=6` graphs
@@ -837,6 +875,17 @@ impl Gb300ModelRunner {
             }
         }
 
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::ZeroKvCaches)?;
+        }
+        self.zero_kv_caches_local()?;
+        if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn zero_kv_caches_local(&mut self) -> Result<()> {
         self.stream.sync()?;
         if let Some(ref mut ps) = self.prefill_scratch {
             for bank in &mut ps.input_banks {

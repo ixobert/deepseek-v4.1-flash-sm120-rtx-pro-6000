@@ -4,15 +4,430 @@
 //! PCIe Gen5 P2P AllReduce (`ds_p2p.cu`). All 4 GPUs execute identical CUDA graphs in lockstep and
 //! produce bit-identical post-AllReduce hidden states across ranks.
 
-use std::sync::{Arc, Barrier};
+use std::fmt;
+use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
 
 use anyhow::{Result, ensure};
-use ds_cuda::{CudaGraphExec, check_cuda, ffi};
+use ds_cuda::{UvaPinnedBuf, check_cuda, ffi};
 use ds_weights::SafetensorsStore;
 
-use super::{Gb300ModelRunner, TpConfig, ds41};
+use super::{Gb300ModelRunner, PrefixSnapshot, TpConfig, uva_store_release};
+
+/// Pinned host addresses on a follower rank (`1..world_size`) that rank 0 populates once per step
+/// after its single AVX-512 Engram gather, avoiding 4x duplicate NVMe/DDR5 Engram reads.
+#[derive(Clone, Copy)]
+pub(super) struct FollowerEngramSink {
+    pub emb_uva: [usize; 2],
+    pub ready_ptr: usize,
+}
+
+impl fmt::Debug for FollowerEngramSink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FollowerEngramSink")
+            .field("emb_uva", &self.emb_uva)
+            .field("ready_ptr", &self.ready_ptr)
+            .finish()
+    }
+}
+
+/// Commands dispatched from TP rank 0 to persistent follower worker threads (ranks `1..world_size`).
+pub(super) enum TpCmd {
+    ForwardStep {
+        token_ids: Vec<u32>,
+        pos_ids: Vec<i32>,
+    },
+    ForwardRealStep {
+        token_ids: Vec<u32>,
+        pos_ids: Vec<i32>,
+        seq_slots: Vec<i32>,
+        engram_histories: Vec<[i64; 3]>,
+        temperatures: Vec<f32>,
+        top_ps: Vec<f32>,
+        rng_states: Vec<u64>,
+    },
+    ForwardRealVerifyProbB6 {
+        token_ids: [u32; 6],
+        pos_ids: [i32; 6],
+        seq_slots: [i32; 6],
+        engram_histories: [[i64; 3]; 6],
+        temperature: f32,
+        top_p: f32,
+        rng_state: u64,
+    },
+    ForwardRealPrefillStep {
+        token_ids: Vec<u32>,
+        pos_ids: Vec<i32>,
+        seq_slots: Vec<i32>,
+        engram_histories: Vec<[i64; 3]>,
+    },
+    ForwardRealPrefillLarge {
+        seq_slot: i32,
+        start_pos: usize,
+        tokens: Vec<u32>,
+        init_hist: [i64; 3],
+        temperature: f32,
+        top_p: f32,
+        is_final: bool,
+        prompt_len: usize,
+        shared_target: Option<usize>,
+        rng_state: u64,
+        in_warmup: bool,
+        pregathered_engram: Option<Arc<[Vec<u16>; 2]>>,
+    },
+    FlushAsyncPrefill,
+    DsparkSeedKv {
+        seq_slot: i32,
+        start_pos: i32,
+        n_tokens: usize,
+    },
+    DsparkDraft5 {
+        seq_slot: i32,
+        start_pos: i32,
+        first_tok: u32,
+    },
+    DsparkDraftKProb {
+        seq_slot: i32,
+        start_pos: i32,
+        first_tok: u32,
+        temperature: f32,
+        top_p: f32,
+        rng_state: u64,
+        k_steps: usize,
+        stash_batch_idx: Option<usize>,
+    },
+    RestorePrefixSnapshot {
+        seq_slot: usize,
+        snap: Arc<PrefixSnapshot>,
+        best_len: usize,
+        best_exact: bool,
+        use_tail_ring: bool,
+    },
+    ZeroKvCaches,
+    Shutdown,
+}
+
+/// Persistent worker pool owning TP/EP follower ranks `1..world_size` on GPUs `1..world_size`.
+pub(super) struct TpFollowers {
+    txs: Vec<flume::Sender<TpCmd>>,
+    ack_rxs: Vec<flume::Receiver<Result<()>>>,
+    engram_sinks: Vec<FollowerEngramSink>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl fmt::Debug for TpFollowers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TpFollowers")
+            .field("n_followers", &self.txs.len())
+            .finish()
+    }
+}
+
+/// Handle to follower ranks currently loading their GPU shards in parallel with rank 0.
+pub(super) struct TpFollowersPending {
+    txs: Vec<flume::Sender<TpCmd>>,
+    ack_rxs: Vec<flume::Receiver<Result<()>>>,
+    init_rxs: Vec<flume::Receiver<Result<FollowerEngramSink>>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl TpFollowersPending {
+    /// Wait for all follower ranks to finish loading and return the active [`TpFollowers`] pool.
+    pub(super) fn finish(self) -> Result<TpFollowers> {
+        let mut engram_sinks = Vec::with_capacity(self.init_rxs.len());
+        for rx in self.init_rxs {
+            engram_sinks.push(rx.recv()??);
+        }
+        Ok(TpFollowers {
+            txs: self.txs,
+            ack_rxs: self.ack_rxs,
+            engram_sinks,
+            workers: self.workers,
+        })
+    }
+}
+
+impl TpFollowers {
+    /// Spawn follower threads for ranks `1..world_size` to load their GPU shards in parallel with rank 0.
+    pub(super) fn spawn_async(
+        world_size: usize,
+        store: Arc<SafetensorsStore>,
+        shared_embed: Arc<UvaPinnedBuf<u16>>,
+        max_batch: usize,
+    ) -> Result<TpFollowersPending> {
+        ensure!(world_size > 1, "TpFollowers requires world_size > 1");
+        let n_followers = world_size - 1;
+        let mut txs = Vec::with_capacity(n_followers);
+        let mut ack_rxs = Vec::with_capacity(n_followers);
+        let mut init_rxs = Vec::with_capacity(n_followers);
+        let mut workers = Vec::with_capacity(n_followers);
+
+        for rank in 1..world_size {
+            let (cmd_tx, cmd_rx) = flume::bounded::<TpCmd>(2);
+            let (ack_tx, ack_rx) = flume::bounded::<Result<()>>(2);
+            let (init_tx, init_rx) = flume::bounded::<Result<FollowerEngramSink>>(1);
+            let st = Arc::clone(&store);
+            let emb = Arc::clone(&shared_embed);
+            let handle = thread::Builder::new()
+                .name(format!("ds-tp-rank-{rank}"))
+                .spawn(move || {
+                    let tp = TpConfig {
+                        rank,
+                        world_size,
+                        device_id: i32::try_from(rank).expect("rank fits i32"),
+                    };
+                    let mut runner = match Gb300ModelRunner::load_full_rank_shard(
+                        &st,
+                        Some(Arc::clone(&st)),
+                        None,
+                        Some(emb),
+                        max_batch,
+                        tp,
+                        true,
+                        &mut |_| {},
+                    ) {
+                        Ok(r) => {
+                            let sink = FollowerEngramSink {
+                                emb_uva: [
+                                    r.scratch.engram_emb_uva[0].as_ptr() as usize,
+                                    r.scratch.engram_emb_uva[1].as_ptr() as usize,
+                                ],
+                                ready_ptr: r.scratch.d_engram_ready.as_ptr() as usize,
+                            };
+                            let _ = init_tx.send(Ok(sink));
+                            r
+                        }
+                        Err(e) => {
+                            let _ = init_tx.send(Err(e));
+                            return;
+                        }
+                    };
+
+                    while let Ok(cmd) = cmd_rx.recv() {
+                        let res = match cmd {
+                            TpCmd::Shutdown => break,
+                            TpCmd::ForwardStep { token_ids, pos_ids } => {
+                                runner.forward_step(&token_ids, &pos_ids).map(|_| ())
+                            }
+                            TpCmd::ForwardRealStep {
+                                token_ids,
+                                pos_ids,
+                                seq_slots,
+                                engram_histories,
+                                temperatures,
+                                top_ps,
+                                mut rng_states,
+                            } => runner
+                                .forward_real_step_per_seq_rng(
+                                    &token_ids,
+                                    &pos_ids,
+                                    &seq_slots,
+                                    &engram_histories,
+                                    &temperatures,
+                                    &top_ps,
+                                    &mut rng_states,
+                                )
+                                .map(|_| ()),
+                            TpCmd::ForwardRealVerifyProbB6 {
+                                token_ids,
+                                pos_ids,
+                                seq_slots,
+                                engram_histories,
+                                temperature,
+                                top_p,
+                                mut rng_state,
+                            } => runner
+                                .forward_real_verify_prob_b6(
+                                    &token_ids,
+                                    &pos_ids,
+                                    &seq_slots,
+                                    &engram_histories,
+                                    temperature,
+                                    top_p,
+                                    &mut rng_state,
+                                )
+                                .map(|_| ()),
+                            TpCmd::ForwardRealPrefillStep {
+                                token_ids,
+                                pos_ids,
+                                seq_slots,
+                                engram_histories,
+                            } => runner.forward_real_prefill_step(
+                                &token_ids,
+                                &pos_ids,
+                                &seq_slots,
+                                &engram_histories,
+                            ),
+                            TpCmd::ForwardRealPrefillLarge {
+                                seq_slot,
+                                start_pos,
+                                tokens,
+                                init_hist,
+                                temperature,
+                                top_p,
+                                is_final,
+                                prompt_len,
+                                shared_target,
+                                mut rng_state,
+                                in_warmup,
+                                pregathered_engram,
+                            } => {
+                                runner.in_warmup = in_warmup;
+                                let r = runner
+                                    .forward_real_prefill_large_impl(
+                                        seq_slot,
+                                        start_pos,
+                                        &tokens,
+                                        None,
+                                        init_hist,
+                                        temperature,
+                                        top_p,
+                                        is_final,
+                                        prompt_len,
+                                        shared_target,
+                                        None,
+                                        &mut rng_state,
+                                        pregathered_engram.as_deref(),
+                                    )
+                                    .map(|_| ());
+                                runner.in_warmup = false;
+                                r
+                            }
+                            TpCmd::FlushAsyncPrefill => runner.flush_async_prefill(),
+                            TpCmd::DsparkSeedKv {
+                                seq_slot,
+                                start_pos,
+                                n_tokens,
+                            } => runner.dspark_seed_kv(seq_slot, start_pos, n_tokens),
+                            TpCmd::DsparkDraft5 {
+                                seq_slot,
+                                start_pos,
+                                first_tok,
+                            } => runner.dspark_draft_5(seq_slot, start_pos, first_tok).map(|_| ()),
+                            TpCmd::DsparkDraftKProb {
+                                seq_slot,
+                                start_pos,
+                                first_tok,
+                                temperature,
+                                top_p,
+                                mut rng_state,
+                                k_steps,
+                                stash_batch_idx,
+                            } => runner
+                                .dspark_draft_k_prob(
+                                    seq_slot,
+                                    start_pos,
+                                    first_tok,
+                                    temperature,
+                                    top_p,
+                                    &mut rng_state,
+                                    k_steps,
+                                    stash_batch_idx,
+                                )
+                                .map(|_| ()),
+                            TpCmd::RestorePrefixSnapshot {
+                                seq_slot,
+                                snap,
+                                best_len,
+                                best_exact,
+                                use_tail_ring,
+                            } => runner
+                                .restore_prefix_snapshot_apply(
+                                    seq_slot,
+                                    &snap,
+                                    best_len,
+                                    best_exact,
+                                    use_tail_ring,
+                                )
+                                .map(|_| ()),
+                            TpCmd::ZeroKvCaches => runner.zero_kv_caches_local(),
+                        };
+                        let _ = ack_tx.send(res);
+                    }
+                })?;
+            txs.push(cmd_tx);
+            ack_rxs.push(ack_rx);
+            init_rxs.push(init_rx);
+            workers.push(handle);
+        }
+
+        Ok(TpFollowersPending {
+            txs,
+            ack_rxs,
+            init_rxs,
+            workers,
+        })
+    }
+
+    /// Dispatch a command to all follower threads without waiting for completion yet.
+    pub(super) fn send_all<F: Fn() -> TpCmd>(&self, make_cmd: F) -> Result<()> {
+        for tx in &self.txs {
+            tx.send(make_cmd())
+                .map_err(|_| anyhow::anyhow!("TP follower worker exited unexpectedly"))?;
+        }
+        Ok(())
+    }
+
+    /// Wait for all follower threads to finish the most recently dispatched command.
+    pub(super) fn wait_all(&self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        for rx in &self.ack_rxs {
+            match rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                Ok(Err(_)) => {}
+                Err(_) if first_err.is_none() => {
+                    first_err = Some(anyhow::anyhow!("TP follower ack channel closed"));
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Copy rank 0's freshly gathered Engram slice (`eng_idx` in 0..2) into all followers'
+    /// pinned `engram_emb_uva[eng_idx]` and release-store `epoch` into their `d_engram_ready[eng_idx]`.
+    pub(super) fn publish_engram(&self, eng_idx: usize, src: &[u16], epoch: u32) {
+        let n = src.len();
+        for sink in &self.engram_sinks {
+            // SAFETY: each follower's `engram_emb_uva[eng_idx]` and `d_engram_ready` live for the
+            // entire lifetime of `TpFollowers`, and followers wait on `d_engram_ready[eng_idx] >= epoch`
+            // before reading `engram_emb_uva[eng_idx]`.
+            unsafe {
+                let dst = sink.emb_uva[eng_idx] as *mut u16;
+                std::ptr::copy_nonoverlapping(src.as_ptr(), dst, n);
+                let rp = (sink.ready_ptr as *mut u32).add(eng_idx);
+                uva_store_release(rp, epoch);
+            }
+        }
+    }
+
+    /// Release-store `epoch` into all followers' `d_engram_ready[eng_idx]` (used on error unblock
+    /// or when Engram tables are absent).
+    pub(super) fn signal_engram_ready(&self, eng_idx: usize, epoch: u32) {
+        for sink in &self.engram_sinks {
+            // SAFETY: `d_engram_ready` is a live 2-element pinned host array owned by the follower.
+            unsafe {
+                let rp = (sink.ready_ptr as *mut u32).add(eng_idx);
+                uva_store_release(rp, epoch);
+            }
+        }
+    }
+}
+
+impl Drop for TpFollowers {
+    fn drop(&mut self) {
+        for tx in &self.txs {
+            let _ = tx.send(TpCmd::Shutdown);
+        }
+        for w in self.workers.drain(..) {
+            let _ = w.join();
+        }
+    }
+}
 
 /// Per-batch measurement returned by the 4-GPU TP=4 Layer-0 CUDA-Graph probe.
 #[derive(Debug, Clone, Copy)]
@@ -51,8 +466,12 @@ pub fn init_p2p_world(world_size: usize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::ds41;
+    use ds_cuda::CudaGraphExec;
     use half::bf16;
     use std::path::Path;
+    use std::sync::Barrier;
+    use std::time::Instant;
 
     /// End-to-end live 4-GPU TP=4+EP=4 vs 1-GPU TP=1 numerical parity & CUDA-Graph speed test
     /// on real `DeepSeek-V4.1-Flash-1214` Layer-0 weights (16 real experts, 0% UVA misses).
