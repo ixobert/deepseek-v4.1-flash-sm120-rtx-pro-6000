@@ -690,8 +690,9 @@ impl EngineHandle {
                                     } else {
                                         None
                                     };
-                                    if let Ok(Some((restored_len, hist, dspark_restored))) =
-                                        r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
+                                    if seq.req.images.is_empty()
+                                        && let Ok(Some((restored_len, hist, dspark_restored))) =
+                                            r.restore_prefix_snapshot(seq.seq_slot, &seq.req.prompt_tokens)
                                     {
                                         seq.prefill_idx = restored_len;
                                         seq.pos = restored_len;
@@ -895,7 +896,10 @@ impl EngineHandle {
                                                 capture_mtp,
                                             );
                                         }
-                                        if target == Some(new_pos) && new_pos >= 64 {
+                                        if target == Some(new_pos)
+                                            && new_pos >= 64
+                                            && active[p_idx].req.images.is_empty()
+                                        {
                                             let snap_len = new_pos;
                                             let save_mtp = slot_dspark_synced[slot_u]
                                                 || active[p_idx].cached_tokens == 0
@@ -940,7 +944,8 @@ impl EngineHandle {
                                                 if j == p_idx {
                                                     continue;
                                                 }
-                                                let can_upgrade = active[j].prefill_idx < snap_len
+                                                let can_upgrade = active[j].req.images.is_empty()
+                                                    && active[j].prefill_idx < snap_len
                                                     && active[j].req.prompt_tokens.len() > snap_len
                                                     && active[j].req.prompt_tokens[..snap_len]
                                                         == active[p_idx].req.prompt_tokens[..snap_len];

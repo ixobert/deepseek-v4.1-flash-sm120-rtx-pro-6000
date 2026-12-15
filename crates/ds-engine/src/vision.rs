@@ -82,11 +82,11 @@ pub struct VisionState {
     /// Aligner stage-2 bias `[5120]` BF16.
     aligner_w2_b: UvaPinnedBuf<u16>,
     /// `[5120]` BF16 embedding written at an image's first span token.
-    pub image_start: UvaPinnedBuf<u16>,
+    pub image_start: Arc<UvaPinnedBuf<u16>>,
     /// `[5120]` BF16 embedding written at an image's last span token.
-    pub image_end: UvaPinnedBuf<u16>,
+    pub image_end: Arc<UvaPinnedBuf<u16>>,
     /// `[5120]` BF16 embedding written at each image newline row.
-    pub image_newline: UvaPinnedBuf<u16>,
+    pub image_newline: Arc<UvaPinnedBuf<u16>>,
     /// Reusable bump arena for the transient `ViT` and Aligner buffers (Grace UVA, 0 HBM).
     arena: parking_lot::Mutex<VisionScratchArena>,
     /// Bounded 16-entry LRU cache of encoded image embeddings in Grace UVA (0ms hit on multi-turn!).
@@ -113,6 +113,12 @@ pub struct EncodedImageData {
     pub types_uva: UvaPinnedBuf<u8>,
     /// Per-span-token source row `[span_len]` into `aligner_uva`.
     pub img_idxs_uva: UvaPinnedBuf<i32>,
+    /// Shared `[5120]` BF16 image_start delimiter (portable pinned UVA, usable on all TP ranks).
+    pub image_start: Arc<UvaPinnedBuf<u16>>,
+    /// Shared `[5120]` BF16 image_end delimiter (portable pinned UVA, usable on all TP ranks).
+    pub image_end: Arc<UvaPinnedBuf<u16>>,
+    /// Shared `[5120]` BF16 image_newline delimiter (portable pinned UVA, usable on all TP ranks).
+    pub image_newline: Arc<UvaPinnedBuf<u16>>,
 }
 
 /// Positioned reference to an encoded image ready for Layer-0 `h_hc` injection during prefill.
@@ -181,9 +187,9 @@ impl VisionState {
         let aligner_w1_b = load_bf16_uva(store, "aligner.w1.bias")?;
         let aligner_w2_w = load_bf16_uva(store, "aligner.w2.weight")?;
         let aligner_w2_b = load_bf16_uva(store, "aligner.w2.bias")?;
-        let image_start = load_bf16_uva(store, "image_start")?;
-        let image_end = load_bf16_uva(store, "image_end")?;
-        let image_newline = load_bf16_uva(store, "image_newline")?;
+        let image_start = Arc::new(load_bf16_uva(store, "image_start")?);
+        let image_end = Arc::new(load_bf16_uva(store, "image_end")?);
+        let image_newline = Arc::new(load_bf16_uva(store, "image_newline")?);
 
         Ok(Some(Self {
             patch_w,
@@ -658,6 +664,9 @@ impl VisionState {
             aligner_uva,
             types_uva,
             img_idxs_uva,
+            image_start: Arc::clone(&self.image_start),
+            image_end: Arc::clone(&self.image_end),
+            image_newline: Arc::clone(&self.image_newline),
         });
         {
             let mut cache = self.cache.lock();
@@ -692,48 +701,69 @@ impl VisionState {
         h_hc: *mut u16,
         stream: &CudaStream,
     ) -> Result<()> {
-        let chunk_end = chunk_start + chunk_len;
-        for img in images {
-            let img_end = img.start + img.data.span_len;
-            let ov_start = chunk_start.max(img.start);
-            let ov_end = chunk_end.min(img_end);
-            if ov_start >= ov_end {
-                continue;
-            }
-            let local_off = ov_start - img.start;
-            let chunk_off = ov_start - chunk_start;
-            let len = ov_end - ov_start;
-            // SAFETY: `local_off < img.data.span_len`, so the offset stays inside `types_uva`'s own
-            // `[span_len]` allocation.
-            let types_ptr = unsafe { img.data.types_uva.as_ptr().add(local_off) };
-            // SAFETY: the same bound holds for the parallel `img_idxs_uva` `[span_len]` allocation.
-            let idxs_ptr = unsafe { img.data.img_idxs_uva.as_ptr().add(local_off) };
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_inject_hc_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, `h_hc`
-                // is the caller's live strip buffer, and the launch on the stream orders it before
-                // any reader of `h_hc`.
-                unsafe {
-                    ffi::ds_vision_inject_hc_bf16(
-                        h_hc,
-                        img.data.aligner_uva.as_ptr(),
-                        self.image_start.as_ptr(),
-                        self.image_end.as_ptr(),
-                        self.image_newline.as_ptr(),
-                        types_ptr,
-                        idxs_ptr,
-                        count_i32(chunk_off),
-                        count_i32(len),
-                        count_i32(ds41::HIDDEN_SIZE),
-                        count_i32(ds41::HC_MULT),
-                        stream.raw(),
-                    )
-                },
-                "vision_inject_hc",
-            )?;
-        }
-        Ok(())
+        // SAFETY: forwarded from caller's contract on `h_hc` and `stream`.
+        unsafe { inject_images_into_chunk(images, chunk_start, chunk_len, h_hc, stream) }
     }
+}
+
+/// Rank-independent Layer-0 `h_hc` vision span injection using portable pinned UVA buffers.
+///
+/// Safe to invoke on every TP rank (even follower ranks where `VisionState` is not loaded).
+///
+/// # Errors
+///
+/// Returns the CUDA launch error of the span-injection kernel.
+///
+/// # Safety
+///
+/// `h_hc` must point at the current prefill strip's `h_hc` HBM buffer for `chunk_len` rows of
+/// `HC_MULT * HIDDEN_SIZE` BF16, live and GPU-first-touched for the whole strip.
+pub unsafe fn inject_images_into_chunk(
+    images: &[EncodedImage],
+    chunk_start: usize,
+    chunk_len: usize,
+    h_hc: *mut u16,
+    stream: &CudaStream,
+) -> Result<()> {
+    let chunk_end = chunk_start + chunk_len;
+    for img in images {
+        let img_end = img.start + img.data.span_len;
+        let ov_start = chunk_start.max(img.start);
+        let ov_end = chunk_end.min(img_end);
+        if ov_start >= ov_end {
+            continue;
+        }
+        let local_off = ov_start - img.start;
+        let chunk_off = ov_start - chunk_start;
+        let len = ov_end - ov_start;
+        // SAFETY: `local_off < img.data.span_len`, so the offset stays inside `types_uva`'s own
+        // `[span_len]` allocation.
+        let types_ptr = unsafe { img.data.types_uva.as_ptr().add(local_off) };
+        // SAFETY: the same bound holds for the parallel `img_idxs_uva` `[span_len]` allocation.
+        let idxs_ptr = unsafe { img.data.img_idxs_uva.as_ptr().add(local_off) };
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_inject_hc_bf16` takes lives in portable pinned
+            // UVA memory owned by `img.data` for the duration of the stream-ordered launch.
+            unsafe {
+                ffi::ds_vision_inject_hc_bf16(
+                    h_hc,
+                    img.data.aligner_uva.as_ptr(),
+                    img.data.image_start.as_ptr(),
+                    img.data.image_end.as_ptr(),
+                    img.data.image_newline.as_ptr(),
+                    types_ptr,
+                    idxs_ptr,
+                    count_i32(chunk_off),
+                    count_i32(len),
+                    count_i32(ds41::HIDDEN_SIZE),
+                    count_i32(ds41::HC_MULT),
+                    stream.raw(),
+                )
+            },
+            "vision_inject_hc",
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

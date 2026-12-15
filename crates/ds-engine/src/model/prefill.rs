@@ -262,6 +262,7 @@ impl Gb300ModelRunner {
                     rng_state: rng_snap,
                     in_warmup,
                     pregathered_engram: pregathered.clone(),
+                    encoded_images: encoded_images.map(<[crate::vision::EncodedImage]>::to_vec),
                 })?;
             }
             let res = self.forward_real_prefill_large_impl(
@@ -731,10 +732,18 @@ impl Gb300ModelRunner {
                         "prefill_embed_expand_hc",
                     )?;
                 }
-                if let (Some(vis), Some(imgs)) = (self.vision.as_ref(), encoded_images) {
+                if let Some(imgs) = encoded_images {
                     // SAFETY: `h_a` is this strip's GPU-first-touched `h_hc` HBM buffer, live for
                     // the whole strip and only read after the stream-ordered kernels finish.
-                    unsafe { vis.inject_into_chunk(imgs, start_pos, k, h_a, &self.stream)? };
+                    unsafe {
+                        crate::vision::inject_images_into_chunk(
+                            imgs,
+                            start_pos,
+                            k,
+                            h_a,
+                            &self.stream,
+                        )?;
+                    }
                 }
             }
 

@@ -74,6 +74,7 @@ pub(super) enum TpCmd {
         rng_state: u64,
         in_warmup: bool,
         pregathered_engram: Option<Arc<[Vec<u16>; 2]>>,
+        encoded_images: Option<Vec<crate::vision::EncodedImage>>,
     },
     FlushAsyncPrefill,
     DsparkSeedKv {
@@ -278,6 +279,7 @@ impl TpFollowers {
                                 mut rng_state,
                                 in_warmup,
                                 pregathered_engram,
+                                encoded_images,
                             } => {
                                 runner.in_warmup = in_warmup;
                                 let r = runner
@@ -292,7 +294,7 @@ impl TpFollowers {
                                         is_final,
                                         prompt_len,
                                         shared_target,
-                                        None,
+                                        encoded_images.as_deref(),
                                         &mut rng_state,
                                         pregathered_engram.as_deref(),
                                     )
