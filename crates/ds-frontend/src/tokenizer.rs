@@ -77,8 +77,7 @@ impl DeepSeekTokenizer {
     pub fn incremental_decoder(&self) -> IncrementalDecoder {
         IncrementalDecoder {
             tokenizer: self.clone(),
-            tokens: Vec::with_capacity(256),
-            emitted_bytes: 0,
+            tokens: Vec::with_capacity(MAX_PENDING_TOKENS),
         }
     }
 }
@@ -108,56 +107,167 @@ impl SpecialTok {
     }
 }
 
-/// UTF-8 safe incremental token-by-token decoder preserving `DeepSeek` special markers
+/// Maximum number of pending tokens held back while waiting for a split multi-byte UTF-8
+/// sequence to complete. A valid UTF-8 scalar is at most 4 bytes (<= 4 single-byte tokens),
+/// so bounding holdback at 8 guarantees strictly O(1) time/memory per token even on long
+/// 131K-token generations or invalid UTF-8 byte streams.
+const MAX_PENDING_TOKENS: usize = 8;
+/// Maximum trailing tokens that could form the incomplete lead bytes of a valid 4-byte UTF-8 char.
+const UTF8_MAX_LEAD_TOKENS: usize = 3;
+
+/// UTF-8 safe `O(1)` incremental token-by-token decoder preserving `DeepSeek` special markers
 /// (`<think>`, `</think>`, `｜DSML｜`) so the streaming parser sees exact boundaries.
 pub struct IncrementalDecoder {
     tokenizer: DeepSeekTokenizer,
     tokens: Vec<u32>,
-    emitted_bytes: usize,
 }
 
 impl std::fmt::Debug for IncrementalDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IncrementalDecoder")
-            .field("tokens", &self.tokens.len())
-            .field("emitted_bytes", &self.emitted_bytes)
+            .field("pending_tokens", &self.tokens.len())
             .finish_non_exhaustive()
     }
 }
 
 impl IncrementalDecoder {
-    /// Push token.
+    /// Push one token and emit any complete UTF-8 delta in `O(1)` time.
+    ///
+    /// DeepSeek's `ByteLevel` decoder is stateless across complete UTF-8 character boundaries,
+    /// so clearing the pending token buffer after every emitted boundary avoids `O(N^2)`
+    /// re-decoding on long (65K–131K token) completions that would otherwise stall the Monoio
+    /// worker event loop.
     pub fn push_token(&mut self, token_id: u32) -> String {
         self.tokens.push(token_id);
         let decoded = self
             .tokenizer
             .decode_all(&self.tokens, SpecialTok::Keep)
             .unwrap_or_default();
-        if decoded.len() <= self.emitted_bytes {
+        if decoded.is_empty() {
+            if self.tokens.len() == 1 {
+                self.tokens.clear();
+            }
             return String::new();
         }
-        let delta = &decoded[self.emitted_bytes..];
         // Hold back trailing replacement char while a multi-byte UTF-8 sequence is incomplete.
-        if delta.ends_with('\u{FFFD}') {
+        if decoded.ends_with('\u{FFFD}') {
+            if self.tokens.len() >= MAX_PENDING_TOKENS {
+                let flush_n = self.tokens.len() - UTF8_MAX_LEAD_TOKENS;
+                let prefix = self
+                    .tokenizer
+                    .decode_all(&self.tokens[..flush_n], SpecialTok::Keep)
+                    .unwrap_or_default();
+                self.tokens.drain(..flush_n);
+                return prefix;
+            }
             return String::new();
         }
-        let out = delta.to_string();
-        self.emitted_bytes = decoded.len();
-        out
+        self.tokens.clear();
+        decoded
     }
 
-    /// Flush.
+    /// Flush any trailing incomplete UTF-8 tokens at end-of-stream.
     pub fn flush(&mut self) -> String {
+        if self.tokens.is_empty() {
+            return String::new();
+        }
         let decoded = self
             .tokenizer
             .decode_all(&self.tokens, SpecialTok::Keep)
             .unwrap_or_default();
-        if decoded.len() > self.emitted_bytes {
-            let out = decoded[self.emitted_bytes..].to_string();
-            self.emitted_bytes = decoded.len();
-            out
-        } else {
-            String::new()
+        self.tokens.clear();
+        decoded
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal ByteLevel BPE tokenizer covering ASCII, split 4-byte UTF-8 emoji bytes
+    /// (`😀` = F0 9F 98 80 -> ByteLevel chars `ð`, `Ł`, `ĺ`, `Ģ`), invalid UTF-8 byte (`FF` -> `ÿ`),
+    /// and `<think>`/`</think>` special tokens.
+    fn test_bytelevel_tokenizer() -> DeepSeekTokenizer {
+        let json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [
+                {"id": 10, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 11, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE",
+                "vocab": {
+                    "hello": 0,
+                    "Ġworld": 1,
+                    "ð": 2,
+                    "Ł": 3,
+                    "ĺ": 4,
+                    "Ģ": 5,
+                    "ÿ": 6
+                },
+                "merges": []
+            }
+        }"#;
+        DeepSeekTokenizer::from_json_str(json).expect("valid test bytelevel tokenizer json")
+    }
+
+    #[test]
+    fn incremental_decoder_handles_split_utf8_specials_and_invalid_byte_floods() {
+        let tok = test_bytelevel_tokenizer();
+        // <think> hello world 😀 </think> + 20 invalid 0xFF bytes + hello
+        let mut ids = vec![10u32, 0, 1, 2, 3, 4, 5, 11];
+        ids.extend(std::iter::repeat_n(6u32, 20));
+        ids.push(0);
+
+        let full = tok
+            .decode_all(&ids, SpecialTok::Keep)
+            .expect("decode_all must succeed");
+        let mut dec = tok.incremental_decoder();
+        let mut out = String::new();
+        for &id in &ids {
+            out.push_str(&dec.push_token(id));
+            assert!(
+                dec.tokens.len() < MAX_PENDING_TOKENS,
+                "pending token holdback must stay strictly bounded (< {MAX_PENDING_TOKENS})"
+            );
         }
+        out.push_str(&dec.flush());
+        assert_eq!(
+            out, full,
+            "O(1) incremental decoder must match decode_all bit-for-bit"
+        );
+        assert!(
+            out.contains("😀"),
+            "split 4-byte UTF-8 emoji must reassemble cleanly"
+        );
+    }
+
+    #[test]
+    fn incremental_decoder_scales_linearly_to_50k_tokens() {
+        let tok = test_bytelevel_tokenizer();
+        let mut dec = tok.incremental_decoder();
+        let t0 = std::time::Instant::now();
+        let mut total_bytes = 0usize;
+        for i in 0..50_000usize {
+            let tid = if i % 2 == 0 { 0u32 } else { 1u32 };
+            total_bytes += dec.push_token(tid).len();
+        }
+        total_bytes += dec.flush().len();
+        let elapsed = t0.elapsed();
+        assert_eq!(
+            total_bytes,
+            25_000 * 5 + 25_000 * 6,
+            "all 50K tokens must decode without loss"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "50K incremental decodes must stay O(N), took {elapsed:?}"
+        );
     }
 }
