@@ -25,27 +25,32 @@ Strict invariant: **100% lossless predictions** (`factual=Canberra`, `math=432`,
 
 All runs pass `greedy_factual` (`Canberra`), `python_exec`, `prefix_cache`, `python == python_repeat` (790/790), and `4K`/`64K`/`128K`/`256K` needle retrieval.
 
-| Suite | `Pre-EXP #8 mmap` | `EXP #8c` (`60e620d`) | **`EXP #9` GDDR7 Engram (`95172b8`)** | `EXP #9` vs `#8c` |
-|---|---:|---:|---:|---:|
-| `prefix_cache` warm TTFT (6K) | `153.6 ms` | `59.0 ms` | **`62.4 ms`** | parity |
-| `c1_6k` (`C=1`, 6K) | `188.8 tok/s` (234ms) | `221.8 tok/s` (`57.1 ms`) | **`234.6 tok/s` (`55.6 ms`)** | **+5.8% / -2.6% TTFT** |
-| `c8_6k` (`C=8`, 6K) | `302.0 tok/s` (p95 3.19s) | `433.7 tok/s` (p95 `1.21s`) | **`461.7 tok/s` (p95 `0.95s`)** | **+6.5% / -21.5% TTFT** |
-| `c16_6k` (`C=16`, 6K) | `490.3 tok/s` (p95 3.64s) | `608.3 tok/s` (p95 `1.75s`) | **`616.7 tok/s` (p95 `1.55s`)** | **+1.4% / -11.7% TTFT** |
-| `c32_6k` (`C=32`, 6K) | `530.9 tok/s` (p95 8.46s) | `698.2 tok/s` (p95 `4.01s`) | **`746.7 tok/s` (p95 `3.47s`)** | **+6.9% / -13.5% TTFT** |
-| `c64_6k` (`C=64`, 6K) | `681.0 tok/s` (p95 16.28s) | `911.4 tok/s` (p95 `7.89s`) | **`913.6 tok/s` (p95 `7.93s`)** | **+0.2%** |
-| `NEEDLE CTX64K` cold prefill | `2,007 tok/s` (`31.9s`) | `6,130 tok/s` (`10.45s`) | **`6,552 tok/s` (`9.78s`)** | **+6.9%** |
-| `c8_64k` (`C=8`, 64K) | `157.3 tok/s` (28.1/str) | `381.8 tok/s` (`66.9`/str) | **`390.2 tok/s` (`68.7`/str)** | **+2.2%** |
-| `NEEDLE CTX128K` cold prefill | `958 tok/s` (`134.8s`) | `7,237 tok/s` (`17.83s`) | **`8,374 tok/s` (`15.41s`)** | **+15.7%** |
-| `c8_128k` (`C=8`, 128K) | `84.2 tok/s` (15.5/str) | `331.3 tok/s` (`67.4`/str) | **`326.8 tok/s` (`65.6`/str)** | parity |
-| `NEEDLE CTX256K` cold prefill | `664 tok/s` (`385.6s`) | `7,557 tok/s` (`33.87s`) | **`8,520 tok/s` (`30.04s`)** | **+12.7%** |
-| `c4_256k` (`C=4`, 256K) | `35.9 tok/s` (16.3/str) | `233.1 tok/s` (`104.0`/str) | **`242.6 tok/s` (`111.4`/str)** | **+4.1% (+7.1%/str)** |
+| Suite | Vanilla vLLM LIL (`release-10152026`) | `Pre-EXP #8 mmap` | `EXP #8c` (`60e620d`) | **`EXP #9` GDDR7 Engram (`95172b8`)** | `EXP #9` vs Vanilla vLLM |
+|---|---:|---:|---:|---:|---:|
+| `prefix_cache` warm TTFT (6K) | `263.2 ms` | `153.6 ms` | `59.0 ms` | **`62.4 ms`** | **4.2× lower** |
+| `c1_6k` (`C=1`, 6K) | `152.1 tok/s` (p95 `260ms`) | `188.8 tok/s` (234ms) | `221.8 tok/s` (`57.1 ms`) | **`234.6 tok/s` (`55.6 ms`)** | **+54.2% / 4.3× lower TTFT** |
+| `c8_6k` (`C=8`, 6K) | **`534.6 tok/s`** (p95 `613ms`) | `302.0 tok/s` (p95 3.19s) | `433.7 tok/s` (p95 `1.21s`) | `461.7 tok/s` (p95 `0.95s`) | `-13.6%` *(+6.5% vs #8c)* |
+| `c16_6k` (`C=16`, 6K) | **`821.7 tok/s`** (p95 `1.45s`) | `490.3 tok/s` (p95 3.64s) | `608.3 tok/s` (p95 `1.75s`) | `616.7 tok/s` (p95 `1.55s`) | `-24.9%` *(TTFT parity)* |
+| `c32_6k` (`C=32`, 6K) | **`1,151.3 tok/s`** (p95 `2.23s`) | `530.9 tok/s` (p95 8.46s) | `698.2 tok/s` (p95 `4.01s`) | `746.7 tok/s` (p95 `3.47s`) | `-35.1%` *(+6.9% vs #8c)* |
+| `c64_6k` (`C=64`, 6K) | **`1,183.6 tok/s`** (p95 `8.54s`) | `681.0 tok/s` (p95 16.28s) | `911.4 tok/s` (p95 `7.89s`) | `913.6 tok/s` (p95 **`7.93s`**) | `-22.8%` / **`-7.2%` TTFT** |
+| `NEEDLE CTX64K` cold prefill | **`12,222 tok/s`** (`5.24s`) | `2,007 tok/s` (`31.9s`) | `6,130 tok/s` (`10.45s`) | `6,552 tok/s` (`9.78s`) | `-46.4%` *(+6.9% vs #8c)* |
+| `c8_64k` (`C=8`, 64K) | **`443.6 tok/s`** (`82.2`/str) | `157.3 tok/s` (28.1/str) | `381.8 tok/s` (`66.9`/str) | `390.2 tok/s` (`68.7`/str) | `-12.0%` *(+2.2% vs #8c)* |
+| `NEEDLE CTX128K` cold prefill | **`12,301 tok/s`** (`10.49s`) | `958 tok/s` (`134.8s`) | `7,237 tok/s` (`17.83s`) | `8,374 tok/s` (`15.41s`) | `-31.9%` *(+15.7% vs #8c)* |
+| `c8_128k` (`C=8`, 128K) | **`400.7 tok/s`** (`81.2`/str) | `84.2 tok/s` (15.5/str) | `331.3 tok/s` (`67.4`/str) | `326.8 tok/s` (`65.6`/str) | `-18.4%` |
+| `NEEDLE CTX256K` cold prefill | **`12,062 tok/s`** (`21.22s`) | `664 tok/s` (`385.6s`) | `7,557 tok/s` (`33.87s`) | `8,520 tok/s` (`30.04s`) | `-29.4%` *(12.8× pre-#8)* |
+| `c4_256k` (`C=4`, 256K) | **`262.8 tok/s`** (`128.5`/str) | `35.9 tok/s` (16.3/str) | `233.1 tok/s` (`104.0`/str) | `242.6 tok/s` (`111.4`/str) | `-7.7%` / **`-7.6%` TTFT** |
+
+*Vanilla vLLM LIL (`results/scale_vllm_lil_baseline.json`, `results/parity_vllm_lil_baseline.txt`) ran `1,254s` cold boot, failed greedy repeatability (`98/807` chars on `python == python_repeat`), used `40.5 GiB` cgroup RAM (`39.5 GiB` anon, `37.4 GiB` `inactive_anon`) + `2.2 GiB` swap, and caps at `262K` FP8 KV.*
 
 ---
 
 ## Future Backlog
 
-### EXP #10 — TP=4 Sharding of DSpark MTP Attention & Shared FFN
-- Currently DSpark's 3 MTP layers replicate `wq_b`, `wo_a`, `wo_b`, `shared_w13`, `shared_w2` (~381 MB across 3 layers). TP=4 sharding saves ~290 MB VRAM/GPU and ~150–170 µs/draft step (`draft_ms` `1.22 → ~1.05 ms`).
+### EXP #10 — Extend Batched DSpark Speculative Decoding Beyond `C=6` (`C=8..32`)
+- The vanilla vLLM LIL baseline showed why vLLM leads at `C=8..64` (`1,151` vs `747 tok/s` at `C=32`): vLLM keeps adaptive DSpark drafting active up to `C=32`, whereas `ds-sm120` currently disables DSpark above `C=6` and falls back to 1-token decode. Extending batched greedy DSpark to `C=8..32` (with adaptive draft depth `K=3..5`) is the highest-leverage lossless lever to close and beat the high-concurrency gap.
 
-### EXP #11 — Batched Suffix Prefill (`C=16..64` Admission Coalescing)
-- Currently `Lane::Prefill` prefills one newly admitted sequence's 65-token unique suffix per prefill turn while alternating with `Lane::Decode`. Coalescing short suffix prefills (or draining short cached-prefix tails before switching to decode) can cut `c64_6k` TTFT p95 (`7.89s`) down to `< 1.5s` and push `c64_6k` aggregate throughput past `1,100+ tok/s`.
+### EXP #11 — Overlapped Chunked Prefill & Async Engram Prefetch (`64K–256K`)
+- Vanilla vLLM LIL hits `12.1–12.3K tok/s` on `64K–256K` cold prefill vs `ds-sm120`'s `6.6–8.5K tok/s` by chunking at 4K and overlapping async disk/cache Engram reads with GPU compute. Pipelining `engram_gpu` cold-miss reads for chunk `N+1` while the 4 GPUs execute chunk `N` + coalescing short suffix prefills (`C=16..64`) targets `12K+ tok/s` lossless cold prefill and `< 1.5s` `c64_6k` TTFT p95.
+
+### EXP #12 — TP=4 Sharding of DSpark MTP Attention & Shared FFN
+- Currently DSpark's 3 MTP layers replicate `wq_b`, `wo_a`, `wo_b`, `shared_w13`, `shared_w2` (~381 MB across 3 layers). TP=4 sharding saves ~290 MB VRAM/GPU and ~150–170 µs/draft step (`draft_ms` `1.22 → ~1.05 ms`).
