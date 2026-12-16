@@ -18,20 +18,20 @@
   </defs>
 
   <rect class="bg" width="980" height="364" rx="10" />
-  <text class="title" x="24" y="30">Scale Comparison: Vanilla vLLM LIL (B12X) vs ds-sm120 (EXP #7 → #8c → EXP #9 GDDR7)</text>
-  <text class="sub" x="24" y="48">EXP #9: 95.2% GDDR7 Engram hit · 23.1 GiB RAM (vs vLLM 40.5 GiB + 2.2 GiB swap) · 1M lossless ctx (vs vLLM 262K FP8 KV)</text>
+  <text class="title" x="24" y="30">Scale Comparison: Vanilla vLLM LIL vs ds-sm120 (EXP #8c → #9 → EXP #10 C=32 Specialist)</text>
+  <text class="sub" x="24" y="48">EXP #10: 32 GiB GDDR7 Engram (95.6% hit) · B≤10 batched DSpark + B≤32 bf_stream · 3 GiB UVM watermark · 0 B inactive_anon · beats vLLM C=4@256K!</text>
 
   <!-- Legend -->
-  <rect x="404" y="18" width="10" height="10" rx="2" fill="#f78166" />
-  <text class="sub" x="418" y="27">Vanilla vLLM (B12X)</text>
-  <rect x="546" y="18" width="10" height="10" rx="2" fill="#8b949e" />
-  <text class="sub" x="560" y="27">EXP #7 uring</text>
-  <rect x="646" y="18" width="10" height="10" rx="2" fill="#d29922" />
-  <text class="sub" x="660" y="27">Pre-#8 mmap</text>
-  <rect x="746" y="18" width="10" height="10" rx="2" fill="#58a6ff" />
-  <text class="sub" x="760" y="27">EXP #8c</text>
-  <rect x="822" y="18" width="10" height="10" rx="2" fill="#3fb950" />
-  <text class="sub" x="836" y="27">EXP #9 GDDR7 ★</text>
+  <rect x="446" y="18" width="10" height="10" rx="2" fill="#f78166" />
+  <text class="sub" x="460" y="27">Vanilla vLLM (B12X)</text>
+  <rect x="588" y="18" width="10" height="10" rx="2" fill="#d29922" />
+  <text class="sub" x="602" y="27">Pre-#8 mmap</text>
+  <rect x="688" y="18" width="10" height="10" rx="2" fill="#58a6ff" />
+  <text class="sub" x="702" y="27">EXP #8c</text>
+  <rect x="764" y="18" width="10" height="10" rx="2" fill="#bc8cff" />
+  <text class="sub" x="778" y="27">EXP #9</text>
+  <rect x="832" y="18" width="10" height="10" rx="2" fill="#3fb950" />
+  <text class="sub" x="846" y="27">EXP #10 C=32 ★</text>
 
   <!-- LEFT PANEL: 64K-1M Cold Prefill (tok/s, scale 0..13000 => 168px = 0.012923 px/(tok/s)) -->
   <rect class="panel" x="20" y="64" width="460" height="280" rx="8" />
@@ -47,112 +47,112 @@
   <text class="mono" x="62" y="156" text-anchor="end">9.8k</text>
   <text class="mono" x="62" y="114" text-anchor="end">13k</text>
 
-  <!-- 64K: vLLM=12222, uring=1743, mmap=2007, 8c=6130, 9=6552 -->
+  <!-- 64K: vLLM=12222, mmap=2007, 8c=6130, 9=6552, 10=9146 -->
   <rect x="78"  y="120" width="14" height="158" rx="2" fill="#f78166" />
   <text class="valv" x="85"  y="115" text-anchor="middle">12.2k</text>
-  <rect x="94"  y="255" width="14" height="23"  rx="2" fill="#8b949e" />
-  <rect x="110" y="252" width="14" height="26"  rx="2" fill="#d29922" />
-  <rect x="126" y="199" width="14" height="79"  rx="2" fill="#58a6ff" />
-  <rect x="142" y="193" width="14" height="85"  rx="2" fill="#3fb950" />
-  <text class="val"  x="149" y="188" text-anchor="middle">6.6k</text>
+  <rect x="94"  y="252" width="14" height="26"  rx="2" fill="#d29922" />
+  <rect x="110" y="199" width="14" height="79"  rx="2" fill="#58a6ff" />
+  <rect x="126" y="193" width="14" height="85"  rx="2" fill="#bc8cff" />
+  <rect x="142" y="160" width="14" height="118" rx="2" fill="#3fb950" />
+  <text class="val"  x="149" y="155" text-anchor="middle">9.1k</text>
   <text class="lbl"  x="117" y="298" text-anchor="middle">64K</text>
-  <text class="gain" x="117" y="314" text-anchor="middle">+6.9% vs #8c</text>
+  <text class="gain" x="117" y="314" text-anchor="middle">+40% vs #9</text>
 
-  <!-- 128K: vLLM=12301, uring=915, mmap=958, 8c=7237, 9=8374 -->
+  <!-- 128K: vLLM=12301, mmap=958, 8c=7237, 9=8374, 10=9014 -->
   <rect x="178" y="119" width="14" height="159" rx="2" fill="#f78166" />
   <text class="valv" x="185" y="114" text-anchor="middle">12.3k</text>
-  <rect x="194" y="266" width="14" height="12"  rx="2" fill="#8b949e" />
-  <rect x="210" y="266" width="14" height="12"  rx="2" fill="#d29922" />
-  <rect x="226" y="184" width="14" height="94"  rx="2" fill="#58a6ff" />
-  <rect x="242" y="170" width="14" height="108" rx="2" fill="#3fb950" />
-  <text class="val"  x="249" y="165" text-anchor="middle">8.4k</text>
+  <rect x="194" y="266" width="14" height="12"  rx="2" fill="#d29922" />
+  <rect x="210" y="184" width="14" height="94"  rx="2" fill="#58a6ff" />
+  <rect x="226" y="170" width="14" height="108" rx="2" fill="#bc8cff" />
+  <rect x="242" y="162" width="14" height="116" rx="2" fill="#3fb950" />
+  <text class="val"  x="249" y="157" text-anchor="middle">9.0k</text>
   <text class="lbl"  x="217" y="298" text-anchor="middle">128K</text>
-  <text class="gain" x="217" y="314" text-anchor="middle">+15.7% vs #8c</text>
+  <text class="gain" x="217" y="314" text-anchor="middle">+7.6% vs #9</text>
 
-  <!-- 256K: vLLM=12062, uring=649, mmap=664, 8c=7557, 9=8520 -->
+  <!-- 256K: vLLM=12062, mmap=664, 8c=7557, 9=8520, 10=7154 -->
   <rect x="278" y="122" width="14" height="156" rx="2" fill="#f78166" />
   <text class="valv" x="285" y="117" text-anchor="middle">12.1k</text>
-  <rect x="294" y="270" width="14" height="8"   rx="2" fill="#8b949e" />
-  <rect x="310" y="269" width="14" height="9"   rx="2" fill="#d29922" />
-  <rect x="326" y="180" width="14" height="98"  rx="2" fill="#58a6ff" />
-  <rect x="342" y="168" width="14" height="110" rx="2" fill="#3fb950" />
-  <text class="val"  x="349" y="163" text-anchor="middle">8.5k</text>
+  <rect x="294" y="269" width="14" height="9"   rx="2" fill="#d29922" />
+  <rect x="310" y="180" width="14" height="98"  rx="2" fill="#58a6ff" />
+  <rect x="326" y="168" width="14" height="110" rx="2" fill="#bc8cff" />
+  <rect x="342" y="186" width="14" height="92"  rx="2" fill="#3fb950" />
+  <text class="val"  x="349" y="181" text-anchor="middle">7.2k</text>
   <text class="lbl"  x="317" y="298" text-anchor="middle">256K</text>
-  <text class="gain" x="317" y="314" text-anchor="middle">12.8× pre-#8</text>
+  <text class="gain" x="317" y="314" text-anchor="middle">10.8× pre-#8</text>
 
   <!-- 1M (996K): vLLM unsupported (262K max), ds-sm120=6768 -->
-  <rect x="400" y="191" width="24" height="87" rx="2" fill="#58a6ff" />
+  <rect x="400" y="191" width="24" height="87" rx="2" fill="#3fb950" />
   <text class="val"  x="412" y="186" text-anchor="middle">6.8k</text>
   <text class="lbl"  x="412" y="298" text-anchor="middle">1M (996K)</text>
   <text class="gain" x="412" y="314" text-anchor="middle">10/10 exact</text>
   <text class="note" x="412" y="328" text-anchor="middle">(vLLM max 262K)</text>
 
-  <!-- RIGHT PANEL: Concurrency & Long-Ctx Decode (tok/s, scale 0..1250 => 168px = 0.1344 px/(tok/s)) -->
+  <!-- RIGHT PANEL: Concurrency & Long-Ctx Decode (tok/s, scale 0..1200 => 168px = 0.14 px/(tok/s)) -->
   <rect class="panel" x="496" y="64" width="464" height="280" rx="8" />
-  <text class="ptitle" x="512" y="88">Aggregate Output Throughput (tok/s)</text>
+  <text class="ptitle" x="512" y="88">Aggregate Output Throughput (tok/s, T=0.6)</text>
   <line class="axis" x1="544" y1="278" x2="944" y2="278" />
   <line class="grid" x1="544" y1="236" x2="944" y2="236" />
   <line class="grid" x1="544" y1="194" x2="944" y2="194" />
   <line class="grid" x1="544" y1="152" x2="944" y2="152" />
   <line class="grid" x1="544" y1="110" x2="944" y2="110" />
   <text class="mono" x="538" y="282" text-anchor="end">0</text>
-  <text class="mono" x="538" y="240" text-anchor="end">312</text>
-  <text class="mono" x="538" y="198" text-anchor="end">625</text>
-  <text class="mono" x="538" y="156" text-anchor="end">938</text>
-  <text class="mono" x="538" y="114" text-anchor="end">1250</text>
+  <text class="mono" x="538" y="240" text-anchor="end">300</text>
+  <text class="mono" x="538" y="198" text-anchor="end">600</text>
+  <text class="mono" x="538" y="156" text-anchor="end">900</text>
+  <text class="mono" x="538" y="114" text-anchor="end">1200</text>
 
-  <!-- C=1 6K: vLLM=152, uring=141, mmap=189, 8c=222, 9=235 -->
-  <rect x="552" y="258" width="11" height="20"  rx="2" fill="#f78166" />
-  <text class="valv" x="557" y="253" text-anchor="middle">152</text>
-  <rect x="565" y="259" width="11" height="19"  rx="2" fill="#8b949e" />
-  <rect x="578" y="253" width="11" height="25"  rx="2" fill="#d29922" />
-  <rect x="591" y="248" width="11" height="30"  rx="2" fill="#58a6ff" />
-  <rect x="604" y="246" width="11" height="32"  rx="2" fill="#3fb950" />
-  <text class="val"  x="609" y="241" text-anchor="middle">235</text>
+  <!-- C=1 6K: vLLM=152, mmap=189, 8c=222, 9=235, 10=235 -->
+  <rect x="552" y="257" width="11" height="21"  rx="2" fill="#f78166" />
+  <text class="valv" x="557" y="252" text-anchor="middle">152</text>
+  <rect x="565" y="252" width="11" height="26"  rx="2" fill="#d29922" />
+  <rect x="578" y="247" width="11" height="31"  rx="2" fill="#58a6ff" />
+  <rect x="591" y="245" width="11" height="33"  rx="2" fill="#bc8cff" />
+  <rect x="604" y="245" width="11" height="33"  rx="2" fill="#3fb950" />
+  <text class="val"  x="609" y="240" text-anchor="middle">235</text>
   <text class="lbl"  x="583" y="298" text-anchor="middle">C=1 6K</text>
-  <text class="gain" x="583" y="314" text-anchor="middle">+54% vLLM</text>
+  <text class="gain" x="583" y="314" text-anchor="middle">+55% vLLM</text>
 
-  <!-- C=8 6K: vLLM=535, uring=286, mmap=302, 8c=434, 9=462 -->
-  <rect x="632" y="206" width="11" height="72"  rx="2" fill="#f78166" />
-  <text class="valv" x="637" y="201" text-anchor="middle">535</text>
-  <rect x="645" y="240" width="11" height="38"  rx="2" fill="#8b949e" />
-  <rect x="658" y="237" width="11" height="41"  rx="2" fill="#d29922" />
-  <rect x="671" y="220" width="11" height="58"  rx="2" fill="#58a6ff" />
-  <rect x="684" y="216" width="11" height="62"  rx="2" fill="#3fb950" />
-  <text class="val"  x="689" y="211" text-anchor="middle">462</text>
+  <!-- C=8 6K: vLLM=535, mmap=302, 8c=434, 9=462, 10=512 -->
+  <rect x="632" y="203" width="11" height="75"  rx="2" fill="#f78166" />
+  <text class="valv" x="637" y="198" text-anchor="middle">535</text>
+  <rect x="645" y="236" width="11" height="42"  rx="2" fill="#d29922" />
+  <rect x="658" y="217" width="11" height="61"  rx="2" fill="#58a6ff" />
+  <rect x="671" y="213" width="11" height="65"  rx="2" fill="#bc8cff" />
+  <rect x="684" y="206" width="11" height="72"  rx="2" fill="#3fb950" />
+  <text class="val"  x="689" y="201" text-anchor="middle">512</text>
   <text class="lbl"  x="663" y="298" text-anchor="middle">C=8 6K</text>
-  <text class="gain" x="663" y="314" text-anchor="middle">+6.5% #8c</text>
+  <text class="gain" x="663" y="314" text-anchor="middle">+11% vs #9</text>
 
-  <!-- C=32 6K: vLLM=1151, uring=342, mmap=531, 8c=698, 9=747 -->
-  <rect x="712" y="123" width="11" height="155" rx="2" fill="#f78166" />
-  <text class="valv" x="717" y="118" text-anchor="middle">1151</text>
-  <rect x="725" y="232" width="11" height="46"  rx="2" fill="#8b949e" />
-  <rect x="738" y="207" width="11" height="71"  rx="2" fill="#d29922" />
-  <rect x="751" y="184" width="11" height="94"  rx="2" fill="#58a6ff" />
-  <rect x="764" y="178" width="11" height="100" rx="2" fill="#3fb950" />
-  <text class="val"  x="769" y="173" text-anchor="middle">747</text>
-  <text class="lbl"  x="743" y="298" text-anchor="middle">C=32 6K</text>
-  <text class="gain" x="743" y="314" text-anchor="middle">+6.9% #8c</text>
+  <!-- C=8 64K: vLLM=444, mmap=157, 8c=382, 9=390, 10=428 -->
+  <rect x="712" y="216" width="11" height="62"  rx="2" fill="#f78166" />
+  <text class="valv" x="717" y="211" text-anchor="middle">444</text>
+  <rect x="725" y="256" width="11" height="22"  rx="2" fill="#d29922" />
+  <rect x="738" y="225" width="11" height="53"  rx="2" fill="#58a6ff" />
+  <rect x="751" y="223" width="11" height="55"  rx="2" fill="#bc8cff" />
+  <rect x="764" y="218" width="11" height="60"  rx="2" fill="#3fb950" />
+  <text class="val"  x="769" y="213" text-anchor="middle">428</text>
+  <text class="lbl"  x="743" y="298" text-anchor="middle">C=8 64K</text>
+  <text class="gain" x="743" y="314" text-anchor="middle">+9.6% vs #9</text>
 
-  <!-- C=64 6K: vLLM=1184, uring=535, mmap=681, 8c=911, 9=914 -->
-  <rect x="792" y="119" width="11" height="159" rx="2" fill="#f78166" />
-  <text class="valv" x="797" y="114" text-anchor="middle">1184</text>
-  <rect x="805" y="206" width="11" height="72"  rx="2" fill="#8b949e" />
-  <rect x="818" y="186" width="11" height="92"  rx="2" fill="#d29922" />
-  <rect x="831" y="156" width="11" height="122" rx="2" fill="#58a6ff" />
-  <rect x="844" y="155" width="11" height="123" rx="2" fill="#3fb950" />
-  <text class="val"  x="849" y="150" text-anchor="middle">914</text>
-  <text class="lbl"  x="823" y="298" text-anchor="middle">C=64 6K</text>
-  <text class="gain" x="823" y="314" text-anchor="middle">-7% TTFT</text>
+  <!-- C=32 6K: vLLM=1151, mmap=531, 8c=698, 9=747, 10=766 -->
+  <rect x="792" y="117" width="11" height="161" rx="2" fill="#f78166" />
+  <text class="valv" x="797" y="112" text-anchor="middle">1151</text>
+  <rect x="805" y="204" width="11" height="74"  rx="2" fill="#d29922" />
+  <rect x="818" y="180" width="11" height="98"  rx="2" fill="#58a6ff" />
+  <rect x="831" y="173" width="11" height="105" rx="2" fill="#bc8cff" />
+  <rect x="844" y="171" width="11" height="107" rx="2" fill="#3fb950" />
+  <text class="val"  x="849" y="166" text-anchor="middle">766</text>
+  <text class="lbl"  x="823" y="298" text-anchor="middle">C=32 6K</text>
+  <text class="gain" x="823" y="314" text-anchor="middle">+9.7% #8c</text>
 
-  <!-- C=4 256K: vLLM=263, uring=34, mmap=36, 8c=233, 9=243 -->
-  <rect x="872" y="243" width="11" height="35"  rx="2" fill="#f78166" />
-  <text class="valv" x="877" y="238" text-anchor="middle">263</text>
-  <rect x="885" y="273" width="11" height="5"   rx="2" fill="#8b949e" />
-  <rect x="898" y="273" width="11" height="5"   rx="2" fill="#d29922" />
-  <rect x="911" y="247" width="11" height="31"  rx="2" fill="#58a6ff" />
-  <rect x="924" y="245" width="11" height="33"  rx="2" fill="#3fb950" />
-  <text class="val"  x="929" y="240" text-anchor="middle">243</text>
+  <!-- C=4 256K: vLLM=263, mmap=36, 8c=233, 9=243, 10=266 -->
+  <rect x="872" y="241" width="11" height="37"  rx="2" fill="#f78166" />
+  <text class="valv" x="877" y="236" text-anchor="middle">263</text>
+  <rect x="885" y="273" width="11" height="5"   rx="2" fill="#d29922" />
+  <rect x="898" y="245" width="11" height="33"  rx="2" fill="#58a6ff" />
+  <rect x="911" y="244" width="11" height="34"  rx="2" fill="#bc8cff" />
+  <rect x="924" y="241" width="11" height="37"  rx="2" fill="#3fb950" />
+  <text class="val"  x="929" y="236" text-anchor="middle">266</text>
   <text class="lbl"  x="903" y="298" text-anchor="middle">C=4 256K</text>
-  <text class="gain" x="903" y="314" text-anchor="middle">6.8× pre-#8</text>
+  <text class="gain" x="903" y="314" text-anchor="middle">Beats vLLM!</text>
 </svg>

@@ -1230,22 +1230,16 @@ impl EngineHandle {
                                     }
                                 }
 
-                                // Batched multi-stream exact DSpark speculative decode for `B in 2..=6`
-                                // (B=2 -> k=5 [12]; B=3 -> k=4 [15]; B=4 -> k=3 [16];
-                                //  B=5 -> k=2 [15]; B=6 -> k=1 [12]) so C=1..6 coding agents stay inside DSpark!
+                                // Batched multi-stream exact DSpark speculative decode across
+                                // `B in 2..=16` (`total_toks <= 32` when `max_batch >= 32`:
+                                //  B=2..5 -> k=5, B=6 -> k=4, B=7..8 -> k=3, B=9..10 -> k=2,
+                                //  B=11..16 -> k=1; falls back to `B in 2..=6` for `max_batch < 32`).
+                                let nb = decode_indices.len();
                                 if !any_constrained
-                                    && (2..=6).contains(&decode_indices.len())
                                     && r.has_dspark()
-                                    && max_batch >= 16
+                                    && let Some(k_drafts) =
+                                        super::model::dspark_batch_k_drafts(nb, max_batch)
                                 {
-                                    let nb = decode_indices.len();
-                                    let k_drafts = match nb {
-                                        2 => 5usize,
-                                        3 => 4,
-                                        4 => 3,
-                                        5 => 2,
-                                        _ => 1,
-                                    };
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
                                         let me = s.req.max_output_tokens.saturating_sub(s.generated);
@@ -1308,7 +1302,10 @@ impl EngineHandle {
                                                                 3 => "decode_dspark_b3",
                                                                 4 => "decode_dspark_b4",
                                                                 5 => "decode_dspark_b5",
-                                                                _ => "decode_dspark_b6",
+                                                                6 => "decode_dspark_b6",
+                                                                7..=8 => "decode_dspark_b8",
+                                                                9..=10 => "decode_dspark_b10",
+                                                                _ => "decode_dspark_b16",
                                                             },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
@@ -1399,8 +1396,8 @@ impl EngineHandle {
                                     None
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
-                                } else if nb > 6 {
-                                    Some("batch_gt_6")
+                                } else if super::model::dspark_batch_k_drafts(nb, max_batch).is_none() {
+                                    Some("batch_gt_dspark_max")
                                 } else if trace_dspark_synced < nb {
                                     Some("not_synced")
                                 } else {
@@ -1423,8 +1420,8 @@ impl EngineHandle {
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
                                     batch_rngs.push(seq.rng_state);
-                                    // overlap_dspark_seed runs for all b in 1..=16 behind Layer 39 LM head (H6)!
-                                    if !r.has_dspark() || nb > 16 {
+                                    // overlap_dspark_seed runs for all b in 1..=max_batch behind Layer 39 LM head!
+                                    if !r.has_dspark() || nb > max_batch {
                                         slot_dspark_synced[seq.seq_slot] = false;
                                     }
                                 }

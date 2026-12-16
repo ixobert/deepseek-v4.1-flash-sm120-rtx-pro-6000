@@ -1176,7 +1176,14 @@ impl Gb300ModelRunner {
                 }
             }
             let max_ds = dsp.max_draft_streams;
-            for &(nb, ks) in &[(2usize, 5usize), (2, 3), (2, 2), (3, 4), (3, 2), (3, 1)] {
+            for &(nb, ks) in &[
+                (2usize, 5usize),
+                (3, 4),
+                (4, 3),
+                (5, 5),
+                (6, 4),
+                (5, 2),
+            ] {
                 if nb <= max_ds {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DsparkBatchDraft(nb, ks));
@@ -1189,19 +1196,21 @@ impl Gb300ModelRunner {
                     .push_back(IdleWarmupTask::DecodeGraph(wb));
             }
         }
-        // Pre-warm high-concurrency decode CUDA graphs (`17..=max_batch`) in idle background so
-        // C=32 / C=64 bursts never stall on 48 lazy 40-layer graph captures!
+        // Pre-warm high-concurrency & batched-DSpark verify decode CUDA graphs (`17..=max_batch`)
+        // in idle background so C=8..32 bursts and B=3..16 DSpark verify shapes never stall!
         let full_max_b = self.scratch.max_batch;
         if full_max_b > 16 {
-            for &wb in &[32usize, 64, 24, 48, 20, 28, 36, 40, 44, 52, 56, 60] {
+            for &wb in &[32usize, 30, 28, 24, 18, 27, 22, 26, 20, 64, 48, 36, 40, 44, 52, 56, 60] {
                 if wb <= full_max_b && !self.real_graphs.contains_key(&wb) {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DecodeGraph(wb));
                 }
             }
             for wb in 17..=full_max_b {
-                if !matches!(wb, 32 | 64 | 24 | 48 | 20 | 28 | 36 | 40 | 44 | 52 | 56 | 60)
-                    && !self.real_graphs.contains_key(&wb)
+                if !matches!(
+                    wb,
+                    32 | 30 | 28 | 24 | 18 | 27 | 22 | 26 | 20 | 64 | 48 | 36 | 40 | 44 | 52 | 56 | 60
+                ) && !self.real_graphs.contains_key(&wb)
                 {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DecodeGraph(wb));

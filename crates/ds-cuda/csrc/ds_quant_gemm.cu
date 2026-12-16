@@ -5605,7 +5605,10 @@ int ds_moe_grouped_mxfp4_forward(
                     dst_add_bf16, sub_out_f32, hidden_dim);
             }
         }
-    } else if (m <= 16 && hidden_dim <= 5120 && inter_dim <= 2304) {
+    } else if ((m <= 16
+                || (m <= 32 && sub_out_f32 == nullptr && moe_w2_partial_f32 != nullptr
+                    && dst_add_bf16 == nullptr))
+               && hidden_dim <= 5120 && inter_dim <= 2304) {
         __half* a_f16 = get_moe_a_f16();
         if (a_bf16 != nullptr) {
             int a_elems = m * hidden_dim;

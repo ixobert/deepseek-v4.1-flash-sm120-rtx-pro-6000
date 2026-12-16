@@ -2560,18 +2560,17 @@ impl Gb300ModelRunner {
         items: &mut [DsparkBatchItem],
     ) -> DsparkBatchDecodeReturn {
         let nb = items.len();
-        ensure!((2..=6).contains(&nb), "dspark batch size {nb} must be in 2..=6");
-        let k_drafts: usize = match nb {
-            2 => 5,
-            3 => 4,
-            4 => 3,
-            5 => 2,
-            6 => 1,
-            _ => unreachable!(),
+        let Some(k_drafts) = super::dspark_batch_k_drafts(nb, self.scratch.max_batch) else {
+            anyhow::bail!(
+                "dspark batch size {nb} unsupported for max_batch={}",
+                self.scratch.max_batch
+            );
         };
         let stride = k_drafts + 1;
         let total_toks = nb * stride;
         ensure!(total_toks <= self.scratch.max_batch);
+        ensure!(nb <= super::DSPARK_BATCH_MAX_STREAMS);
+        ensure!(nb * k_drafts <= super::DSPARK_BATCH_MAX_DRAFT_LOGITS);
         self.flush_async_prefill()?;
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, total_toks);
         flight.set_subop(FlightSubop::DsparkDraft);
@@ -2580,6 +2579,7 @@ impl Gb300ModelRunner {
         let mut all_drafts: Vec<[u32; 5]> = Vec::with_capacity(nb);
         let vocab = ds41::VOCAB_SIZE;
         let all_greedy = items.iter().all(|it| it.temperature <= 1e-4);
+        let all_stochastic = items.iter().all(|it| it.temperature > 1e-4);
         if all_greedy {
             let max_s = self
                 .dspark
@@ -2598,6 +2598,65 @@ impl Gb300ModelRunner {
                 }
                 let chunk_drafts = self.dspark_draft_batch_greedy(&chunk_args, k_drafts)?;
                 all_drafts.extend(chunk_drafts);
+                off = end;
+            }
+        } else if all_stochastic && self.dspark.as_ref().is_some_and(|dsp| dsp.max_draft_streams >= 2) {
+            let max_s = self
+                .dspark
+                .as_ref()
+                .map_or(1, |dsp| dsp.max_draft_streams.max(1));
+            let n_chunks = nb.div_ceil(max_s);
+            let mut off = 0usize;
+            for c_idx in 0..n_chunks {
+                let rem = nb - off;
+                let sz = rem.div_ceil(n_chunks - c_idx);
+                let end = off + sz;
+                if sz >= 2 {
+                    let mut chunk_args = Vec::with_capacity(sz);
+                    for it in &mut items[off..end] {
+                        ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
+                        let mut u5 = [0.0f32; 5];
+                        for slot in &mut u5 {
+                            *slot = next_uniform_f32(&mut it.rng_state);
+                        }
+                        chunk_args.push((
+                            it.seq_slot,
+                            count_i32(it.pos - 1),
+                            it.tok_cur,
+                            it.temperature,
+                            it.top_p,
+                            u5,
+                        ));
+                    }
+                    let chunk_drafts = self.dspark_draft_batch_prob(&chunk_args, k_drafts, off)?;
+                    {
+                        let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                        let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
+                        for (local_i, d) in chunk_drafts.iter().enumerate() {
+                            let s_idx = off + local_i;
+                            b_ids[s_idx * k_drafts..(s_idx + 1) * k_drafts]
+                                .copy_from_slice(&d[..k_drafts]);
+                        }
+                    }
+                    all_drafts.extend(chunk_drafts);
+                } else {
+                    let it = &mut items[off];
+                    ensure!(it.pos > 0 && it.pos + stride < self.scratch.max_seq_len);
+                    let d = self.dspark_draft_k_prob(
+                        it.seq_slot,
+                        count_i32(it.pos - 1),
+                        it.tok_cur,
+                        it.temperature,
+                        it.top_p,
+                        &mut it.rng_state,
+                        k_drafts,
+                        Some(off),
+                    )?;
+                    let dsp = self.dspark.as_mut().context("dspark not loaded")?;
+                    let b_ids = dsp.d_batch_draft_ids.as_mut_slice();
+                    b_ids[off * k_drafts..(off + 1) * k_drafts].copy_from_slice(&d[..k_drafts]);
+                    all_drafts.push(d);
+                }
                 off = end;
             }
         } else {

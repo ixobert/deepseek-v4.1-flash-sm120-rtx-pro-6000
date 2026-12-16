@@ -1504,30 +1504,35 @@ pub struct DsparkState {
     pub d_out_ids: UvaPinnedBuf<u32>,
     /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
-    /// Multi-stream batched draft logits `[12, vocab]` (5.93 MiB HBM) for B=2..=4 (2x5=10, 3x4=12, 4x3=12).
+    /// Multi-stream batched draft logits `[25, vocab]` (12.3 MiB HBM) for B=2..=16
+    /// (max `nb * k_drafts` = 5x5 = 25).
     pub draft_logits_batch: DeviceBuf<f32>,
-    /// `[12]`
+    /// `[25]`
     pub d_batch_draft_ids: UvaPinnedBuf<u32>,
-    /// `[1]`
+    /// `[max_draft_streams]`
     pub d_prob_temp: UvaPinnedBuf<f32>,
-    /// `[1]`
+    /// `[max_draft_streams]`
     pub d_prob_top_p: UvaPinnedBuf<f32>,
-    /// `[5]`
+    /// `[max_draft_b]`
     pub d_prob_rng_u: UvaPinnedBuf<f32>,
-    /// `[8]`: temp, `top_p`, `u_acc[0..5]`, `u_tail`
+    /// `[16 * 8]`: per-stream temp, `top_p`, `u_acc[0..5]`, `u_tail`
     pub d_reject_params: UvaPinnedBuf<f32>,
-    /// `[6]`
+    /// `[16 * 6]`
     pub d_reject_tokens: UvaPinnedBuf<u32>,
-    /// `[1]`
+    /// `[16]`
     pub d_reject_count: UvaPinnedBuf<u32>,
     /// Greedy draft graph, lauched to propose the normal-path token.
     pub draft_graph: Option<CudaGraphExec>,
-    /// Batched greedy draft graphs keyed by `(nb_streams, k_steps)` for `C=2..6` multi-stream drafting!
+    /// Batched greedy draft graphs keyed by `(nb_streams, k_steps)` for `C=2..16` multi-stream drafting!
     pub draft_batch_graphs: HashMap<(usize, usize), CudaGraphExec>,
-    /// Maximum streams per single batched DSpark launch (`(max_batch / 5).clamp(1, 3)`).
+    /// Batched probabilistic draft graphs keyed by `(nb_streams, k_steps)` for `T>0` `C=2..16` drafting!
+    pub draft_batch_prob_graphs: HashMap<(usize, usize), CudaGraphExec>,
+    /// Maximum streams per single batched DSpark launch (`(max_batch / 5).clamp(1, 6)`).
     pub max_draft_streams: usize,
-    /// Exact non-greedy draft graph, lauched to propose one token.
+    /// Exact non-greedy draft graph, lauched to propose one token (`k = 5`).
     pub draft_prob_graph: Option<CudaGraphExec>,
+    /// Exact non-greedy draft graph for `k = 4` candidate tokens.
+    pub draft_prob_graph_k4: Option<CudaGraphExec>,
     /// Exact non-greedy draft graph for `k = 3` candidated tokens.
     pub draft_prob_graph_k3: Option<CudaGraphExec>,
     /// Exact non-greedy draft graph for `k = 2` candidated tokens.
@@ -2119,6 +2124,9 @@ pub struct Gb300ModelRunner {
     /// Disables further idle KV UVM discards if `cudaMemDiscardBatchAsync` or TP4 dispatch returns
     /// an unrecoverable error, preventing retry storms.
     kv_discard_disabled: bool,
+    /// Rate-limits `cudaMemGetInfo` watermark checks in `clear_idle_slot_prefix_blocks` to once per
+    /// 250 ms so active decode steps never incur driver RM ioctl overhead.
+    last_vram_watermark_check: Option<Instant>,
     /// Pre-allocated 2-bank pinned bounce pool (`MAX_WIN_BOUNCE_SLOTS=64` -> ~335.5 MiB/bank, ~671 MiB total) for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
     /// Pre-allocated ~11.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
@@ -2157,15 +2165,67 @@ const HOT_EXPERT_CACHE_MAGIC: &[u8; 8] = b"DSHOTEX1";
 /// when a slot retires.
 const GPU_PREFAULT_TOKS: usize = 8_192;
 
+/// Number of hot low-index slots kept warm in GDDR7 (`262K` KV ceiling) across turns while
+/// free GDDR7 stays above `UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES`.
+const HOT_KV_SLOTS: usize = 12;
+/// Free-GDDR7 safety floor (`3.0 GiB` on rank 0, which also holds the 1.36 GiB ViT encoder):
+/// keeps up to `4 x 256K` or `8 x 128K` hot slots mapped in GDDR7 across consecutive turns
+/// (`~3.3 GiB` free on rank 0, zero `+1.2s` UVM page re-faults on `c4_256k`), while immediately
+/// discarding idle UVM KV tails if sustained pressure ever pushes free GDDR7 below `3.0 GiB`.
+const UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES: usize = 3 * 1024 * 1024 * 1024;
+/// Maximum concurrent decode streams supported by batched DSpark (`B = 2..=10`).
+pub const DSPARK_BATCH_MAX_STREAMS: usize = 10;
+/// Maximum total stashed draft logit rows across one batched DSpark step (`5 * 5 = 25`).
+pub const DSPARK_BATCH_MAX_DRAFT_LOGITS: usize = 25;
+
+/// Optimal lossless draft depth `k_drafts` for batched DSpark across `nb` concurrent decode
+/// streams given `max_batch`, tuned around the `B <= 16` router+sinkhorn megakernel cliff and
+/// `B <= 32` zero-atomic `bf_stream` MoE path:
+/// - At `max_batch >= 32`: `2 -> 5` (`B=12`), `3 -> 4` (`B=15`), `4 -> 3` (`B=16`),
+///   `5 -> 5` (`B=30`), `6 -> 4` (`B=30`), `7..=8 -> 3` (`B=28..32`), `9..=10 -> 2` (`B=27..30`),
+///   `>= 11 -> None` (plain `B=11..32` decode beats `k=1` DSpark on throughput and TTFT).
+/// - At `16 <= max_batch < 32` (`total_toks <= 16`):
+///   `2 -> 5`, `3 -> 4`, `4 -> 3`, `5 -> 2`, `6 -> 1`.
+#[inline]
+#[must_use]
+pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize> {
+    if nb < 2 {
+        return None;
+    }
+    if max_batch >= 32 {
+        match nb {
+            2 => Some(5),
+            3 => Some(4),
+            4 => Some(3),
+            5 => Some(5),
+            6 => Some(4),
+            7..=8 => Some(3),
+            9..=DSPARK_BATCH_MAX_STREAMS => Some(2),
+            _ => None,
+        }
+    } else if max_batch >= 16 {
+        match nb {
+            2 => Some(5),
+            3 => Some(4),
+            4 => Some(3),
+            5 => Some(2),
+            6 => Some(1),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
 /// Tiered per-slot GDDR7 KV ceiling matching min-index slot allocation:
-/// - Slots `0..8`: full `base_max_toks` (default 262,144) for low-concurrency and long-context runs.
-/// - Slots `8..16`: capped at 65,536 in GDDR7 (overflow past 64K advised to host RAM).
-/// - Slots `16..`: capped at 16,384 in GDDR7 (overflow past 16K advised to host RAM).
+/// - Slots `0..12`: full `base_max_toks` (default 262,144) for low-concurrency and long-context runs.
+/// - Slots `12..32`: capped at 65,536 in GDDR7 (overflow past 64K advised to host RAM).
+/// - Slots `32..`: capped at 16,384 in GDDR7 (overflow past 16K advised to host RAM).
 #[inline]
 const fn slot_kv_vram_max_toks(slot: usize, base_max_toks: usize) -> usize {
-    let cap = if slot < 8 {
+    let cap = if slot < HOT_KV_SLOTS {
         base_max_toks
-    } else if slot < 16 {
+    } else if slot < 32 {
         if base_max_toks < 65_536 { base_max_toks } else { 65_536 }
     } else if base_max_toks < 16_384 {
         base_max_toks
@@ -2976,7 +3036,7 @@ impl DsparkState {
                 .collect();
             DeviceBuf::from_slice(&norms, stream)?
         };
-        let max_draft_streams = (max_batch / ds41::DSPARK_BLOCK_SIZE).clamp(1, 3);
+        let max_draft_streams = (max_batch / ds41::DSPARK_BLOCK_SIZE).clamp(1, 6);
         let max_draft_b = max_draft_streams * ds41::DSPARK_BLOCK_SIZE;
         let d_base_v0 = DeviceBuf::<u32>::alloc(max_draft_b)?;
 
@@ -3220,18 +3280,24 @@ impl DsparkState {
             )?,
             d_out_ids: UvaPinnedBuf::alloc((ds41::DSPARK_BLOCK_SIZE + 1) * max_draft_streams)?,
             draft_logits: DeviceBuf::alloc(ds41::DSPARK_BLOCK_SIZE * ds41::VOCAB_SIZE)?,
-            draft_logits_batch: DeviceBuf::alloc(12 * ds41::VOCAB_SIZE)?,
-            d_batch_draft_ids: UvaPinnedBuf::alloc(12)?,
-            d_prob_temp: UvaPinnedBuf::alloc(1)?,
-            d_prob_top_p: UvaPinnedBuf::alloc(1)?,
-            d_prob_rng_u: UvaPinnedBuf::alloc(ds41::DSPARK_BLOCK_SIZE)?,
-            d_reject_params: UvaPinnedBuf::alloc(6 * 8)?,
-            d_reject_tokens: UvaPinnedBuf::alloc(6 * (ds41::DSPARK_BLOCK_SIZE + 1))?,
-            d_reject_count: UvaPinnedBuf::alloc(6)?,
+            draft_logits_batch: DeviceBuf::alloc(
+                DSPARK_BATCH_MAX_DRAFT_LOGITS * ds41::VOCAB_SIZE,
+            )?,
+            d_batch_draft_ids: UvaPinnedBuf::alloc(DSPARK_BATCH_MAX_DRAFT_LOGITS)?,
+            d_prob_temp: UvaPinnedBuf::alloc(max_draft_streams)?,
+            d_prob_top_p: UvaPinnedBuf::alloc(max_draft_streams)?,
+            d_prob_rng_u: UvaPinnedBuf::alloc(max_draft_b)?,
+            d_reject_params: UvaPinnedBuf::alloc(DSPARK_BATCH_MAX_STREAMS * 8)?,
+            d_reject_tokens: UvaPinnedBuf::alloc(
+                DSPARK_BATCH_MAX_STREAMS * (ds41::DSPARK_BLOCK_SIZE + 1),
+            )?,
+            d_reject_count: UvaPinnedBuf::alloc(DSPARK_BATCH_MAX_STREAMS)?,
             draft_graph: None,
             draft_batch_graphs: HashMap::new(),
+            draft_batch_prob_graphs: HashMap::new(),
             max_draft_streams,
             draft_prob_graph: None,
+            draft_prob_graph_k4: None,
             draft_prob_graph_k3: None,
             draft_prob_graph_k2: None,
             draft_prob_graph_k1: None,
@@ -3420,6 +3486,7 @@ impl Gb300ModelRunner {
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             slot_kv_high_water: vec![0; max_batch],
             kv_discard_disabled: false,
+            last_vram_watermark_check: None,
             win_bounce: None,
             prefix_bounce_u16: None,
             prefill_async_in_flight: false,
@@ -3788,11 +3855,11 @@ impl Gb300ModelRunner {
         }
         // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every slot to host RAM using
         // a tiered per-slot GDDR7 budget matching min-index slot allocation:
-        // - Slots 0..8  (hot C=1..8 + 256K/1M): full `kv_vram_max_toks` (default 262,144)
-        // - Slots 8..16 (warm C=9..16):         capped at 65,536 in GDDR7
-        // - Slots 16..  (burst C=17..64):       capped at 16,384 in GDDR7
-        // Combined with `cudaMemDiscardBatchAsync` on slot retirement, this guarantees UVM KV
-        // pages can never overcommit GDDR7 into PCIe thrashing across long uptimes.
+        // - Slots 0..12  (hot C=1..12 + 256K/1M): full `kv_vram_max_toks` (default 262,144)
+        // - Slots 12..32 (warm C=13..32):         capped at 65,536 in GDDR7
+        // - Slots 32..   (overflow C=33..64):     capped at 16,384 in GDDR7
+        // Combined with watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
+        // hot long-context turns resident without UVM page re-faults while bounding GDDR7 pressure.
         let mut bound_overflow_bytes = 0usize;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
@@ -4055,6 +4122,7 @@ impl Gb300ModelRunner {
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             slot_kv_high_water: vec![0; max_batch],
             kv_discard_disabled: false,
+            last_vram_watermark_check: None,
             win_bounce,
             prefix_bounce_u16,
             prefill_async_in_flight: false,
@@ -4485,7 +4553,8 @@ impl Gb300ModelRunner {
         free_slots: &std::collections::BTreeSet<usize>,
     ) -> bool {
         let mut reclaimed = false;
-        let mut kv_to_discard: Vec<(usize, usize)> = Vec::new();
+        let mut burst_kv_to_discard: Vec<(usize, usize)> = Vec::new();
+        let mut hot_kv_candidates: Vec<(usize, usize)> = Vec::new();
         for &slot in free_slots {
             let has_blocks = self.slot_win_blocks.get(slot).is_some_and(|v| !v.is_empty());
             let has_pending = self
@@ -4500,7 +4569,33 @@ impl Gb300ModelRunner {
                 && let Some(&hw) = self.slot_kv_high_water.get(slot)
                 && hw > GPU_PREFAULT_TOKS
             {
-                kv_to_discard.push((slot, hw));
+                if slot >= HOT_KV_SLOTS {
+                    burst_kv_to_discard.push((slot, hw));
+                } else {
+                    hot_kv_candidates.push((slot, hw));
+                }
+            }
+        }
+        // Keep hot slots `0..HOT_KV_SLOTS` mapped in GDDR7 across consecutive long-context turns
+        // (avoiding +1.1s UVM re-fault overhead on 128K/256K restores) as long as free GDDR7 on
+        // rank 0 stays >= 3.0 GiB; if VRAM ever drops below the watermark, discard all idle slots.
+        // Rate-limit `cudaMemGetInfo` to once per 250 ms (or immediately when a slot just freed
+        // prefix blocks) so active decode steps never incur driver RM ioctl overhead.
+        let mut kv_to_discard = burst_kv_to_discard;
+        if !hot_kv_candidates.is_empty() && !self.is_probe_mode && !self.prefill_async_in_flight {
+            let now = Instant::now();
+            let should_check = reclaimed
+                || self.last_vram_watermark_check.is_none_or(|t| {
+                    now.saturating_duration_since(t) >= std::time::Duration::from_millis(250)
+                });
+            if should_check {
+                self.last_vram_watermark_check = Some(now);
+                let low_vram = self.device.mem_info().is_ok_and(|(free_b, _)| {
+                    free_b < UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES
+                });
+                if low_vram {
+                    kv_to_discard.extend(hot_kv_candidates);
+                }
             }
         }
         // Defer UVM KV tail discard while another active slot has an async prefill chunk in flight

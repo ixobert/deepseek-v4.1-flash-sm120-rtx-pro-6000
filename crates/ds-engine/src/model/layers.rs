@@ -1201,7 +1201,11 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
-        if self.tp.world_size > 1 && b > 16 {
+        // On TP>1 (EP4: <=96 local experts/GPU, max groups <= 107 < MAX_MOE_GROUPS=128), zero-atomic
+        // direct partials (`bf_stream` + fused `ds_p2p_allreduce_bf16_moe_partials`) are strictly
+        // lossless and faster across all `b <= 32`; on TP=1 keep `b <= 16` so `m*6 <= 96 <= 128`.
+        let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 32);
+        if self.tp.world_size > 1 && !use_direct_partials {
             check_cuda(
                 // SAFETY: zeroing live `sub_out_f32` range on `stream` before EP-rank accumulation.
                 unsafe {
@@ -1219,7 +1223,7 @@ impl Gb300ModelRunner {
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
                 let (moe_sub_f32, moe_part_f32) = (
-                    if b <= 16 {
+                    if use_direct_partials {
                         std::ptr::null_mut()
                     } else {
                         self.scratch.sub_out_f32.as_ptr().cast_mut()
@@ -1249,7 +1253,7 @@ impl Gb300ModelRunner {
         )?;
         self.ev_join_ffn.wait_on(stream)?;
         if self.tp.world_size > 1 {
-            if b <= 16 {
+            if use_direct_partials {
                 check_cuda(
                     // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local `shared_w2`
                     // directly into the Ring-Bijection P2P AllReduce (0 memsets, 0 atomicAdd!).
@@ -1430,10 +1434,11 @@ impl Gb300ModelRunner {
         }
 
         if is_last {
-            // Overlap DSpark-5 KV seeding on aux_stream completely behind Layer 39 lm_head (~207us)!
-            // Enabled for all b in 1..=16 so transient bursts above C=6 never lose DSpark sync (H6).
+            // Overlap DSpark-5 KV seeding on aux_stream completely behind Layer 39 lm_head!
+            // Enabled for all b in 1..=max_batch so B=3..16 batched DSpark verify (`total_toks <= 32`)
+            // and transient C=17..32 bursts keep DSpark KV 100% synced at all times!
             let overlap_dspark_seed =
-                real_kv && self.dspark.is_some() && (1..=16).contains(&b);
+                real_kv && self.dspark.is_some() && (1..=self.scratch.max_batch).contains(&b);
             if overlap_dspark_seed {
                 let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
                 self.ev_fork_shared.record(stream)?;

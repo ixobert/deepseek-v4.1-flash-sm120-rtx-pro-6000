@@ -6557,7 +6557,7 @@ static inline DsDistMeta* get_dspark_reject_meta() {
 // dspark_reject_sample at T>0) by spreading V=129,280 across 64 CTAs (16,384
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
-constexpr int MB_MAX_ROWS = 32;
+constexpr int MB_MAX_ROWS = 64;
 constexpr int MB_MAX_BLKS = 188;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
@@ -7711,14 +7711,26 @@ __global__ void mb_copy_draft_meta_kernel(
     }
 }
 
+extern "C" int ds_dspark_stash_draft_meta_from(
+    int dst_base,
+    int src_base,
+    int count,
+    ds_stream_t stream) {
+    if (dst_base < 0 || src_base < 0 || count <= 0 || count > 32
+        || dst_base + count > MB_MAX_ROWS || src_base + count > MB_MAX_ROWS) {
+        return 1;
+    }
+    MbSampleWorkspace* ws = get_mb_ws();
+    auto st = static_cast<cudaStream_t>(stream);
+    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(ws, dst_base, src_base, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
 extern "C" int ds_dspark_stash_draft_meta(
     int dst_base,
     int k_drafts,
     ds_stream_t stream) {
-    MbSampleWorkspace* ws = get_mb_ws();
-    auto st = static_cast<cudaStream_t>(stream);
-    mb_copy_draft_meta_kernel<<<1, 32, 0, st>>>(ws, dst_base, 6, k_drafts);
-    return static_cast<int>(cudaGetLastError());
+    return ds_dspark_stash_draft_meta_from(dst_base, 6, k_drafts, stream);
 }
 
 extern "C" int ds_dspark_reject_sample_k_reuse_f32(

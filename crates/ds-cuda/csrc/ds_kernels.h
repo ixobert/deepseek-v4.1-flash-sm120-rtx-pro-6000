@@ -1117,6 +1117,12 @@ int ds_dspark_stash_draft_meta(
     int k_drafts,
     ds_stream_t stream);
 
+int ds_dspark_stash_draft_meta_from(
+    int dst_base,
+    int src_base,
+    int count,
+    ds_stream_t stream);
+
 int ds_dspark_reject_sample_k_reuse_f32(
     const float* target_logits,  // [k_drafts + 1, vocab]
     const float* draft_logits,   // [k_drafts, vocab]

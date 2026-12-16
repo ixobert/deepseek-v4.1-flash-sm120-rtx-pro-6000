@@ -18,7 +18,7 @@ mkdir -p "${HOME}/.cache/deepseek-scratch"
 
 HOST="0.0.0.0"
 PORT="8000"
-MAX_SEQS="64"
+MAX_SEQS="32"
 
 # Accept standard slot flags from Control Center (monitor) and ignore vLLM-only flags cleanly.
 while [ $# -gt 0 ]; do
@@ -82,7 +82,7 @@ export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
 export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
 
 export DS_ENGRAM_BACKEND="${DS_ENGRAM_BACKEND:-mmap}"
-export DS_ENGRAM_GPU_CACHE_GIB_PER_GPU="${DS_ENGRAM_GPU_CACHE_GIB_PER_GPU:-6}"
+export DS_ENGRAM_GPU_CACHE_GIB_PER_GPU="${DS_ENGRAM_GPU_CACHE_GIB_PER_GPU:-8}"
 export DS_KV_VRAM_MAX_TOKS="${DS_KV_VRAM_MAX_TOKS:-262144}"
 export RUST_LOG="${RUST_LOG:-info}"
 

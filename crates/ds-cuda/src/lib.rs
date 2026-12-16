@@ -1357,6 +1357,13 @@ pub mod ffi {
             k_drafts: i32,
             stream: DsStream,
         ) -> i32;
+        /// Copies `count` (1..=32) saved draft metadata slots from `src_base` to `dst_base`.
+        pub fn ds_dspark_stash_draft_meta_from(
+            dst_base: i32,
+            src_base: i32,
+            count: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Rejection sample that reuses the stashed draft metadata instead of re-reading the draft logits.
         pub fn ds_dspark_reject_sample_k_reuse_f32(
             target_logits: *const f32,

@@ -583,3 +583,95 @@
             520
         );
     }
+
+    #[test]
+    fn dspark_batch_k_drafts_respects_all_buffer_and_meta_invariants() {
+        use super::{
+            DSPARK_BATCH_MAX_DRAFT_LOGITS, DSPARK_BATCH_MAX_STREAMS, HOT_KV_SLOTS,
+            dspark_batch_k_drafts, slot_kv_vram_max_toks,
+        };
+
+        // Exact C=32 schedule (keeps C=2..4 on B<=16 megakernel path, C=5..10 on B<=32 bf_stream,
+        // and C=11..32 on plain decode).
+        assert_eq!(dspark_batch_k_drafts(0, 32), None, "nb=0 must disable batch DSpark");
+        assert_eq!(dspark_batch_k_drafts(1, 32), None, "nb=1 uses single-stream DSpark");
+        assert_eq!(dspark_batch_k_drafts(2, 32), Some(5), "nb=2 at C=32 must use k=5 (verify=12)");
+        assert_eq!(dspark_batch_k_drafts(3, 32), Some(4), "nb=3 at C=32 must use k=4 (verify=15)");
+        assert_eq!(dspark_batch_k_drafts(4, 32), Some(3), "nb=4 at C=32 must use k=3 (verify=16)");
+        assert_eq!(dspark_batch_k_drafts(5, 32), Some(5), "nb=5 at C=32 must use k=5 (verify=30)");
+        assert_eq!(dspark_batch_k_drafts(6, 32), Some(4), "nb=6 at C=32 must use k=4 (verify=30)");
+        assert_eq!(dspark_batch_k_drafts(7, 32), Some(3), "nb=7 at C=32 must use k=3 (verify=28)");
+        assert_eq!(dspark_batch_k_drafts(8, 32), Some(3), "nb=8 at C=32 must use k=3 (verify=32)");
+        assert_eq!(dspark_batch_k_drafts(9, 32), Some(2), "nb=9 at C=32 must use k=2 (verify=27)");
+        assert_eq!(dspark_batch_k_drafts(10, 32), Some(2), "nb=10 at C=32 must use k=2 (verify=30)");
+        for nb in 11..=32 {
+            assert_eq!(
+                dspark_batch_k_drafts(nb, 32),
+                None,
+                "nb={nb} at C=32 must use plain decode"
+            );
+        }
+
+        // Exhaustive invariant verification across all realistic max_batch values.
+        for max_batch in [1usize, 8, 12, 16, 20, 24, 32, 64] {
+            let max_draft_streams = (max_batch / 5).clamp(1, 6);
+            for nb in 0..=64 {
+                if let Some(k) = dspark_batch_k_drafts(nb, max_batch) {
+                    assert!(
+                        (2..=DSPARK_BATCH_MAX_STREAMS).contains(&nb),
+                        "nb={nb} out of supported stream range"
+                    );
+                    assert!(
+                        (1..=5).contains(&k),
+                        "k={k} out of DSpark block size range"
+                    );
+                    assert!(
+                        nb * (k + 1) <= max_batch,
+                        "verify batch overflow: nb={nb} k={k} max_batch={max_batch}"
+                    );
+                    assert!(
+                        nb * k <= DSPARK_BATCH_MAX_DRAFT_LOGITS,
+                        "draft_logits_batch overflow: nb={nb} k={k}"
+                    );
+                    // Stashed batch draft meta sits in ws->meta[12..37].
+                    assert!(
+                        12 + nb * k <= 37,
+                        "stashed meta overlaps active chunk meta: nb={nb} k={k}"
+                    );
+                    // Active batched-prob chunk meta sits in ws->meta[37..64].
+                    let chunk_nb = nb.min(max_draft_streams);
+                    assert!(
+                        37 + chunk_nb * k <= 64,
+                        "active chunk meta exceeds MB_MAX_ROWS=64: chunk_nb={chunk_nb} k={k}"
+                    );
+                }
+            }
+        }
+
+        // Tiered KV VRAM caps for C=32 specialist.
+        assert_eq!(
+            slot_kv_vram_max_toks(0, 262_144),
+            262_144,
+            "slot 0 must get full 262K GDDR7 KV cap"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(HOT_KV_SLOTS - 1, 262_144),
+            262_144,
+            "last hot slot must get full 262K GDDR7 KV cap"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(HOT_KV_SLOTS, 262_144),
+            65_536,
+            "first warm slot must cap at 64K GDDR7 KV"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(31, 262_144),
+            65_536,
+            "slot 31 must cap at 64K GDDR7 KV"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(32, 262_144),
+            16_384,
+            "overflow slot 32 must cap at 16K GDDR7 KV"
+        );
+    }
