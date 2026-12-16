@@ -2112,6 +2112,13 @@ pub struct Gb300ModelRunner {
     slot_win_valid_from: Vec<usize>,
     /// Per-slot `(valid_from, valid_end)` contiguous seeded range in `dspark.window_kv` (`(usize::MAX, 0)` when invalid).
     slot_mtp_valid_range: Vec<(usize, usize)>,
+    /// Per-slot maximum token position written into UVM `compress_kv`/`index_k` since last discard.
+    /// Used on slot retirement to discard stale `[GPU_PREFAULT_TOKS .. high_water)` UVM pages via
+    /// `cudaMemDiscardBatchAsync`, preventing idle slots from filling GDDR7 into PCIe UVM thrashing.
+    slot_kv_high_water: Vec<usize>,
+    /// Disables further idle KV UVM discards if `cudaMemDiscardBatchAsync` or TP4 dispatch returns
+    /// an unrecoverable error, preventing retry storms.
+    kv_discard_disabled: bool,
     /// Pre-allocated 2-bank pinned bounce pool (`MAX_WIN_BOUNCE_SLOTS=64` -> ~335.5 MiB/bank, ~671 MiB total) for zero-cudaHostAlloc async `WindowBlock` capture (0 HBM).
     win_bounce: Option<WinBlockBouncePool>,
     /// Pre-allocated ~11.2 MiB pinned bounce buffer for zero-cudaHostAlloc `save/restore_prefix_snapshot`
@@ -2145,6 +2152,32 @@ pub struct Gb300ModelRunner {
 }
 
 const HOT_EXPERT_CACHE_MAGIC: &[u8; 8] = b"DSHOTEX1";
+/// Eagerly prefaulted hot KV window per slot (`8,192` tokens = 25 MiB/slot, ~1.56 GiB @ 64 slots).
+/// Everything above `GPU_PREFAULT_TOKS` is demand-paged and discarded via `cudaMemDiscardBatchAsync`
+/// when a slot retires.
+const GPU_PREFAULT_TOKS: usize = 8_192;
+
+/// Tiered per-slot GDDR7 KV ceiling matching min-index slot allocation:
+/// - Slots `0..8`: full `base_max_toks` (default 262,144) for low-concurrency and long-context runs.
+/// - Slots `8..16`: capped at 65,536 in GDDR7 (overflow past 64K advised to host RAM).
+/// - Slots `16..`: capped at 16,384 in GDDR7 (overflow past 16K advised to host RAM).
+#[inline]
+const fn slot_kv_vram_max_toks(slot: usize, base_max_toks: usize) -> usize {
+    let cap = if slot < 8 {
+        base_max_toks
+    } else if slot < 16 {
+        if base_max_toks < 65_536 { base_max_toks } else { 65_536 }
+    } else if base_max_toks < 16_384 {
+        base_max_toks
+    } else {
+        16_384
+    };
+    if cap < GPU_PREFAULT_TOKS {
+        GPU_PREFAULT_TOKS
+    } else {
+        cap
+    }
+}
 
 fn hot_expert_cache_path() -> Option<std::path::PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -3385,6 +3418,8 @@ impl Gb300ModelRunner {
             slot_win_blocks: vec![Vec::new(); max_batch],
             slot_win_valid_from: vec![0; max_batch],
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
+            slot_kv_high_water: vec![0; max_batch],
+            kv_discard_disabled: false,
             win_bounce: None,
             prefix_bounce_u16: None,
             prefill_async_in_flight: false,
@@ -3715,7 +3750,7 @@ impl Gb300ModelRunner {
         // GDDR7 stays free per GPU for demand-paged long-context KV (`compress_kv`/`index_k` =
         // 3.2 KB/tok -> 4x256k or 8x128k takes only 3.28 GiB VRAM!). Only advise host RAM overflow
         // past `kv_vram_max_toks` (default 262,144 tokens, override via `DS_KV_VRAM_MAX_TOKS`).
-        let gpu_prefault_toks: usize = 8_192;
+        let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
         let kv_vram_max_toks: usize = std::env::var("DS_KV_VRAM_MAX_TOKS")
             .ok()
             .and_then(|s| s.parse::<usize>().ok())
@@ -3751,16 +3786,22 @@ impl Gb300ModelRunner {
                 "gpu_prefault_index_k",
             )?;
         }
-        // Bind extreme overflow KV tail `[kv_vram_max_toks .. max_seq_len)` of every slot to host
-        // RAM so 512k..1M contexts never exhaust VRAM while 0..256k stays 100% in 1.8 TB/s GDDR7!
+        // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every slot to host RAM using
+        // a tiered per-slot GDDR7 budget matching min-index slot allocation:
+        // - Slots 0..8  (hot C=1..8 + 256K/1M): full `kv_vram_max_toks` (default 262,144)
+        // - Slots 8..16 (warm C=9..16):         capped at 65,536 in GDDR7
+        // - Slots 16..  (burst C=17..64):       capped at 16,384 in GDDR7
+        // Combined with `cudaMemDiscardBatchAsync` on slot retirement, this guarantees UVM KV
+        // pages can never overcommit GDDR7 into PCIe thrashing across long uptimes.
         let mut bound_overflow_bytes = 0usize;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            let ov_comp = (kv_vram_max_toks / ratio).min(clen);
-            if ov_comp < clen {
-                let tail = clen - ov_comp;
-                for slot in 0..max_batch {
+            for slot in 0..max_batch {
+                let slot_max = slot_kv_vram_max_toks(slot, kv_vram_max_toks);
+                let ov_comp = (slot_max / ratio).min(clen);
+                if ov_comp < clen {
+                    let tail = clen - ov_comp;
                     let comp_off = (slot * clen + ov_comp) * ds41::HEAD_DIM;
                     let idx_off = (slot * clen + ov_comp) * ds41::INDEX_HEAD_DIM;
                     match scratch.compress_kv[src].bind_range_node0(comp_off, tail * ds41::HEAD_DIM) {
@@ -4012,6 +4053,8 @@ impl Gb300ModelRunner {
             slot_win_blocks: vec![Vec::new(); max_batch],
             slot_win_valid_from: vec![0; max_batch],
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
+            slot_kv_high_water: vec![0; max_batch],
+            kv_discard_disabled: false,
             win_bounce,
             prefix_bounce_u16,
             prefill_async_in_flight: false,
@@ -4093,7 +4136,7 @@ impl Gb300ModelRunner {
     /// Recompute physical GDDR7 KV pool capacity from current free VRAM + prefaulted KV pages.
     fn recompute_kv_vram_capacity_blocks(&mut self) {
         let kv_bytes_per_tok: usize = 3_200;
-        let gpu_prefault_toks: usize = 8_192;
+        let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
         let prefaulted_kv_bytes = self
             .scratch
             .max_batch
@@ -4374,11 +4417,75 @@ impl Gb300ModelRunner {
         evicted
     }
 
-    /// Reclaim `slot_win_blocks` for every idle slot currently in `free_slots` so retired,
-    /// cancelled, or failed sequences can never pin orphaned 5 MiB `WindowBlock`s in host RAM.
-    /// Returns `true` if any slot blocks were reclaimed.
-    pub fn clear_idle_slot_prefix_blocks(&mut self, free_slots: &VecDeque<usize>) -> bool {
+    /// Record the highest raw token position written into `compress_kv`/`index_k` for `seq_slot`.
+    #[inline]
+    pub(super) fn record_slot_kv_high_water(&mut self, seq_slot: usize, end_pos: usize) {
+        if let Some(hw) = self.slot_kv_high_water.get_mut(seq_slot)
+            && end_pos > *hw
+        {
+            *hw = end_pos;
+        }
+    }
+
+    /// Discard UVM backing pages above the 8K hot prefault window `[GPU_PREFAULT_TOKS .. hw)`
+    /// for a list of retired `(seq_slot, high_water_tok)` pairs on this rank's `self.stream`.
+    pub(super) fn discard_slots_kv_tail_local(&mut self, slots: &[(usize, usize)]) -> Result<()> {
+        if slots.is_empty() || self.is_probe_mode {
+            return Ok(());
+        }
+        let mut spans: Vec<(*mut std::ffi::c_void, usize)> = Vec::with_capacity(slots.len() * 8);
+        for &(seq_slot, high_water) in slots {
+            if seq_slot >= self.scratch.max_batch || high_water <= GPU_PREFAULT_TOKS {
+                continue;
+            }
+            for src in 0..4 {
+                let ratio = if src < 3 { 2 } else { 1 };
+                let clen = self.scratch.compress_max_lens[src];
+                let start_comp = (GPU_PREFAULT_TOKS / ratio).min(clen);
+                let end_comp = high_water.div_ceil(ratio).min(clen);
+                if end_comp <= start_comp {
+                    continue;
+                }
+                let comp_count = end_comp - start_comp;
+                let slot_comp_base = seq_slot * clen * ds41::HEAD_DIM;
+                let slot_comp_end = (seq_slot + 1) * clen * ds41::HEAD_DIM;
+                if let Some(sp) = self.scratch.compress_kv[src].aligned_discard_span(
+                    slot_comp_base + start_comp * ds41::HEAD_DIM,
+                    comp_count * ds41::HEAD_DIM,
+                    slot_comp_end,
+                ) {
+                    spans.push(sp);
+                }
+                let slot_idx_base = seq_slot * clen * ds41::INDEX_HEAD_DIM;
+                let slot_idx_end = (seq_slot + 1) * clen * ds41::INDEX_HEAD_DIM;
+                if let Some(sp) = self.scratch.index_k[src].aligned_discard_span(
+                    slot_idx_base + start_comp * ds41::INDEX_HEAD_DIM,
+                    comp_count * ds41::INDEX_HEAD_DIM,
+                    slot_idx_end,
+                ) {
+                    spans.push(sp);
+                }
+            }
+        }
+        if !spans.is_empty() {
+            // SAFETY: all `seq_slot`s are retired (in `free_slots`), `prefill_async_in_flight` is
+            // false on rank 0, and `self.stream` is the sole stream accessing `compress_kv` and
+            // `index_k`, so the discard executes strictly in stream order after prior accesses.
+            let _ = unsafe { UvaAtsBuf::<u16>::discard_batch_async(&spans, &self.stream) }?;
+        }
+        Ok(())
+    }
+
+    /// Reclaim `slot_win_blocks` and stale UVM KV tails (`[8K .. high_water)`) for every idle slot
+    /// currently in `free_slots` so retired, cancelled, or failed sequences can neither pin
+    /// orphaned 5 MiB host `WindowBlock`s nor hoard zombie GDDR7 KV pages across long uptimes.
+    /// Returns `true` if any slot resources were reclaimed.
+    pub fn clear_idle_slot_prefix_blocks(
+        &mut self,
+        free_slots: &std::collections::BTreeSet<usize>,
+    ) -> bool {
         let mut reclaimed = false;
+        let mut kv_to_discard: Vec<(usize, usize)> = Vec::new();
         for &slot in free_slots {
             let has_blocks = self.slot_win_blocks.get(slot).is_some_and(|v| !v.is_empty());
             let has_pending = self
@@ -4388,6 +4495,55 @@ impl Gb300ModelRunner {
             if has_blocks || has_pending {
                 self.reset_slot_prefix_blocks(slot);
                 reclaimed = true;
+            }
+            if !self.kv_discard_disabled
+                && let Some(&hw) = self.slot_kv_high_water.get(slot)
+                && hw > GPU_PREFAULT_TOKS
+            {
+                kv_to_discard.push((slot, hw));
+            }
+        }
+        // Defer UVM KV tail discard while another active slot has an async prefill chunk in flight
+        // so we never stall pipelined 8K prefill chunks with a 4-GPU sync barrier.
+        if !kv_to_discard.is_empty() && !self.is_probe_mode && !self.prefill_async_in_flight {
+            let follower_ok = if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::DiscardIdleSlotsKv {
+                    slots: kv_to_discard.clone(),
+                })
+            } else {
+                Ok(())
+            };
+            let local_res = self.discard_slots_kv_tail_local(&kv_to_discard);
+            let wait_res = if let Some(ref followers) = self.tp_followers
+                && follower_ok.is_ok()
+            {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            match (follower_ok, local_res, wait_res) {
+                (Ok(()), Ok(()), Ok(())) => {
+                    for &(slot, _) in &kv_to_discard {
+                        if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
+                            *hw = GPU_PREFAULT_TOKS;
+                        }
+                    }
+                    reclaimed = true;
+                }
+                (f_err, l_err, w_err) => {
+                    tracing::warn!(
+                        ?f_err,
+                        ?l_err,
+                        ?w_err,
+                        "discard_slots_kv_tail_local failed; disabling further idle UVM KV discards"
+                    );
+                    self.kv_discard_disabled = true;
+                    for &(slot, _) in &kv_to_discard {
+                        if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
+                            *hw = GPU_PREFAULT_TOKS;
+                        }
+                    }
+                }
             }
         }
         if reclaimed {

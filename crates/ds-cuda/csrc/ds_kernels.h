@@ -19,6 +19,7 @@ int ds_cuda_free_uva_pinned(void* ptr);
 int ds_cuda_malloc_managed(void** ptr, size_t bytes);
 int ds_cuda_free_managed(void* ptr);
 int ds_cuda_advise_cpu_preferred(const void* ptr, size_t bytes);
+int ds_cuda_discard_managed_batch(void** ptrs, size_t* sizes, size_t count, ds_stream_t stream);
 int ds_cuda_set_device(int device_id);
 int ds_cuda_get_device_count(int* out_count);
 

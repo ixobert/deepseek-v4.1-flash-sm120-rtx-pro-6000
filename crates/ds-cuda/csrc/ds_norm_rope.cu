@@ -95,6 +95,19 @@ int ds_cuda_advise_cpu_preferred(const void* ptr, size_t bytes) {
     return static_cast<int>(cudaMemAdvise(ptr, bytes, cudaMemAdviseSetPreferredLocation, loc));
 }
 
+int ds_cuda_discard_managed_batch(void** ptrs, size_t* sizes, size_t count, ds_stream_t stream) {
+    if (!ptrs || !sizes || count == 0) return 0;
+    if (!stream) return static_cast<int>(cudaErrorInvalidValue);
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 12080)
+    // Stream-ordered UVM discard: frees backing GDDR7/host pages for dead KV ranges without
+    // PCIe migration overhead. Requires a non-NULL stream.
+    return static_cast<int>(
+        cudaMemDiscardBatchAsync(ptrs, sizes, count, 0ULL, static_cast<cudaStream_t>(stream)));
+#else
+    return static_cast<int>(cudaErrorNotSupported);
+#endif
+}
+
 int ds_cuda_memcpy_h2d(void* dst, const void* src, size_t bytes, ds_stream_t stream) {
     return static_cast<int>(
         cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, static_cast<cudaStream_t>(stream)));

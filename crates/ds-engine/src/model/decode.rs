@@ -445,6 +445,11 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         let b = token_ids.len();
+        for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
+            if let (Ok(slot_u), Ok(pos_u)) = (usize::try_from(slot_i32), usize::try_from(pos_i32)) {
+                self.record_slot_kv_high_water(slot_u, pos_u.saturating_add(1));
+            }
+        }
         self.flush_async_prefill()?;
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
         flight.set_subop(FlightSubop::GpuExec);
@@ -776,6 +781,11 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
+        for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
+            if let (Ok(slot_u), Ok(pos_u)) = (usize::try_from(slot_i32), usize::try_from(pos_i32)) {
+                self.record_slot_kv_high_water(slot_u, pos_u.saturating_add(1));
+            }
+        }
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
         flight.set_subop(FlightSubop::GpuExec);
 
@@ -988,6 +998,11 @@ impl Gb300ModelRunner {
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
+        for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
+            if let (Ok(slot_u), Ok(pos_u)) = (usize::try_from(slot_i32), usize::try_from(pos_i32)) {
+                self.record_slot_kv_high_water(slot_u, pos_u.saturating_add(1));
+            }
+        }
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, b);
         flight.set_subop(FlightSubop::GpuExec);
 

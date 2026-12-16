@@ -42,8 +42,9 @@ const MAX_TAG_ROW_ID: u64 = (1u64 << 31) - 2; // row_id + 1 must fit in 31 bits 
 /// + cuBLASLt workspaces have ample headroom.
 const MIN_FREE_GDDR7_RESERVE_BYTES: usize = 4 * 1024 * 1024 * 1024; // 4.0 GiB
 
-/// Default per-GPU GDDR7 Engram cache budget in GiB (8 GiB/GPU = 32 GiB across TP=4).
-pub const DEFAULT_ENGRAM_GPU_CACHE_GIB_PER_GPU: f64 = 8.0;
+/// Default per-GPU GDDR7 Engram cache budget in GiB (6 GiB/GPU = 24 GiB across TP=4,
+/// preserving +2 GiB/GPU extra GDDR7 KV headroom alongside 97.6M hot Engram rows).
+pub const DEFAULT_ENGRAM_GPU_CACHE_GIB_PER_GPU: f64 = 6.0;
 
 /// Compute the deterministic per-layer 4-way set count for one GPU from
 /// `DS_ENGRAM_GPU_CACHE_GIB_PER_GPU` (`0` disables the GPU Engram cache).

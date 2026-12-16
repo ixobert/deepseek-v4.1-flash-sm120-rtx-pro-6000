@@ -97,6 +97,9 @@ impl Gb300ModelRunner {
         let max_k = self.max_prefill_chunk();
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
         let chunk_end = start_pos.saturating_add(k);
+        if let Ok(slot_idx) = usize::try_from(seq_slot) {
+            self.record_slot_kv_high_water(slot_idx, chunk_end);
+        }
         let has_img = encoded_images.is_some_and(|imgs| {
             imgs.iter()
                 .any(|im| im.start < chunk_end && im.start.saturating_add(im.data.span_len) > start_pos)
@@ -216,6 +219,9 @@ impl Gb300ModelRunner {
         encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
+        if let Ok(slot_idx) = usize::try_from(seq_slot) {
+            self.record_slot_kv_high_water(slot_idx, start_pos.saturating_add(tokens.len()));
+        }
         if self.tp_followers.is_some() || (self.engram_gpu_active && self.engram_gpu_coordinator.is_some()) {
             static PROF_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let prof = *PROF_PREFILL.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());

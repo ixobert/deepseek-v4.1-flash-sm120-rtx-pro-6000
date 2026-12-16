@@ -749,6 +749,8 @@ impl Gb300ModelRunner {
 
         let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
         let t_rest0 = if prof { Some(Instant::now()) } else { None };
+        // Record high-water before H2D copies so even a partial failure is still discarded on slot free.
+        self.record_slot_kv_high_water(seq_slot, best_len);
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::RestorePrefixSnapshot {
                 seq_slot,
@@ -1228,6 +1230,7 @@ impl Gb300ModelRunner {
         if let Some(ref followers) = self.tp_followers {
             followers.wait_all()?;
         }
+        self.slot_kv_high_water.fill(0);
         Ok(())
     }
 

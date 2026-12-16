@@ -1,7 +1,7 @@
 //! Continuous-batching async inference scheduler with prefix-cached KV management
 //! and arena-backed zero-churn decode steps.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -573,7 +573,7 @@ impl EngineHandle {
                 let mut kv = PagedKvAllocator::new(kv_blocks);
                 let mut waiting: VecDeque<PendingJob> = VecDeque::new();
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
-                let mut free_slots: VecDeque<usize> = (0..max_batch).collect();
+                let mut free_slots: BTreeSet<usize> = (0..max_batch).collect();
                 let mut reserved_decode_blocks: usize = 0;
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
                 let mut slot_dspark_synced = [false; MAX_RUNNER_TOKENS];
@@ -825,7 +825,7 @@ impl EngineHandle {
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
-                                            free_slots.push_front(seq.seq_slot);
+                                            free_slots.insert(seq.seq_slot);
                                             let _ = seq.tx.send(StreamEvent::Error(msg));
                                             continue;
                                         }
@@ -1080,7 +1080,7 @@ impl EngineHandle {
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
-                                            free_slots.push_front(seq.seq_slot);
+                                            free_slots.insert(seq.seq_slot);
                                             let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                         }
                                     }
@@ -1221,7 +1221,7 @@ impl EngineHandle {
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
-                                                    free_slots.push_front(seq.seq_slot);
+                                                    free_slots.insert(seq.seq_slot);
                                                     let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                                 }
                                             }
@@ -1377,7 +1377,7 @@ impl EngineHandle {
                                                     kv.release_blocks(&seq.kv_blocks);
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
-                                                    free_slots.push_front(seq.seq_slot);
+                                                    free_slots.insert(seq.seq_slot);
                                                     let _ =
                                                         seq.tx.send(StreamEvent::Error(msg.clone()));
                                                 }
@@ -1549,7 +1549,7 @@ impl EngineHandle {
                                             kv.release_blocks(&seq.kv_blocks);
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
-                                            free_slots.push_front(seq.seq_slot);
+                                            free_slots.insert(seq.seq_slot);
                                             let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                         }
                                         drop(batch_tids);
@@ -1621,7 +1621,7 @@ impl EngineHandle {
                                     kv.release_blocks(&seq.kv_blocks);
                                     reserved_decode_blocks =
                                         reserved_decode_blocks.saturating_sub(seq.reserved_decode_blocks);
-                                    free_slots.push_front(seq.seq_slot);
+                                    free_slots.insert(seq.seq_slot);
                                     let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
                                 }
                                 drop(batch_tids);
@@ -1841,6 +1841,13 @@ fn effective_output_budget(mode: EngineMode, req: &GenerationRequest) -> usize {
     }
 }
 
+/// Cap upfront decode KV-block reservation per admitted sequence (512 blocks = 8,192 tokens)
+/// so requests that omit `max_tokens` (defaulting to up to `1M - prompt_len`) or pass huge
+/// caps (`131K–256K`) do not hoard >50% of the KV pool at admission and serialize concurrency.
+/// Sequences still grow dynamically up to `max_output_tokens` as decode progresses, while
+/// strictly respecting peer reservations (`kv.free_blocks() > *reserved_decode_blocks`).
+const MAX_UPFRONT_DECODE_RESERVATION_BLOCKS: usize = 512;
+
 #[expect(
     clippy::too_many_arguments,
     reason = "admission owns the waiting/active/KV/slot state machine together; spliting it would only pass the same 8 borrows on"
@@ -1853,7 +1860,7 @@ fn admit_waiting_sequences(
     waiting: &mut VecDeque<PendingJob>,
     active: &mut Vec<ActiveSeq>,
     kv: &mut PagedKvAllocator,
-    free_slots: &mut VecDeque<usize>,
+    free_slots: &mut BTreeSet<usize>,
     reserved_decode_blocks: &mut usize,
     max_batch: usize,
     mode: EngineMode,
@@ -1921,11 +1928,13 @@ fn admit_waiting_sequences(
         let total_prompt_blocks = job.req.prompt_tokens.len().div_ceil(KV_BLOCK_TOKENS);
         let total_blocks = total_tokens.div_ceil(KV_BLOCK_TOKENS);
         let decode_blocks_needed = total_blocks.saturating_sub(total_prompt_blocks);
+        let decode_blocks_reserved =
+            decode_blocks_needed.min(MAX_UPFRONT_DECODE_RESERVATION_BLOCKS);
 
         let (mut blocks, matched_cached_tokens) = kv.match_prefix(&job.req.prompt_tokens);
         let cached_tokens = effective_cached_tokens(mode, matched_cached_tokens);
         let prompt_new_blocks = total_prompt_blocks.saturating_sub(blocks.len());
-        let total_new_blocks_needed = prompt_new_blocks.saturating_add(decode_blocks_needed);
+        let total_new_blocks_needed = prompt_new_blocks.saturating_add(decode_blocks_reserved);
         let available_free_blocks = kv.free_blocks().saturating_sub(*reserved_decode_blocks);
 
         if total_new_blocks_needed > available_free_blocks {
@@ -1975,13 +1984,13 @@ fn admit_waiting_sequences(
             continue;
         }
 
-        let Some(seq_slot) = free_slots.pop_front() else {
+        let Some(seq_slot) = free_slots.pop_first() else {
             kv.release_blocks(&blocks);
             deferred.push_back(job);
             break;
         };
 
-        *reserved_decode_blocks += decode_blocks_needed;
+        *reserved_decode_blocks += decode_blocks_reserved;
         let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
         let scripted = if matches!(mode, EngineMode::Mock | EngineMode::Gb300Probe) {
             Some(build_coding_agent_chunks(
@@ -2009,7 +2018,7 @@ fn admit_waiting_sequences(
             image_keys: job.image_keys,
             tx: job.tx,
             kv_blocks: blocks,
-            reserved_decode_blocks: decode_blocks_needed,
+            reserved_decode_blocks: decode_blocks_reserved,
             cached_tokens,
             generated: 0,
             queued_at: job.queued_at,
@@ -2140,7 +2149,7 @@ fn record_aborted_seq(
 fn prune_cancelled_active(
     active: &mut Vec<ActiveSeq>,
     kv: &mut PagedKvAllocator,
-    free_slots: &mut VecDeque<usize>,
+    free_slots: &mut BTreeSet<usize>,
     reserved_decode_blocks: &mut usize,
     metrics: Option<&EngineMetrics>,
     slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
@@ -2163,7 +2172,7 @@ fn prune_cancelled_active(
             kv.release_blocks(&cancelled.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(cancelled.reserved_decode_blocks);
-            free_slots.push_front(cancelled.seq_slot);
+            free_slots.insert(cancelled.seq_slot);
         } else {
             i += 1;
         }
@@ -2183,7 +2192,7 @@ fn deliver_step_and_retire(
     gpu_tokens: Option<&[u32]>,
     tokenizer: Option<&DeepSeekTokenizer>,
     kv: &mut PagedKvAllocator,
-    free_slots: &mut VecDeque<usize>,
+    free_slots: &mut BTreeSet<usize>,
     reserved_decode_blocks: &mut usize,
     stats_tx: Option<&StatsBus>,
     metrics: Option<&EngineMetrics>,
@@ -2296,6 +2305,10 @@ fn deliver_step_and_retire(
                 if seq.reserved_decode_blocks > 0 {
                     seq.reserved_decode_blocks -= 1;
                     *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(1);
+                } else if kv.free_blocks() <= *reserved_decode_blocks {
+                    // Never steal a block reserved for another admitted sequence.
+                    decode_oom = true;
+                    break;
                 }
                 if let Some(bid) = kv.alloc_block(None) {
                     seq.kv_blocks.push(bid);
@@ -2311,7 +2324,7 @@ fn deliver_step_and_retire(
             kv.release_blocks(&failed.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(failed.reserved_decode_blocks);
-            free_slots.push_front(failed.seq_slot);
+            free_slots.insert(failed.seq_slot);
             let _ = failed
                 .tx
                 .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
@@ -2369,7 +2382,7 @@ fn deliver_step_and_retire(
             kv.release_blocks(&done.kv_blocks);
             *reserved_decode_blocks =
                 reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
-            free_slots.push_front(done.seq_slot);
+            free_slots.insert(done.seq_slot);
             let _ = done.tx.send(StreamEvent::Finished {
                 finish_reason: reason,
                 prompt_tokens: done.req.prompt_tokens.len(),
@@ -2470,7 +2483,7 @@ fn emit_gb300_tokens_and_retire(
     idx: usize,
     emitted_tokens: &[u32],
     kv: &mut PagedKvAllocator,
-    free_slots: &mut VecDeque<usize>,
+    free_slots: &mut BTreeSet<usize>,
     reserved_decode_blocks: &mut usize,
     slot_dspark_steps: &[usize; MAX_RUNNER_TOKENS],
     slot_dspark_drafts: &[usize; MAX_RUNNER_TOKENS],
@@ -2539,6 +2552,10 @@ fn emit_gb300_tokens_and_retire(
             if seq.reserved_decode_blocks > 0 {
                 seq.reserved_decode_blocks -= 1;
                 *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(1);
+            } else if kv.free_blocks() <= *reserved_decode_blocks {
+                // Never steal a block reserved for another admitted sequence.
+                decode_oom = true;
+                break;
             }
             if let Some(bid) = kv.alloc_block(None) {
                 seq.kv_blocks.push(bid);
@@ -2561,7 +2578,7 @@ fn emit_gb300_tokens_and_retire(
         kv.release_blocks(&failed.kv_blocks);
         *reserved_decode_blocks =
             reserved_decode_blocks.saturating_sub(failed.reserved_decode_blocks);
-        free_slots.push_front(failed.seq_slot);
+        free_slots.insert(failed.seq_slot);
         let _ = failed
             .tx
             .send(StreamEvent::Error("KV cache pool exhausted during decode".to_string()));
@@ -2643,7 +2660,7 @@ fn emit_gb300_tokens_and_retire(
         kv.release_blocks(&done.kv_blocks);
         *reserved_decode_blocks =
             reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
-        free_slots.push_front(done.seq_slot);
+        free_slots.insert(done.seq_slot);
         let _ = done.tx.send(StreamEvent::Finished {
             finish_reason: reason,
             prompt_tokens: done.req.prompt_tokens.len(),
@@ -2737,7 +2754,7 @@ mod tests {
     #[test]
     fn scheduler_prunes_cancelled_waiting_and_active_reclaiming_slots_and_kv() {
         let mut kv = PagedKvAllocator::new(8);
-        let mut free_slots: VecDeque<usize> = VecDeque::new(); // saturated (0 free slots)
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new(); // saturated (0 free slots)
         let mut waiting: VecDeque<PendingJob> = VecDeque::new();
         let mut reserved_decode_blocks = 1usize;
 
@@ -2858,7 +2875,7 @@ mod tests {
     )]
     fn deliver_step_and_retire_preserves_token_index_when_first_row_finishes() {
         let mut kv = PagedKvAllocator::new(8);
-        let mut free_slots: VecDeque<usize> = VecDeque::new();
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new();
         let mut reserved_decode_blocks = 0usize;
         let (tx_a, rx_a) = flume::unbounded();
         let (tx_b, rx_b) = flume::unbounded();
@@ -3011,7 +3028,7 @@ mod tests {
     fn allocator_exhaustion_defers_rejects_impossible_and_reclaims_decode_blocks() {
         // Pool with 4 blocks (64 tokens total), batch capacity 2.
         let mut kv = PagedKvAllocator::new(4);
-        let mut free_slots: VecDeque<usize> = (0..2).collect();
+        let mut free_slots: BTreeSet<usize> = (0..2).collect();
         let mut waiting: VecDeque<PendingJob> = VecDeque::new();
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut reserved_decode_blocks = 0usize;
@@ -3155,7 +3172,7 @@ mod tests {
     fn decode_pool_exhaustion_emits_error_and_reclaims_instead_of_skipping_block() {
         // Pool with 1 block total; active seq holds that 1 block without decode reservation.
         let mut kv = PagedKvAllocator::new(1);
-        let mut free_slots: VecDeque<usize> = VecDeque::new();
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new();
         let mut reserved_decode_blocks = 0usize;
         let b0 = kv.alloc_block(None).unwrap();
         assert_eq!(kv.free_blocks(), 0);
@@ -3222,7 +3239,7 @@ mod tests {
     #[test]
     fn zero_output_8192_probe_completes_without_scheduling_or_failing_live_peer() {
         let mut kv = PagedKvAllocator::new(600);
-        let mut free_slots: VecDeque<usize> = (0..2).collect();
+        let mut free_slots: BTreeSet<usize> = (0..2).collect();
         let mut waiting: VecDeque<PendingJob> = VecDeque::new();
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut reserved_decode_blocks = 0usize;
@@ -3297,7 +3314,7 @@ mod tests {
     fn deferred_queue_head_does_not_block_impossible_rejection_or_smaller_fitting_job() {
         // Pool with 4 blocks (64 tokens), batch capacity 3.
         let mut kv = PagedKvAllocator::new(4);
-        let mut free_slots: VecDeque<usize> = (0..3).collect();
+        let mut free_slots: BTreeSet<usize> = (0..3).collect();
         let mut waiting: VecDeque<PendingJob> = VecDeque::new();
         let mut active: Vec<ActiveSeq> = Vec::new();
         let mut reserved_decode_blocks = 0usize;
@@ -3359,6 +3376,206 @@ mod tests {
         assert_eq!(waiting[0].req.request_id, "B-deferred");
         let active_ids: Vec<&str> = active.iter().map(|s| s.req.request_id.as_str()).collect();
         assert_eq!(active_ids, vec!["A", "D-small"]);
+    }
+
+    #[test]
+    fn uncapped_max_tokens_requests_admit_concurrently_without_serializing_pool() {
+        // Production-scale pool (128,250 blocks = 2.05M tokens): 4 concurrent requests each
+        // requesting full remaining 1M context (~1,000,000 max_output_tokens) must ALL admit
+        // simultaneously instead of serializing at running=1, waiting=3.
+        let mut kv = PagedKvAllocator::new(128_250);
+        let mut free_slots: BTreeSet<usize> = (0..16).collect();
+        let mut waiting: VecDeque<PendingJob> = VecDeque::new();
+        let mut active: Vec<ActiveSeq> = Vec::new();
+        let mut reserved_decode_blocks = 0usize;
+
+        let mut _rxs = Vec::with_capacity(4);
+        for i in 0..4 {
+            let (tx, rx) = flume::unbounded();
+            _rxs.push(rx);
+            let prompt_len = 32_768;
+            waiting.push_back(PendingJob {
+                req: GenerationRequest {
+                    request_id: format!("uncapped-{i}"),
+                    prompt_tokens: vec![100 + i; prompt_len],
+                    max_output_tokens: GB300_ACTUAL_MAX_CONTEXT_TOKENS - prompt_len,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: false,
+                    has_tools: false,
+                    thinking_enabled: true,
+                    images: Vec::new(),
+                    structured_output: None,
+                },
+                tx,
+                image_keys: Vec::new(),
+                queued_at: Instant::now(),
+            });
+        }
+
+        admit_waiting_sequences(
+            &mut waiting,
+            &mut active,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            16,
+            EngineMode::Gb300Full,
+            2,
+        );
+
+        assert_eq!(active.len(), 4, "all 4 uncapped requests must admit concurrently");
+        assert!(waiting.is_empty(), "none should remain jammed in waiting");
+        assert_eq!(
+            reserved_decode_blocks,
+            4 * MAX_UPFRONT_DECODE_RESERVATION_BLOCKS
+        );
+        assert!(kv.free_blocks() >= reserved_decode_blocks);
+    }
+
+    #[test]
+    fn dynamic_decode_growth_respects_peer_reserved_decode_blocks() {
+        // Pool with 3 blocks total:
+        // - Seq A holds 1 prompt block and has 0 remaining upfront decode reservation.
+        // - Seq B holds 1 prompt block and has 1 reserved decode block.
+        // Remaining free_blocks = 1 == reserved_decode_blocks, so Seq A must NOT steal Seq B's
+        // reserved block when growing to a 2nd block.
+        let mut kv = PagedKvAllocator::new(3);
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut reserved_decode_blocks = 1usize;
+        let ba = kv.alloc_block(None).unwrap();
+        let bb = kv.alloc_block(None).unwrap();
+        assert_eq!(kv.free_blocks(), 1);
+
+        let (tx_a, rx_a) = flume::unbounded();
+        let (tx_b, _rx_b) = flume::unbounded();
+        // Place `B-reserved` at index 0 and `A-overflow` at index 1 so `deliver_step_and_retire`
+        // (which iterates in reverse) visits `A-overflow` FIRST while `kv.free_blocks() == 1 ==
+        // reserved_decode_blocks`. If the peer-reservation guard were missing, `A-overflow` would
+        // steal `B-reserved`'s block and break `B-reserved`.
+        let mut active = vec![
+            ActiveSeq {
+                req: GenerationRequest {
+                    request_id: "B-reserved".into(),
+                    prompt_tokens: vec![6; 16],
+                    max_output_tokens: 16,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: true,
+                    has_tools: false,
+                    thinking_enabled: false,
+                    images: Vec::new(),
+                    structured_output: None,
+                },
+                image_keys: Vec::new(),
+                tx: tx_b,
+                kv_blocks: vec![bb],
+                reserved_decode_blocks: 1,
+                cached_tokens: 0,
+                seq_slot: 1,
+                prefill_idx: 16,
+                engram_hist: [2, 2, 2],
+                pos: 16,
+                generated: 0,
+                last_token: 6,
+                rng_state: 0,
+                queued_at: Instant::now(),
+                started_at: Instant::now(),
+                first_token_at: None,
+                last_token_at: None,
+                prompt_stats_sent: true,
+                scripted_chunks: None,
+                encoded_images: Vec::new(),
+                images_encoded_done: true,
+                prefix_checked: true,
+                constraint: None,
+            },
+            ActiveSeq {
+                req: GenerationRequest {
+                    request_id: "A-overflow".into(),
+                    prompt_tokens: vec![5; 16],
+                    max_output_tokens: 100,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: true,
+                    has_tools: false,
+                    thinking_enabled: false,
+                    images: Vec::new(),
+                    structured_output: None,
+                },
+                image_keys: Vec::new(),
+                tx: tx_a,
+                kv_blocks: vec![ba],
+                reserved_decode_blocks: 0,
+                cached_tokens: 0,
+                seq_slot: 0,
+                prefill_idx: 16,
+                engram_hist: [2, 2, 2],
+                pos: 16,
+                generated: 0,
+                last_token: 5,
+                rng_state: 0,
+                queued_at: Instant::now(),
+                started_at: Instant::now(),
+                first_token_at: None,
+                last_token_at: None,
+                prompt_stats_sent: true,
+                scripted_chunks: None,
+                encoded_images: Vec::new(),
+                images_encoded_done: true,
+                prefix_checked: true,
+                constraint: None,
+            },
+        ];
+
+        deliver_step_and_retire(
+            &mut active,
+            Some(&[43, 42]),
+            None,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            None,
+            None,
+        );
+
+        assert!(
+            matches!(rx_a.try_recv(), Ok(StreamEvent::Token { .. })),
+            "token emitted before OOM check"
+        );
+        assert!(
+            matches!(rx_a.try_recv(), Ok(StreamEvent::Error(_))),
+            "Seq A must abort cleanly instead of stealing Seq B's reserved block"
+        );
+        // Seq A ran first, hit the peer-reservation guard, and released `ba`; Seq B then ran and
+        // consumed its own reserved block cleanly!
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].req.request_id, "B-reserved");
+        assert_eq!(active[0].kv_blocks.len(), 2);
+        assert_eq!(reserved_decode_blocks, 0);
+        assert_eq!(kv.free_blocks(), 1);
+        assert_eq!(free_slots.into_iter().collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn min_slot_allocator_returns_hot_slots_after_high_concurrency_burst() {
+        // After a C=64 burst where high slots finish last, subsequent low-concurrency admissions
+        // must still receive slots 0..8 (the 262K GDDR7 hot KV tier).
+        let mut free_slots: BTreeSet<usize> = (0..64).collect();
+        let mut allocated = Vec::new();
+        for _ in 0..64 {
+            allocated.push(free_slots.pop_first().unwrap());
+        }
+        assert!(free_slots.is_empty());
+        // Retire in reverse order (slots 63, 62, ..., 0 — worst case for LIFO).
+        for slot in allocated.into_iter().rev() {
+            free_slots.insert(slot);
+        }
+        let next_four: Vec<usize> = (0..4).map(|_| free_slots.pop_first().unwrap()).collect();
+        assert_eq!(next_four, vec![0, 1, 2, 3]);
     }
 
     #[test]

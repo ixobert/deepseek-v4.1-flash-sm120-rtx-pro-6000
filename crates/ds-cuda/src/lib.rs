@@ -149,6 +149,13 @@ pub mod ffi {
         pub fn ds_cuda_free_managed(ptr: *mut c_void) -> i32;
         /// Advises CUDA UVM that a sub-range prefers host RAM residency (`cudaMemLocationTypeHost`).
         pub fn ds_cuda_advise_cpu_preferred(ptr: *const c_void, bytes: usize) -> i32;
+        /// Asynchronously discards backing pages for a batch of managed-memory sub-ranges in stream order.
+        pub fn ds_cuda_discard_managed_batch(
+            ptrs: *mut *mut c_void,
+            sizes: *mut usize,
+            count: usize,
+            stream: DsStream,
+        ) -> i32;
         /// Selects the active CUDA device ordinal for the calling thread.
         pub fn ds_cuda_set_device(device_id: i32) -> i32;
         /// Reports the count of visible CUDA devices.
@@ -2434,6 +2441,94 @@ impl<T: Copy> UvaAtsBuf<T> {
         Ok(bind_len)
     }
 
+    /// Compute a 64 KiB-aligned byte sub-range `[aligned_start, aligned_end)` for
+    /// `cudaMemDiscardBatchAsync` covering `[elem_offset .. elem_offset + elem_count)` within
+    /// the caller's dead-tail boundary `max_elem_end <= self.len`:
+    /// - `aligned_start` is rounded UP to 64 KiB so live hot pages before `elem_offset` are
+    ///   never touched.
+    /// - `aligned_end` is rounded UP to 64 KiB and clamped DOWN to a 64 KiB boundary
+    ///   `<= max_elem_end`, reclaiming any partial final 64 KiB page inside the dead tail while
+    ///   guaranteeing adjacent live regions starting at `max_elem_end` are never touched.
+    #[must_use]
+    pub fn aligned_discard_span(
+        &self,
+        elem_offset: usize,
+        elem_count: usize,
+        max_elem_end: usize,
+    ) -> Option<(*mut c_void, usize)> {
+        if self.ptr.is_null() || elem_count == 0 {
+            return None;
+        }
+        let hard_end_elems = max_elem_end.min(self.len);
+        if elem_offset >= hard_end_elems {
+            return None;
+        }
+        let clamped_count = elem_count.min(hard_end_elems - elem_offset);
+        let elem_sz = std::mem::size_of::<T>();
+        let gran: usize = 65_536; // 64 KiB UVM page granularity (multiple of 4 KiB OS page)
+        let base_addr = dev_addr(self.ptr);
+        let raw_start = base_addr.checked_add(elem_offset.checked_mul(elem_sz)?)?;
+        let raw_end = base_addr.checked_add(
+            elem_offset.checked_add(clamped_count)?.checked_mul(elem_sz)?,
+        )?;
+        let hard_end_addr = base_addr.checked_add(hard_end_elems.checked_mul(elem_sz)?)?;
+        let hard_end_aligned = (hard_end_addr / gran) * gran;
+        let aligned_start = raw_start.div_ceil(gran).checked_mul(gran)?;
+        let aligned_end = raw_end
+            .div_ceil(gran)
+            .checked_mul(gran)?
+            .min(hard_end_aligned);
+        if aligned_end <= aligned_start {
+            return None;
+        }
+        Some((page_addr(aligned_start), aligned_end - aligned_start))
+    }
+
+    /// Discard a batch of managed-memory byte spans in stream order (`cudaMemDiscardBatchAsync`),
+    /// releasing backing GDDR7/host pages for dead KV regions without PCIe migration overhead.
+    ///
+    /// # Safety
+    ///
+    /// Every `(ptr, len)` span in `spans` must lie inside a live `cudaMallocManaged` allocation,
+    /// and no kernel or host thread may concurrently access any byte of those spans while the
+    /// discard executes on `stream`.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `cudaMemDiscardBatchAsync` returns a CUDA error.
+    pub unsafe fn discard_batch_async(
+        spans: &[(*mut c_void, usize)],
+        stream: &CudaStream,
+    ) -> Result<usize> {
+        if spans.is_empty() {
+            return Ok(0);
+        }
+        let mut ptrs: Vec<*mut c_void> = Vec::with_capacity(spans.len());
+        let mut sizes: Vec<usize> = Vec::with_capacity(spans.len());
+        let mut total = 0usize;
+        for &(p, sz) in spans {
+            if !p.is_null() && sz > 0 {
+                ptrs.push(p);
+                sizes.push(sz);
+                total = total.saturating_add(sz);
+            }
+        }
+        if ptrs.is_empty() {
+            return Ok(0);
+        }
+        // SAFETY: caller upholds live managed ranges and stream ordering; `stream` is non-NULL.
+        let ret = unsafe {
+            ffi::ds_cuda_discard_managed_batch(
+                ptrs.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                ptrs.len(),
+                stream.raw(),
+            )
+        };
+        check_cuda(ret, "ds_cuda_discard_managed_batch")?;
+        Ok(total)
+    }
+
     /// Borrows the read-only UVA pointer handed to kernels and to the Grace cores.
     #[inline]
     pub fn as_ptr(&self) -> *const T {
@@ -4084,6 +4179,35 @@ mod tests {
         assert!(
             bound >= 6 * 1024 * 1024,
             "expected >= 6 MiB advised to Host, got {bound} bytes"
+        );
+    }
+
+    #[test]
+    fn uva_ats_buf_discard_batch_preserves_hot_prefix() {
+        let _dev = Gb300Device::init().expect("CUDA device init");
+        let stream = CudaStream::new().expect("CUDA stream");
+        // 8 MiB managed buffer: 1 MiB hot prefix + 7 MiB discardable tail.
+        let n_elems = 4 * 1024 * 1024;
+        let hot_elems = 512 * 1024;
+        let mut buf = UvaAtsBuf::<u16>::alloc(n_elems).expect("UvaAtsBuf::alloc");
+        buf.as_mut_slice()[..hot_elems].fill(0x1234);
+        buf.as_mut_slice()[hot_elems..].fill(0x5678);
+        let span = buf
+            .aligned_discard_span(hot_elems, n_elems - hot_elems, n_elems)
+            .expect("aligned_discard_span must produce a valid span");
+        let spans = [span];
+        // SAFETY: `span` is inside live `buf` and nothing accesses it concurrently.
+        let discarded = unsafe { UvaAtsBuf::<u16>::discard_batch_async(&spans, &stream) }
+            .expect("cudaMemDiscardBatchAsync must succeed on SM120");
+        stream.sync().expect("stream sync after discard");
+        assert!(
+            discarded >= 6 * 1024 * 1024,
+            "expected >= 6 MiB discarded, got {discarded} bytes"
+        );
+        // Hot prefix must remain bit-exact and untouched.
+        assert!(
+            buf.as_slice()[..hot_elems].iter().all(|&v| v == 0x1234),
+            "hot prefix corrupted by tail discard"
         );
     }
 
