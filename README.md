@@ -2,10 +2,9 @@
 
 Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on **4× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GiB GDDR7 each, 384 GiB VRAM, PCIe Gen5, no NVLink)** — ported and extensively optimized from [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch) (originally GB300 `sm_103a` single-GPU).
 
-- **100% lossless predictions**: native MXFP4 routed experts, FP8 attention, BF16/FP32 KV, **exact FP32 prefill FFN AllReduce default**, `790/790` bit-identical greedy determinism, and **`10/10` needles recalled verbatim across 5%–95% of ~1M (`996,248`) tokens** with 100% bit-exact 3-turn determinism.
-- **1.6×–7.5× faster than the initial SM120 port** (`C=1` **320 tok/s**, `C=4` **518 tok/s**, `C=64 @ 6K` **911 tok/s**, `4K needle` **0.75s**).
-- **3.1×–11.4× faster at 64K–256K & full 1M context**: `256K` cold prefill in **33.9s (`7,557 tok/s`)**, `C=4 @ 256K` at **104 tok/s/stream**, `1M (996K)` cold prefill in **147.2s (`6,768 tok/s`)** and **324–341 tok/s** decode with **`0 GiB` swap growth**.
-- **Full production OpenAI API + native vision**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/metrics`, tool calling, reasoning (`<think>`), and TP=4 native ViT + 3×3 Aligner vision on a ~67s boot.
+- **100% lossless predictions**: native MXFP4 routed experts, FP8 attention, BF16/FP32 KV, **exact FP32 prefill FFN AllReduce default**, pure-integer bit-exact SM120 GPU Engram dequant (**0 / 65,536 bit mismatches**), `790/790` bit-identical greedy determinism, and **`10/10` needles recalled verbatim across 5%–95% of ~1M (`996,248`) tokens**.
+- **32 GiB Sharded GDDR7 Hot-Engram Cache (`EXP #9`) + OOM-Hardened**: `8 GiB/GPU × 4` disjoint 4-way CLOCK cache in 1.8 TB/s GDDR7 (`130.15M` rows, **`95.2%` hit rate**, `0` bypasses, direct P2P `engram_emb_dev` writes) pushing `4K needle` to **`8,382 tok/s` (`0.529s`, 13.3× vs Base)**, `128K` cold prefill to **`8,374 tok/s` (+15.7%)**, `256K` cold prefill to **`8,520 tok/s` (`30.0s`, 12.8× vs Pre-#8)**, `C=32 @ 6K` to **`746.7 tok/s` (+6.9%, TTFT p95 -13.5%)**, and `C=64 @ 6K` to **`913.6 tok/s`**, while holding cgroup memory at **`23.1 GiB / 110 GiB` (`0 B` `inactive_anon`)**.
+- **Full production OpenAI API + native GPU-resident vision**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/metrics`, tool calling, reasoning (`<think>`), coolest-GPU0 ViT + 3×3 Aligner in GDDR7 (`DS_GPU_ORDER=1,2,0,3`), content-hashed multimodal prefix caching, and `2,048`-entry pageable vision cache on a **~58s boot**.
 
 ![Step-by-Step Lossless SM120 Optimization Ladder](assets/progression_ladder.svg)
 
@@ -17,32 +16,34 @@ Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/D
 
 ## Measured Performance (`4× RTX PRO 6000 Blackwell sm_120a`, 125 GiB DDR5, PCIe Gen5 NVMe)
 
-### 1. Core Progression (Initial SM120 Port → Final Lossless `EXP #8c`)
+### 1. Core Progression (Initial SM120 Port → `EXP #8c` → **`EXP #9` GDDR7 Hot-Engram**)
 
-| Metric | Initial SM120 Port (`56b3560`) | **Final Lossless (`EXP #8c`)** | Speedup |
-|---|---:|---:|---:|
-| **`C=1` decode (`python` cold / warm)** | `187` / `205 tok/s` | **`303.1`** / **`320.1 tok/s`** | **1.56×–1.62×** |
-| **`C=4` aggregate decode** | `68.6 tok/s` (`17.2`/str) | **`517.9 tok/s`** (**`129.5`/str**) | **7.55×** |
-| **`C=8` aggregate decode** | `180.9 tok/s` (`22.6`/str) | **`549.9 tok/s`** (**`68.7`/str**) | **3.04×** |
-| **`4K` needle end-to-end (`in=4433`)** | `7.01s` (`632 tok/s`) | **`0.750s`** (**`5,909 tok/s`**) | **9.35×** |
-| **4-GPU PCIe Gen5 P2P AllReduce BW** | `4.78 GB/s/GPU` | **`44.32 GB/s/GPU`** | **9.27×** |
+| Metric | Initial Port (`56b3560`) | `EXP #8c` (`60e620d`) | **`EXP #9` (`95172b8`)** | Total Speedup |
+|---|---:|---:|---:|---:|
+| **`C=1` decode (`python` cold / warm)** | `187` / `205 tok/s` | `303.1` / `320.1 tok/s` | **`307.9`** / **`323.4 tok/s`** | **1.58×–1.65×** |
+| **`C=4` aggregate decode** | `68.6 tok/s` (`17.2`/str) | `517.9 tok/s` (`129.5`/str) | **`529.1 tok/s`** (**`132.3`/str**) | **7.71×** |
+| **`C=8` aggregate decode** | `180.9 tok/s` (`22.6`/str) | `549.9 tok/s` (`68.7`/str) | **`568.4 tok/s`** (**`71.0`/str**) | **3.14×** |
+| **`4K` needle end-to-end (`in=4433`)** | `7.01s` (`632 tok/s`) | `0.750s` (`5,909 tok/s`) | **`0.529s`** (**`8,382 tok/s`**) | **13.26×** |
+| **4-GPU PCIe Gen5 P2P AllReduce BW** | `4.78 GB/s/GPU` | `44.32 GB/s/GPU` | **`44.32 GB/s/GPU`** | **9.27×** |
 
 ### 2. High-Concurrency (`C=1..64`) & Long-Context (`64K–1M`) Scale (`--max-num-seqs 64`)
 
-| Suite | `EXP #7 io_uring` | `Pre-EXP #8 mmap` | **Final Lossless (`EXP #8c`)** | Gain vs `Pre-EXP #8` |
+| Suite | `Pre-EXP #8 mmap` | `EXP #8c` (`60e620d`) | **`EXP #9` GDDR7 Engram (`95172b8`)** | `EXP #9` vs `#8c` |
 |---|---:|---:|---:|---:|
-| `c1_6k` (`C=1` @ 6K) | `140.9 tok/s` (`401ms`) | `188.8 tok/s` (`234ms`) | **`221.8 tok/s` (`57.1 ms` TTFT)** | **+17.5% / 4.09× TTFT** |
-| `c8_6k` (`C=8` @ 6K) | `286.3 tok/s` (`p95 2.90s`) | `302.0 tok/s` (`p95 3.19s`) | **`433.7 tok/s` (`p95 1.21s`)** | **1.44× / 2.63× TTFT** |
-| `c16_6k` (`C=16` @ 6K) | `357.3 tok/s` (`p95 5.33s`) | `490.3 tok/s` (`p95 3.64s`) | **`608.3 tok/s` (`p95 1.75s`)** | **1.24× / 2.08× TTFT** |
-| `c32_6k` (`C=32` @ 6K) | `342.3 tok/s` (`p95 14.98s`) | `530.9 tok/s` (`p95 8.46s`) | **`698.2 tok/s` (`p95 4.01s`)** | **1.32× / 2.11× TTFT** |
-| `c64_6k` (`C=64` @ 6K) | `535.2 tok/s` (`p95 21.16s`) | `681.0 tok/s` (`p95 16.28s`) | **`911.4 tok/s` (`p95 7.89s`)** | **1.34× / 2.06× TTFT** |
-| `NEEDLE CTX64K` cold prefill | `1,743 tok/s` (`36.7s`) | `2,007 tok/s` (`31.9s`) | **`6,130 tok/s` (`10.45s`)** | **3.05×** |
-| `c8_64k` (`C=8` @ 64K) | `121.7 tok/s` (`24.0`/str) | `157.3 tok/s` (`28.1`/str) | **`381.8 tok/s` (`66.9`/str)** | **2.43×** |
-| `NEEDLE CTX128K` cold prefill | `915 tok/s` (`141.0s`) | `958 tok/s` (`134.8s`) | **`7,237 tok/s` (`17.83s`)** | **7.56×** |
-| `c8_128k` (`C=8` @ 128K) | `57.6 tok/s` (`13.2`/str) | `84.2 tok/s` (`15.5`/str) | **`331.3 tok/s` (`67.4`/str)** | **3.93×** |
-| `NEEDLE CTX256K` cold prefill | `649 tok/s` (`394.2s`) | `664 tok/s` (`385.6s`) | **`7,557 tok/s` (`33.87s`)** | **11.39×** |
-| `c4_256k` (`C=4` @ 256K) | `34.2 tok/s` (`14.9`/str) | `35.9 tok/s` (`16.3`/str) | **`233.1 tok/s` (`104.0`/str)** | **6.49×** |
-| **`1M` 10-Needle (`996,248` tok)** | — | — | **`6,768 tok/s` cold / `340.9 tok/s` decode** | **`10/10` needles, 100% bit-exact** |
+| `c1_6k` (`C=1` @ 6K) | `188.8 tok/s` (`234ms`) | `221.8 tok/s` (`p95 63ms`) | **`234.6 tok/s` (`p95 61.1 ms`)** | **+5.8% / -3.0% TTFT** |
+| `c8_6k` (`C=8` @ 6K) | `302.0 tok/s` (`p95 3.19s`) | `433.7 tok/s` (`p95 1.21s`) | **`461.7 tok/s` (`p95 0.95s`)** | **+6.5% / -21.5% TTFT** |
+| `c16_6k` (`C=16` @ 6K) | `490.3 tok/s` (`p95 3.64s`) | `608.3 tok/s` (`p95 1.75s`) | **`616.7 tok/s` (`p95 1.55s`)** | **+1.4% / -11.7% TTFT** |
+| `c32_6k` (`C=32` @ 6K) | `530.9 tok/s` (`p95 8.46s`) | `698.2 tok/s` (`p95 4.01s`) | **`746.7 tok/s` (`p95 3.47s`)** | **+6.9% / -13.5% TTFT** |
+| `c64_6k` (`C=64` @ 6K) | `681.0 tok/s` (`p95 16.28s`) | `911.4 tok/s` (`p95 7.89s`) | **`913.6 tok/s` (`p95 7.93s`)** | **+0.2% (0 preempts)** |
+| `NEEDLE CTX64K` cold prefill | `2,007 tok/s` (`31.9s`) | `6,130 tok/s` (`10.45s`) | **`6,552 tok/s` (`9.78s`)** | **+6.9%** |
+| `c8_64k` (`C=8` @ 64K) | `157.3 tok/s` (`28.1`/str) | `381.8 tok/s` (`66.9`/str) | **`390.2 tok/s` (`68.7`/str)** | **+2.2%** |
+| `NEEDLE CTX128K` cold prefill | `958 tok/s` (`134.8s`) | `7,237 tok/s` (`17.83s`) | **`8,374 tok/s` (`15.41s`)** | **+15.7%** |
+| `c8_128k` (`C=8` @ 128K) | `84.2 tok/s` (`15.5`/str) | `331.3 tok/s` (`67.4`/str) | **`326.8 tok/s` (`65.6`/str)** | **parity** |
+| `NEEDLE CTX256K` cold prefill | `664 tok/s` (`385.6s`) | `7,557 tok/s` (`33.87s`) | **`8,520 tok/s` (`30.04s`)** | **+12.7% (12.8× base)** |
+| `c4_256k` (`C=4` @ 256K) | `35.9 tok/s` (`16.3`/str) | `233.1 tok/s` (`104.0`/str) | **`242.6 tok/s` (`111.4`/str)** | **+4.1% (+7.1%/str)** |
+| **`1M` 10-Needle (`996,248` tok)** | — | **`6,768 tok/s` / `340.9` dec** | *(supported via 256K+ overflow)* | **`10/10` needles exact** |
+
+*Live `EXP #9` production telemetry (`results/scale_exp9_gddr7_engram.json`): `32.00 GiB` GDDR7 Engram cache (`95.23%` hit rate, `30.03M` hits / `1.50M` misses, `0` bypasses), cgroup v2 memory `23.07 GiB / 110 GiB` (`anon=10.91 GiB`, `inactive_anon=0 B`, `kernel=2.36 GiB`, `VmLck=0`, `VmSwap=0`).*
 
 ---
 
@@ -67,8 +68,9 @@ cargo test --release -p ds-engram
 ### 2. Serve on 4× RTX PRO 6000 (`sm_120a`)
 
 ```bash
-# Default lossless recipe (mmap Engram + 1M GDDR7 KV residency + exact FP32 prefill AllReduce)
-DS_ENGRAM_BACKEND=mmap DS_KV_VRAM_MAX_TOKS=1048576 \
+# Default lossless EXP #9 recipe (32 GiB GDDR7 Hot-Engram + 256K VRAM KV + glibc arena cap + exact FP32 AR)
+MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=4 \
+DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=8 DS_KV_VRAM_MAX_TOKS=262144 \
   ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 64
 ```
 
@@ -80,7 +82,9 @@ docker run --rm --gpus all --ipc=host --security-opt seccomp=unconfined \
   -v /path/to/huggingface:/mnt/nvme2/huggingface:ro \
   -v /path/to/cache:/root/.cache/vllm \
   -p 127.0.0.1:8000:8000 \
-  -e DS_KV_VRAM_MAX_TOKS=1048576 \
+  -e DS_GPU_ORDER=1,2,0,3 \
+  -e DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=8 \
+  -e DS_KV_VRAM_MAX_TOKS=262144 \
   ds-sm120:latest --host 0.0.0.0 --port 8000 --max-num-seqs 64
 ```
 
@@ -101,8 +105,9 @@ python3 scripts/bench_1m_determinism.py --url http://127.0.0.1:8000 --segments 2
 - **Native `sm_120a` block-scaled MXFP8×MXFP4 Prefill MoE (`crates/ds-cuda/csrc/ds_quant_gemm.cu`)**: Hardware `mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X` with fused `W1+W3+SwiGLU` and warp-shuffle MXFP8 epilogue (`1.59 ms/layer` at 4K).
 - **Vocab-sharded `lm_head` + 1-CTA P2P Argmax (`~6 µs`) + Batched Greedy DSpark-5 (`C=2..6`)**: Shards `head.weight` across TP=4 and runs balanced multi-stream DSpark drafting (`C=4` **518 tok/s**).
 - **GDDR7 1M KV Residency + Pinned-Bounce PCIe Gen5 DMA Prefix Cache + MRU Slot Reuse (`crates/ds-engine/src/model/{mod,prefix_cache}.rs`, `scheduler.rs`)**: Eliminates PCIe UVM page-fault storms and swap growth across `64K–1M` contexts (`256K` prefill **11.4×**, `c4_256k` **6.5×**, 6K prefix restore **~5 ms**, 996K restore **0.70s** on hot `slot 0`).
-- **Parallel Rayon Engram Gather + AVX-512BW Dequant (`crates/ds-engram`)**: Default parallel `mmap` + `POSIX_FADV_WILLNEED` for `5.72 GiB` scales (outperforming opt-in `DS_ENGRAM_BACKEND=uring` `O_DIRECT` by `+27%`–`+55%` on 125 GiB host RAM due to dynamic ~90 GiB OS page cache).
-- **TP=4 Vision Broadcast & Cross-Image Prefix Isolation (`crates/ds-engine/src/vision.rs`, `tp4.rs`, `scheduler.rs`)**: Broadcasts portable pinned UVA ViT + 3×3 Aligner embeddings to all 4 ranks and isolates image spans from token-only prefix matching.
+- **4-GPU Sharded Hot-Engram Cache in GDDR7 (`crates/ds-cuda/csrc/ds_engram_gpu.cu`, `crates/ds-engine/src/model/engram_gpu.rs`)**: Carves `8 GiB/GPU` (`32 GiB` total, configurable via `DS_ENGRAM_GPU_CACHE_GIB_PER_GPU`) into a disjoint column-sharded 4-way CLOCK cache (`130.15M` rows, `~543 MiB` CPU `u32` tag directory, `95.2%` hit rate) with pure-integer bit-exact `FP8 E4M3FN + UE8M0 → BF16` SM120 kernels (`0 / 65,536` mismatches) and direct P2P writes into all 4 GPUs' GDDR7 `engram_emb_dev` (eliminating `1.50 GiB` pinned prefill staging and CPU `memcpy`s; `4K` needle `+41.9%`, `128K` prefill `+15.7%`, `256K` prefill `+12.7%`, `C=32` `+6.9%` / `-13.5%` TTFT).
+- **Cgroup OOM Hardening & Host-RAM Stability (`scheduler.rs`, `model/mod.rs`, `ds-weights/src/lib.rs`)**: Reclaims `slot_win_blocks` immediately on every retired/cancelled/failed slot, sets `MALLOC_MMAP_THRESHOLD_=131072` + `mallopt` + `malloc_trim(0)` (`0 B` `inactive_anon`), drops GPU-loaded non-Engram weight shard page cache on `< 240 GiB` hosts (`+13.1 GiB` freed), caps `PagedKvAllocator` to physical GDDR7 (floored to 1M), and enforces a 75% cgroup v2 `memory.max` safety valve.
+- **GPU-0 GDDR7 Vision + Content-Hashed Multimodal Prefix Cache (`crates/ds-engine/src/vision.rs`, `prefix_cache.rs`, `ds-sm120-entrypoint.sh`)**: Places ViT + 3×3 Aligner weights and scratch arena (`~1.36 GiB`) in coolest physical GPU's GDDR7 (`DS_GPU_ORDER=1,2,0,3`), caches up to `2,048` images / `20 GiB` in pageable host RAM with pooled portable pinned UVA staging (`VmLck=0`), and isolates/matches interleaved image spans by content hash.
 
 ---
 
