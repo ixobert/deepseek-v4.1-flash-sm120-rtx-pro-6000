@@ -34,6 +34,17 @@ const POSIX_FADV_DONTNEED: i32 = 4;
 /// Preserves warm Linux page cache across reloads (~18-22s saved) while protecting Engram residency.
 const PAGE_CACHE_DROP_THRESHOLD_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 
+fn host_mem_total_bytes() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
+}
+
 fn host_mem_available_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     for line in text.lines() {
@@ -427,17 +438,22 @@ impl SafetensorsStore {
     }
 
     /// Two-stage eviction (`MADV_DONTNEED` unmaps PTEs, then `posix_fadvise` drops file page cache)
-    /// on non-Engram shards, gated on Grace `MemAvailable < 64 GiB` so warm reloads reuse the
-    /// Linux page cache when RAM is plentiful while never risking Engram `NVMe` faults under pressure.
+    /// on non-Engram shards. Always evicts on hosts with `< 240 GiB` RAM (where every GiB of page
+    /// cache is needed for the 189 GiB Engram mmap tables); on `>= 240 GiB` hosts, gated on
+    /// `MemAvailable < 64 GiB` so warm reloads reuse page cache when RAM is plentiful.
     pub fn drop_non_engram_page_cache(&self) {
-        if let Some(avail) = host_mem_available_bytes()
-            && avail >= PAGE_CACHE_DROP_THRESHOLD_BYTES {
-                return;
-            }
+        let small_ram_host = host_mem_total_bytes()
+            .is_some_and(|tot| tot < 240 * 1024 * 1024 * 1024);
+        if !small_ram_host
+            && let Some(avail) = host_mem_available_bytes()
+            && avail >= PAGE_CACHE_DROP_THRESHOLD_BYTES
+        {
+            return;
+        }
         for idx in 0..self.shards.len() {
             if !self.is_engram_shard[idx] {
                 let mmap = &self.shards[idx];
-                // SAFETY: `mmap` is a live anonymous mapping of `mmap.len()` bytes owned by this store.
+                // SAFETY: `mmap` is a live read-only file-backed `MAP_PRIVATE` mapping of `mmap.len()` bytes owned by this store.
                 unsafe {
                     madvise(
                         mmap.as_ptr().cast::<std::ffi::c_void>().cast_mut(),

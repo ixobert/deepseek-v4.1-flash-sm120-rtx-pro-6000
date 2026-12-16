@@ -612,8 +612,10 @@ pub struct ScratchBuffers {
     pub d_seq_slots: UvaPinnedBuf<i32>,
     /// `[B, 128 + 512 = 640]`
     pub d_active_topk_idxs: DeviceBuf<i32>,
-    /// `[B, 6144]` x 2 (layers 1 & 14, Grace UVA!)
+    /// `[B, 6144]` x 2 (layers 1 & 14, Grace UVA fallback when GPU Engram cache is disabled)
     pub engram_emb_uva: [UvaPinnedBuf<u16>; 2],
+    /// `[B, 6144]` x 2 (layers 1 & 14, local 1.8 TB/s GDDR7 target for Sharded Hot-Engram Cache)
+    pub engram_emb_dev: Option<[DeviceBuf<u16>; 2]>,
     /// `[2]` ATS-coherent epoch flags for overlapped Engram
     pub d_engram_ready: UvaPinnedBuf<u32>,
     /// `[1]` ATS-coherent expected epoch
@@ -764,6 +766,7 @@ impl ScratchBuffers {
                 UvaPinnedBuf::alloc(if full { max_batch * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
                 UvaPinnedBuf::alloc(if full { max_batch * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM } else { 1 })?,
             ],
+            engram_emb_dev: None,
             d_engram_ready: {
                 let mut f = UvaPinnedBuf::alloc(2)?;
                 f.as_mut_slice().fill(0);
@@ -796,6 +799,18 @@ impl ScratchBuffers {
             comp_sc_state,
         })
     }
+
+    /// Return the active `[B, 6144]` BF16 Engram embedding pointer for `eng_idx` (`0` or `1`):
+    /// local GDDR7 when `use_gpu_dev` is active, otherwise pinned UVA fallback.
+    #[inline]
+    pub fn engram_emb_ptr(&self, eng_idx: usize, use_gpu_dev: bool) -> *const u16 {
+        if use_gpu_dev
+            && let Some(ref dev) = self.engram_emb_dev
+        {
+            return dev[eng_idx].as_ptr();
+        }
+        self.engram_emb_uva[eng_idx].as_ptr()
+    }
 }
 
 /// Double-buffered Grace UVA pinned input bank for zero-bubble pipelined large-chunk prefill (0 HBM).
@@ -807,8 +822,10 @@ pub struct PrefillInputBank {
     pub d_pos_ids: UvaPinnedBuf<i32>,
     /// [`max_m`]
     pub d_seq_slots: UvaPinnedBuf<i32>,
-    /// [`max_m` * 6144] x 2
-    pub engram_emb_uva: [UvaPinnedBuf<u16>; 2],
+    /// [`max_m` * 6144] x 2 (pinned UVA fallback; `None` when GPU Engram cache is active -> saves 1.50 GiB pinned RAM)
+    pub engram_emb_uva: Option<[UvaPinnedBuf<u16>; 2]>,
+    /// [`max_m` * 6144] x 2 (local 1.8 TB/s GDDR7 target for Sharded Hot-Engram Cache)
+    pub engram_emb_dev: Option<[DeviceBuf<u16>; 2]>,
     /// Event signalled once this bank's staged input has been consumed.
     pub done_ev: CudaEvent,
     /// Reports whether this bank currently holds an in-flight prefill.
@@ -818,19 +835,55 @@ pub struct PrefillInputBank {
 }
 
 impl PrefillInputBank {
-    fn alloc(max_m: usize) -> Result<Self> {
+    fn alloc(max_m: usize, alloc_engram_uva: bool) -> Result<Self> {
+        let eng_elems = max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+        let engram_emb_uva = if alloc_engram_uva {
+            Some([UvaPinnedBuf::alloc(eng_elems)?, UvaPinnedBuf::alloc(eng_elems)?])
+        } else {
+            None
+        };
         Ok(Self {
             d_token_ids: UvaPinnedBuf::alloc(max_m)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_m)?,
             d_seq_slots: UvaPinnedBuf::alloc(max_m)?,
-            engram_emb_uva: [
-                UvaPinnedBuf::alloc(max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM)?,
-                UvaPinnedBuf::alloc(max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM)?,
-            ],
+            engram_emb_uva,
+            engram_emb_dev: None,
             done_ev: CudaEvent::new()?,
             in_flight: false,
             in_flight_images: Vec::new(),
         })
+    }
+
+    /// Ensure the pinned UVA Engram fallback buffers exist (used when GPU Engram cache is inactive).
+    ///
+    /// # Errors
+    /// Propagates CUDA pinned host allocation errors.
+    pub fn ensure_engram_uva(&mut self, max_m: usize) -> Result<()> {
+        if self.engram_emb_uva.is_none() {
+            let eng_elems = max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+            self.engram_emb_uva = Some([
+                UvaPinnedBuf::alloc(eng_elems)?,
+                UvaPinnedBuf::alloc(eng_elems)?,
+            ]);
+        }
+        Ok(())
+    }
+
+    /// Return the active `[M, 6144]` BF16 Engram embedding pointer for `eng_idx` (`0` or `1`).
+    ///
+    /// # Panics
+    /// Panics if `use_gpu_dev` is false and `engram_emb_uva` was not allocated.
+    #[inline]
+    pub fn engram_emb_ptr(&self, eng_idx: usize, use_gpu_dev: bool) -> *const u16 {
+        if use_gpu_dev
+            && let Some(ref dev) = self.engram_emb_dev
+        {
+            return dev[eng_idx].as_ptr();
+        }
+        self.engram_emb_uva
+            .as_ref()
+            .expect("engram_emb_uva allocated when GPU Engram cache is inactive")[eng_idx]
+            .as_ptr()
     }
 }
 
@@ -1174,7 +1227,13 @@ impl PrefillScratch {
                 .collect(),
             d_cold_meta_uva,
             d_zero_slots,
-            input_banks: [PrefillInputBank::alloc(max_m)?, PrefillInputBank::alloc(max_m)?],
+            input_banks: {
+                let alloc_uva = engram_gpu::configured_engram_gpu_num_sets() == 0;
+                [
+                    PrefillInputBank::alloc(max_m, alloc_uva)?,
+                    PrefillInputBank::alloc(max_m, alloc_uva)?,
+                ]
+            },
             input_bank_idx: 0,
             prefetched_engram: None,
             approx_hbm_bytes,
@@ -1522,11 +1581,11 @@ struct WinBlockBouncePool {
     next_bank: usize,
     n_layers: usize,
     blk_elems: usize,
-    /// Recycled already-faulted hugepage `window_kv` buffers (capped at 256 blocks ~1.3 GiB Grace RAM).
+    /// Recycled already-faulted hugepage `window_kv` buffers (capped at 64 blocks ~320 MiB host RAM).
     free_win_bufs: Vec<Vec<u16>>,
 }
 
-const MAX_RECYCLED_WIN_BUFS: usize = 256;
+const MAX_RECYCLED_WIN_BUFS: usize = 64;
 
 impl WinBlockBouncePool {
     fn alloc(n_layers: usize) -> Result<Self> {
@@ -1800,7 +1859,67 @@ struct PrefixSnapshot {
 }
 
 const MAX_PREFIX_SNAPSHOTS: usize = 128;
-const MAX_PREFIX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024 * 1024; // 16 GiB Grace UVA LRU cap
+/// Default prefix cache host RAM cap: 8 GiB on <240 GiB hosts (keeps 110 GiB cgroup safe),
+/// 16 GiB on >=240 GiB hosts; override via `DS_PREFIX_CACHE_MAX_MIB`.
+pub(super) fn prefix_cache_max_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(raw) = std::env::var("DS_PREFIX_CACHE_MAX_MIB")
+            && let Ok(mib) = raw.trim().parse::<usize>()
+        {
+            return mib.saturating_mul(1024 * 1024);
+        }
+        let small_ram = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|txt| {
+                txt.lines()
+                    .find_map(|l| l.strip_prefix("MemTotal:"))
+                    .and_then(|r| r.split_whitespace().next())
+                    .and_then(|s| s.parse::<u64>().ok())
+            })
+            .is_some_and(|kb| kb < 240 * 1024 * 1024);
+        if small_ram {
+            8 * 1024 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024 * 1024
+        }
+    })
+}
+
+/// Configure glibc `ptmalloc2` `M_MMAP_THRESHOLD = 128 KiB` so 5-32 MiB prefix/vision buffers
+/// use `mmap`/`munmap` and return freed pages to the OS immediately instead of pinning heap arenas.
+pub(super) fn tune_glibc_allocator_once() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            unsafe extern "C" {
+                fn mallopt(param: i32, value: i32) -> i32;
+            }
+            const M_MMAP_THRESHOLD: i32 = -3;
+            // SAFETY: `mallopt` is standard glibc configuration; disabling dynamic threshold growth
+            // prevents 5-30 MiB WindowBlock/PrefixSnapshot churn from accumulating in heap arenas.
+            unsafe {
+                let _ = mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            }
+        });
+    }
+}
+
+/// Ask glibc `ptmalloc2` to release free heap tail pages back to the OS.
+#[inline]
+pub(super) fn trim_glibc_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        // SAFETY: `malloc_trim(0)` is safe to invoke on Linux glibc at any point.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
 
 /// Whether a prefill chunk `[cur .. cur + k)` must seed `DSpark`'s 128-token sliding-window KV cache.
 ///
@@ -1968,8 +2087,16 @@ pub struct Gb300ModelRunner {
     /// Cached raw mmap byte views for layers.{1,14}.engram.embed.{weight,scale} (kept alive by `store`).
     engram_table_ptrs: Option<[(usize, usize, usize, usize); 2]>,
     engram_epoch: u32,
-    /// True on TP follower ranks (`rank > 0`): rank 0 populates `engram_emb_uva` and `d_engram_ready`.
+    /// True on TP follower ranks (`rank > 0`): rank 0 populates `engram_emb_uva`/`engram_emb_dev` and `d_engram_ready`.
     engram_external_feeder: bool,
+    /// Per-GPU owned Sharded Hot-Engram Cache shard in GDDR7 (`None` when disabled).
+    engram_gpu_shard: Option<engram_gpu::GpuEngramShard>,
+    /// Rank-0 coordinator orchestrating all `world_size` GDDR7 Engram cache shards (dropped before `tp_followers`).
+    engram_gpu_coordinator: Option<engram_gpu::GpuEngramCoordinator>,
+    /// Shared atomic counters for the Sharded Hot-Engram Cache (exported to `/metrics`).
+    pub engram_gpu_stats: Arc<engram_gpu::GpuEngramStats>,
+    /// True when all ranks agreed to read `engram_emb_dev` in GDDR7 instead of `engram_emb_uva`.
+    pub engram_gpu_active: bool,
     /// Persistent follower worker pool (`ranks 1..world_size`) when running multi-GPU TP=4 + EP=4.
     tp_followers: Option<tp4::TpFollowers>,
     /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
@@ -3246,6 +3373,10 @@ impl Gb300ModelRunner {
             engram_table_ptrs: None,
             engram_epoch: 0,
             engram_external_feeder: false,
+            engram_gpu_shard: None,
+            engram_gpu_coordinator: None,
+            engram_gpu_stats: Arc::new(engram_gpu::GpuEngramStats::default()),
+            engram_gpu_active: false,
             tp_followers: None,
             dspark: None,
             vision: None,
@@ -3308,6 +3439,7 @@ impl Gb300ModelRunner {
         max_batch: usize,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        tune_glibc_allocator_once();
         let mut dev_count = 0i32;
         // SAFETY: stack out-pointer written by `cudaGetDeviceCount`.
         let count_ok = unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) } == 0;
@@ -3354,11 +3486,14 @@ impl Gb300ModelRunner {
             )?;
             on_phase("Waiting for TP follower ranks 1..3 to finish loading");
             let followers = pending_followers.finish()?;
+            // Drop non-Engram GPU-loaded model + vision shard pages AFTER all followers finish reading! (MEDIUM-1)
+            store_arc.drop_non_engram_page_cache();
             rank0.tp_followers = Some(followers);
+            rank0.finalize_engram_gpu_world()?;
             return Ok(rank0);
         }
 
-        Self::load_full_rank_shard(
+        let mut single = Self::load_full_rank_shard(
             store,
             owned_store,
             engram_hasher,
@@ -3367,7 +3502,10 @@ impl Gb300ModelRunner {
             TpConfig::single(0),
             false,
             on_phase,
-        )
+        )?;
+        store.drop_non_engram_page_cache();
+        single.finalize_engram_gpu_world()?;
+        Ok(single)
     }
 
     #[expect(
@@ -3741,6 +3879,73 @@ impl Gb300ModelRunner {
             None
         };
 
+        // Allocate this rank's Sharded Hot-Engram Cache slice in GDDR7 (`DS_ENGRAM_GPU_CACHE_GIB_PER_GPU`,
+        // default 8 GiB/GPU = 32 GiB across TP=4) + local GDDR7 `engram_emb_dev` targets.
+        let mut scratch = scratch;
+        let mut prefill_scratch = prefill_scratch;
+        let engram_gpu_num_sets = engram_gpu::configured_engram_gpu_num_sets();
+        let prefill_max_m = prefill_scratch
+            .as_ref()
+            .map_or(max_batch, |p| p.max_m.max(max_batch));
+        let free_before_engram = device.mem_info().map_or(0, |(free_b, _)| free_b);
+        let engram_gpu_shard = if engram_table_ptrs.is_some()
+            && (engram_hasher.is_some() || engram_external_feeder)
+            && engram_gpu_num_sets > 0
+        {
+            let dev_buf_reserve = (max_batch + 2 * prefill_max_m)
+                * ds41::ENGRAM_HASH_COLS
+                * ds41::ENGRAM_HEAD_DIM
+                * 2
+                * 2;
+            let shard_opt = engram_gpu::GpuEngramShard::alloc(
+                tp.device_id,
+                engram_gpu_num_sets,
+                prefill_max_m,
+                tp.world_size,
+                free_before_engram.saturating_sub(dev_buf_reserve),
+            )?;
+            if shard_opt.is_some() {
+                let dec_elems = max_batch * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                scratch.engram_emb_dev = Some([
+                    DeviceBuf::alloc(dec_elems)?,
+                    DeviceBuf::alloc(dec_elems)?,
+                ]);
+                if let Some(ref mut ps) = prefill_scratch {
+                    let pf_elems = ps.max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                    for bank in &mut ps.input_banks {
+                        bank.engram_emb_dev = Some([
+                            DeviceBuf::alloc(pf_elems)?,
+                            DeviceBuf::alloc(pf_elems)?,
+                        ]);
+                    }
+                }
+                info!(
+                    rank = tp.rank,
+                    num_sets = engram_gpu_num_sets,
+                    rows_per_layer = engram_gpu_num_sets * 4,
+                    gib = format_args!(
+                        "{:.2}",
+                        size_f64(engram_gpu::engram_gpu_bytes_for_sets(engram_gpu_num_sets))
+                            / (1024.0 * 1024.0 * 1024.0)
+                    ),
+                    "Allocated Sharded Hot-Engram Cache in GDDR7"
+                );
+            } else if let Some(ref mut ps) = prefill_scratch {
+                for bank in &mut ps.input_banks {
+                    bank.ensure_engram_uva(ps.max_m)?;
+                }
+            }
+            shard_opt
+        } else {
+            if let Some(ref mut ps) = prefill_scratch {
+                for bank in &mut ps.input_banks {
+                    bank.ensure_engram_uva(ps.max_m)?;
+                }
+            }
+            None
+        };
+        let engram_gpu_active = engram_gpu_shard.is_some();
+
         // Compute physical GDDR7 KV pool capacity (3,200 B/tok/GPU for compress_kv + index_k)
         // from post-load free GDDR7 + prefaulted KV pages, reserving 2 GiB for CUDA graphs/workspaces (M1).
         let kv_bytes_per_tok: usize = 3_200;
@@ -3795,6 +4000,10 @@ impl Gb300ModelRunner {
             engram_table_ptrs,
             engram_epoch: 0,
             engram_external_feeder,
+            engram_gpu_shard,
+            engram_gpu_coordinator: None,
+            engram_gpu_stats: Arc::new(engram_gpu::GpuEngramStats::default()),
+            engram_gpu_active,
             tp_followers: None,
             dspark,
             vision,
@@ -3854,6 +4063,337 @@ impl Gb300ModelRunner {
             followers.wait_all()?;
         }
         Ok(())
+    }
+
+    /// Collect this rank's non-owning GDDR7 Engram target addresses (`decode_dev`, `prefill_dev`,
+    /// and `prefill_done_ev`) for `GpuEngramCoordinator`.
+    pub(super) fn local_engram_dev_targets(&self) -> engram_gpu::RankEngramDevTargets {
+        let decode_dev = self
+            .scratch
+            .engram_emb_dev
+            .as_ref()
+            .map_or([0, 0], |d| [ptr_usize(d[0].as_ptr()), ptr_usize(d[1].as_ptr())]);
+        let mut prefill_dev = [[0usize; 2]; 2];
+        let mut prefill_done_ev = [0usize; 2];
+        if let Some(ref ps) = self.prefill_scratch {
+            for (bi, bank) in ps.input_banks.iter().enumerate() {
+                prefill_done_ev[bi] = ptr_usize(bank.done_ev.raw());
+                if let Some(ref dev) = bank.engram_emb_dev {
+                    prefill_dev[bi] = [ptr_usize(dev[0].as_ptr()), ptr_usize(dev[1].as_ptr())];
+                }
+            }
+        }
+        engram_gpu::RankEngramDevTargets {
+            decode_dev,
+            prefill_dev,
+            prefill_done_ev,
+        }
+    }
+
+    /// Recompute physical GDDR7 KV pool capacity from current free VRAM + prefaulted KV pages.
+    fn recompute_kv_vram_capacity_blocks(&mut self) {
+        let kv_bytes_per_tok: usize = 3_200;
+        let gpu_prefault_toks: usize = 8_192;
+        let prefaulted_kv_bytes = self
+            .scratch
+            .max_batch
+            .saturating_mul(gpu_prefault_toks)
+            .saturating_mul(kv_bytes_per_tok);
+        let free_now = self.device.mem_info().map_or(0, |(free_b, _)| free_b);
+        let usable_kv_bytes = prefaulted_kv_bytes
+            .saturating_add(free_now.saturating_sub(2 * 1024 * 1024 * 1024));
+        self.kv_vram_capacity_blocks =
+            (usable_kv_bytes / (kv_bytes_per_tok * crate::kv_cache::KV_BLOCK_TOKENS)).max(1);
+    }
+
+    /// Enable or disable local GDDR7 `engram_emb_dev` mode on this rank. When disabling, ensures
+    /// the pinned UVA fallback buffers exist, releases unused GDDR7 cache slabs, and refreshes
+    /// `kv_vram_capacity_blocks` (HIGH-1).
+    pub(super) fn set_engram_gpu_active_local(&mut self, active: bool) -> Result<()> {
+        self.engram_gpu_active = active;
+        if !active {
+            self.engram_gpu_shard = None;
+            self.scratch.engram_emb_dev = None;
+            if let Some(ref mut ps) = self.prefill_scratch {
+                let max_m = ps.max_m;
+                for bank in &mut ps.input_banks {
+                    bank.engram_emb_dev = None;
+                    bank.ensure_engram_uva(max_m)?;
+                }
+            }
+            self.recompute_kv_vram_capacity_blocks();
+        }
+        Ok(())
+    }
+
+    /// Finalize the 1-GPU or 4-GPU `GpuEngramCoordinator` after all ranks finish loading.
+    /// Validates cross-rank `num_sets`, `max_ops`, and `decode_dev`/`prefill_dev` parity (HIGH-3);
+    /// if any rank disagrees or failed allocation, cleanly falls back to pinned UVA across all ranks.
+    fn finalize_engram_gpu_world(&mut self) -> Result<()> {
+        let mut all_ok = self.engram_gpu_shard.is_some();
+        let rank0_targets = self.local_engram_dev_targets();
+        let rank0_has_prefill = rank0_targets.prefill_dev[0][0] != 0
+            && rank0_targets.prefill_dev[0][1] != 0
+            && rank0_targets.prefill_dev[1][0] != 0
+            && rank0_targets.prefill_dev[1][1] != 0;
+        if all_ok {
+            let r0_sh = self
+                .engram_gpu_shard
+                .as_ref()
+                .expect("checked Some above")
+                .handle();
+            if rank0_targets.decode_dev[0] == 0 || rank0_targets.decode_dev[1] == 0 {
+                all_ok = false;
+            }
+            if all_ok
+                && let Some(ref followers) = self.tp_followers
+            {
+                for sink in followers.engram_sinks() {
+                    let Some(sh) = sink.gpu_shard else {
+                        all_ok = false;
+                        break;
+                    };
+                    let has_dec =
+                        sink.dev_targets.decode_dev[0] != 0 && sink.dev_targets.decode_dev[1] != 0;
+                    let has_pf = sink.dev_targets.prefill_dev[0][0] != 0
+                        && sink.dev_targets.prefill_dev[0][1] != 0
+                        && sink.dev_targets.prefill_dev[1][0] != 0
+                        && sink.dev_targets.prefill_dev[1][1] != 0;
+                    if sh.num_sets != r0_sh.num_sets
+                        || sh.max_ops != r0_sh.max_ops
+                        || !has_dec
+                        || has_pf != rank0_has_prefill
+                    {
+                        tracing::warn!(
+                            r0_sets = r0_sh.num_sets,
+                            f_sets = sh.num_sets,
+                            r0_max_ops = r0_sh.max_ops,
+                            f_max_ops = sh.max_ops,
+                            has_dec,
+                            has_pf,
+                            rank0_has_prefill,
+                            "TP rank GPU Engram shard mismatch; falling back to UVA across all ranks"
+                        );
+                        all_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if !all_ok {
+            self.engram_gpu_coordinator = None;
+            self.set_engram_gpu_active_local(false)?;
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::SetEngramGpuActive(false))?;
+                followers.wait_all()?;
+            }
+            return Ok(());
+        }
+
+        let mut shards = Vec::with_capacity(self.tp.world_size);
+        let mut targets = Vec::with_capacity(self.tp.world_size);
+        shards.push(
+            self.engram_gpu_shard
+                .as_ref()
+                .expect("checked Some above")
+                .handle(),
+        );
+        targets.push(rank0_targets);
+        if let Some(ref followers) = self.tp_followers {
+            for sink in followers.engram_sinks() {
+                shards.push(sink.gpu_shard.expect("checked Some above"));
+                targets.push(sink.dev_targets);
+            }
+        }
+        let coord = engram_gpu::GpuEngramCoordinator::new(
+            self.tp.device_id,
+            shards,
+            targets,
+            Arc::clone(&self.engram_gpu_stats),
+        )?;
+        let cap_bytes = self
+            .engram_gpu_stats
+            .capacity_bytes
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let total_gib = crate::nums::wide_f64(cap_bytes) / (1024.0 * 1024.0 * 1024.0);
+        info!(
+            world_size = self.tp.world_size,
+            total_gib = format_args!("{total_gib:.2}"),
+            "Sharded Hot-Engram Cache in GDDR7 active across all TP ranks"
+        );
+        self.engram_gpu_coordinator = Some(coord);
+        self.engram_gpu_active = true;
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::SetEngramGpuActive(true))?;
+            followers.wait_all()?;
+        }
+        Ok(())
+    }
+
+    /// Populate Engram embeddings for one decode/verify/small-prefill layer (`eng_idx` in `0..2`),
+    /// using the Sharded GDDR7 Hot-Engram Cache when active or falling back to CPU mmap + UVA.
+    /// When `signal_ready` is true, release-stores `epoch` into `d_engram_ready[eng_idx]` on rank 0
+    /// and all followers after the embeddings are visible.
+    pub(super) fn populate_decode_engram_layer(
+        &mut self,
+        eng_idx: usize,
+        token_ids: &[u32],
+        engram_histories: &[[i64; 3]],
+        epoch: u32,
+        signal_ready: bool,
+    ) -> Result<()> {
+        let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref())
+        else {
+            if signal_ready && !self.engram_external_feeder {
+                let flag_ptr = self.scratch.d_engram_ready.as_mut_ptr().wrapping_add(eng_idx);
+                // SAFETY: `d_engram_ready` is a live 2-element pinned host flag array and `eng_idx < 2`.
+                unsafe {
+                    uva_store_release(flag_ptr, epoch);
+                }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(eng_idx, epoch);
+                }
+            }
+            return Ok(());
+        };
+        let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+        #[expect(
+            clippy::multiple_unsafe_ops_per_block,
+            reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+        )]
+        // SAFETY: `self.store` owns the immutable mmap backing these views for the runner lifetime.
+        let (w_bytes, s_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts(crate::nums::addr_ptr::<u8>(w_addr), w_len),
+                std::slice::from_raw_parts(crate::nums::addr_ptr::<u8>(s_addr), s_len),
+            )
+        };
+
+        if self.engram_gpu_active
+            && let Some(ref mut coord) = self.engram_gpu_coordinator
+        {
+            coord.populate_decode_layer(
+                eng_idx,
+                token_ids,
+                engram_histories,
+                hasher,
+                w_bytes,
+                s_bytes,
+            )?;
+            if signal_ready {
+                let flag_ptr = self.scratch.d_engram_ready.as_mut_ptr().wrapping_add(eng_idx);
+                // SAFETY: all GPUs' `engram_stream` events have synchronized above, so all local
+                // and P2P writes to `engram_emb_dev[eng_idx]` are globally visible.
+                unsafe {
+                    uva_store_release(flag_ptr, epoch);
+                }
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(eng_idx, epoch);
+                }
+            }
+            return Ok(());
+        }
+
+        // Fallback: CPU mmap gather + pinned UVA copy to followers.
+        let engram_elems = token_ids.len() * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+        let out_u16 = &mut self.scratch.engram_emb_uva[eng_idx].as_mut_slice()[..engram_elems];
+        // SAFETY: `u16` and `bf16` have identical size and alignment.
+        let out_bf16: &mut [bf16] = unsafe {
+            std::slice::from_raw_parts_mut(out_u16.as_mut_ptr().cast::<bf16>(), engram_elems)
+        };
+        hasher.hash_and_gather_dequant_bf16(
+            eng_idx,
+            token_ids,
+            engram_histories,
+            w_bytes,
+            s_bytes,
+            out_bf16,
+        )?;
+        if signal_ready {
+            let flag_ptr = self.scratch.d_engram_ready.as_mut_ptr().wrapping_add(eng_idx);
+            // SAFETY: `d_engram_ready` is a live 2-element pinned host flag array and `eng_idx < 2`.
+            unsafe {
+                uva_store_release(flag_ptr, epoch);
+            }
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.publish_engram(
+                eng_idx,
+                &self.scratch.engram_emb_uva[eng_idx].as_slice()[..engram_elems],
+                epoch,
+            );
+        }
+        Ok(())
+    }
+
+    /// Unique host RAM bytes currently held by `prefix_cache` snapshots (deduplicating shared `WindowBlock`s).
+    pub fn prefix_cache_resident_bytes(&self) -> usize {
+        prefix_cache::prefix_cache_unique_bytes(&self.prefix_cache, 0, &[])
+    }
+
+    /// Unique host RAM bytes currently held by active/unreclaimed `slot_win_blocks` across all slots.
+    pub fn slot_win_blocks_resident_bytes(&self) -> usize {
+        let mut seen = std::collections::HashSet::with_capacity(128);
+        let mut total = 0usize;
+        for slot_blocks in &self.slot_win_blocks {
+            for blk in slot_blocks {
+                if seen.insert(ptr_usize(Arc::as_ptr(blk))) {
+                    total = total.saturating_add(blk.approx_bytes);
+                }
+            }
+        }
+        total
+    }
+
+    /// Under cgroup memory pressure, evict oldest prefix cache snapshots (and recycled window buffers)
+    /// to reclaim host anonymous RAM before the cgroup limit can be reached.
+    pub fn evict_prefix_cache_under_pressure(&mut self, target_bytes: usize) -> usize {
+        let mut evicted = 0usize;
+        while !self.prefix_cache.is_empty()
+            && self.prefix_cache_resident_bytes() > target_bytes
+        {
+            if let Some((idx, _)) = self
+                .prefix_cache
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, ts))| *ts)
+            {
+                let (old, _) = self.prefix_cache.remove(idx);
+                drop(old);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        if let Some(ref mut pool) = self.win_bounce {
+            pool.free_win_bufs.clear();
+        }
+        if evicted > 0 {
+            trim_glibc_heap();
+        }
+        evicted
+    }
+
+    /// Reclaim `slot_win_blocks` for every idle slot currently in `free_slots` so retired,
+    /// cancelled, or failed sequences can never pin orphaned 5 MiB `WindowBlock`s in host RAM.
+    /// Returns `true` if any slot blocks were reclaimed.
+    pub fn clear_idle_slot_prefix_blocks(&mut self, free_slots: &VecDeque<usize>) -> bool {
+        let mut reclaimed = false;
+        for &slot in free_slots {
+            let has_blocks = self.slot_win_blocks.get(slot).is_some_and(|v| !v.is_empty());
+            let has_pending = self
+                .win_bounce
+                .as_ref()
+                .is_some_and(|p| p.count_pending_for_slot(slot) > 0);
+            if has_blocks || has_pending {
+                self.reset_slot_prefix_blocks(slot);
+                reclaimed = true;
+            }
+        }
+        if reclaimed {
+            trim_glibc_heap();
+        }
+        reclaimed
     }
 
 }
@@ -4009,6 +4549,7 @@ pub(crate) fn sample_batch_logits(
 
 mod decode;
 mod dspark;
+pub mod engram_gpu;
 mod layers;
 mod prefill;
 mod prefix_cache;

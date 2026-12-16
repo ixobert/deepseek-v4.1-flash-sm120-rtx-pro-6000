@@ -12,14 +12,15 @@ use anyhow::{Result, ensure};
 use ds_cuda::{UvaPinnedBuf, check_cuda, ffi};
 use ds_weights::SafetensorsStore;
 
-use super::{Gb300ModelRunner, PrefixSnapshot, TpConfig, uva_store_release};
+use super::{Gb300ModelRunner, PrefixSnapshot, TpConfig, engram_gpu, uva_store_release};
 
-/// Pinned host addresses on a follower rank (`1..world_size`) that rank 0 populates once per step
-/// after its single AVX-512 Engram gather, avoiding 4x duplicate NVMe/DDR5 Engram reads.
+/// Pinned host addresses and optional GDDR7 Engram shard handles on a follower rank (`1..world_size`).
 #[derive(Clone, Copy)]
 pub(super) struct FollowerEngramSink {
     pub emb_uva: [usize; 2],
     pub ready_ptr: usize,
+    pub gpu_shard: Option<engram_gpu::GpuEngramShardHandle>,
+    pub dev_targets: engram_gpu::RankEngramDevTargets,
 }
 
 impl fmt::Debug for FollowerEngramSink {
@@ -74,8 +75,10 @@ pub(super) enum TpCmd {
         rng_state: u64,
         in_warmup: bool,
         pregathered_engram: Option<Arc<[Vec<u16>; 2]>>,
+        gpu_engram_bank: Option<usize>,
         encoded_images: Option<Vec<crate::vision::EncodedImage>>,
     },
+    SetEngramGpuActive(bool),
     FlushAsyncPrefill,
     DsparkSeedKv {
         seq_slot: i32,
@@ -201,6 +204,8 @@ impl TpFollowers {
                                     r.scratch.engram_emb_uva[1].as_ptr() as usize,
                                 ],
                                 ready_ptr: r.scratch.d_engram_ready.as_ptr() as usize,
+                                gpu_shard: r.engram_gpu_shard.as_ref().map(engram_gpu::GpuEngramShard::handle),
+                                dev_targets: r.local_engram_dev_targets(),
                             };
                             let _ = init_tx.send(Ok(sink));
                             r
@@ -279,6 +284,7 @@ impl TpFollowers {
                                 mut rng_state,
                                 in_warmup,
                                 pregathered_engram,
+                                gpu_engram_bank,
                                 encoded_images,
                             } => {
                                 runner.in_warmup = in_warmup;
@@ -297,10 +303,14 @@ impl TpFollowers {
                                         encoded_images.as_deref(),
                                         &mut rng_state,
                                         pregathered_engram.as_deref(),
+                                        gpu_engram_bank,
                                     )
                                     .map(|_| ());
                                 runner.in_warmup = false;
                                 r
+                            }
+                            TpCmd::SetEngramGpuActive(active) => {
+                                runner.set_engram_gpu_active_local(active)
                             }
                             TpCmd::FlushAsyncPrefill => runner.flush_async_prefill(),
                             TpCmd::DsparkSeedKv {
@@ -370,6 +380,12 @@ impl TpFollowers {
             init_rxs,
             workers,
         })
+    }
+
+    /// Borrow follower Engram sinks (ordered by rank `1..world_size`).
+    #[inline]
+    pub(super) fn engram_sinks(&self) -> &[FollowerEngramSink] {
+        &self.engram_sinks
     }
 
     /// Dispatch a command to all follower threads without waiting for completion yet.

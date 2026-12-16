@@ -4,11 +4,11 @@ use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::count_i32;
 use crate::vision::{ImageSpanKey, clamp_outside_image_spans, multimodal_common_prefix_len};
 
-use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_SNAPSHOT_BYTES, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4};
+use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, prefix_cache_max_bytes, trim_glibc_heap, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4};
 
 /// Exact resident host RAM bytes of `cache` plus a candidate snapshot, deduplicating shared
 /// `Arc<WindowBlock>` allocations so multi-turn conversations aren't evicted prematurely.
-fn prefix_cache_unique_bytes(
+pub(super) fn prefix_cache_unique_bytes(
     cache: &[(Arc<PrefixSnapshot>, u64)],
     extra_non_block_bytes: usize,
     extra_blocks: &[Arc<WindowBlock>],
@@ -561,10 +561,12 @@ impl Gb300ModelRunner {
         }
 
         self.prefix_cache_clock += 1;
+        let max_prefix_bytes = prefix_cache_max_bytes();
+        let mut evicted_any = false;
         while !self.prefix_cache.is_empty()
             && (self.prefix_cache.len() >= MAX_PREFIX_SNAPSHOTS
                 || prefix_cache_unique_bytes(&self.prefix_cache, non_block_bytes, &window_blocks)
-                    > MAX_PREFIX_SNAPSHOT_BYTES)
+                    > max_prefix_bytes)
         {
             if let Some((lru_idx, _)) = self
                 .prefix_cache
@@ -576,9 +578,13 @@ impl Gb300ModelRunner {
                 if let (Some(pool), Ok(inner)) = (&mut self.win_bounce, Arc::try_unwrap(evicted)) {
                     pool.recycle_blocks(inner.window_blocks);
                 }
+                evicted_any = true;
             }
         }
-        if prefix_cache_unique_bytes(&[], non_block_bytes, &window_blocks) <= MAX_PREFIX_SNAPSHOT_BYTES {
+        if evicted_any {
+            trim_glibc_heap();
+        }
+        if prefix_cache_unique_bytes(&[], non_block_bytes, &window_blocks) <= max_prefix_bytes {
             self.prefix_cache.push((
                 Arc::new(PrefixSnapshot {
                     prefix_tokens: prefix_tokens.to_vec(),

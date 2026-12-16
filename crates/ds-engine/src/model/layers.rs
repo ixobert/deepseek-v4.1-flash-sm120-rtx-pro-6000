@@ -86,9 +86,10 @@ impl Gb300ModelRunner {
                     )]
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
+                        let eng_ptr = self.scratch.engram_emb_ptr(eng.layer_hash_idx, self.engram_gpu_active);
                         if b == 1 {
                             ffi::ds_fp8_block32_gemm_bf16(
-                                self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
+                                eng_ptr,
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale.as_ptr(),
                                 self.scratch.engram_kv_proj.as_ptr().cast_mut(),
@@ -99,7 +100,7 @@ impl Gb300ModelRunner {
                             )
                         } else {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
+                                eng_ptr,
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),
                                 self.scratch.engram_kv_proj.as_ptr().cast_mut(),
@@ -1760,9 +1761,10 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
+                    let eng_ptr = self.scratch.engram_emb_ptr(eng.layer_hash_idx, self.engram_gpu_active);
                     if b == 1 {
                         ffi::ds_fp8_block32_gemm_bf16(
-                            self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
+                            eng_ptr,
                             eng.wkv.weight.as_ptr(),
                             eng.wkv.scale.as_ptr(),
                             self.scratch.engram_kv_proj.as_ptr().cast_mut(),
@@ -1773,7 +1775,7 @@ impl Gb300ModelRunner {
                         )
                     } else {
                         ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                            self.scratch.engram_emb_uva[eng.layer_hash_idx].as_ptr(),
+                            eng_ptr,
                             eng.wkv.weight.as_ptr(),
                             eng.wkv.scale_swizzled.as_ptr(),
                             self.scratch.engram_kv_proj.as_ptr().cast_mut(),

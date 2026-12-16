@@ -4,6 +4,7 @@
 //! direct scraping by OpenTelemetry Collector's `prometheus` receiver (`GET /metrics`).
 
 use std::fmt::Write as _;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -423,6 +424,12 @@ pub struct EngineMetrics {
     pub flight_started_ms: AtomicU64,
     /// Watchdog-fireded stall diagnoses (a step ran past its lateny bound).
     pub watchdog_stalls_total: AtomicU64,
+    /// Resident host RAM bytes held by `prefix_cache` snapshots (unique `WindowBlock`s).
+    pub prefix_cache_bytes: AtomicUsize,
+    /// Resident host RAM bytes held by active `slot_win_blocks`.
+    pub slot_win_blocks_bytes: AtomicUsize,
+    /// Optional shared counters from the Sharded Hot-Engram Cache in GDDR7.
+    engram_gpu_stats: std::sync::OnceLock<Arc<crate::model::engram_gpu::GpuEngramStats>>,
 }
 
 impl std::fmt::Debug for EngineMetrics {
@@ -488,6 +495,9 @@ impl EngineMetrics {
             flight_step_seq: AtomicU64::new(0),
             flight_started_ms: AtomicU64::new(0),
             watchdog_stalls_total: AtomicU64::new(0),
+            prefix_cache_bytes: AtomicUsize::new(0),
+            slot_win_blocks_bytes: AtomicUsize::new(0),
+            engram_gpu_stats: std::sync::OnceLock::new(),
         }
     }
 
@@ -564,6 +574,18 @@ impl EngineMetrics {
             node0_ram_free_bytes: read_numa_node_memfree_bytes(0),
             node1_hbm_free_bytes: read_numa_node_memfree_bytes(1),
         }
+    }
+
+    /// Attach the Sharded Hot-Engram Cache counters once the runner finishes initializing.
+    pub fn attach_engram_gpu_stats(&self, stats: Arc<crate::model::engram_gpu::GpuEngramStats>) {
+        let _ = self.engram_gpu_stats.set(stats);
+    }
+
+    /// Update live host RAM gauges for prefix snapshots and active slot window blocks.
+    #[inline]
+    pub fn update_host_cache_bytes(&self, prefix_bytes: usize, slot_win_bytes: usize) {
+        self.prefix_cache_bytes.store(prefix_bytes, Ordering::Relaxed);
+        self.slot_win_blocks_bytes.store(slot_win_bytes, Ordering::Relaxed);
     }
 
     /// Publishes the scheduler's live gaauses (runs/waiting/KV blocks/prefix snapshots).
@@ -1211,6 +1233,39 @@ impl EngineMetrics {
             );
             let _ = writeln!(out, "# TYPE process_open_fds gauge");
             let _ = writeln!(out, "process_open_fds {open_fds}");
+        }
+        let p_bytes = self.prefix_cache_bytes.load(Ordering::Relaxed);
+        let sw_bytes = self.slot_win_blocks_bytes.load(Ordering::Relaxed);
+        let _ = writeln!(out, "# HELP ds_prefix_cache_bytes Unique host RAM bytes in prefix_cache.");
+        let _ = writeln!(out, "# TYPE ds_prefix_cache_bytes gauge");
+        let _ = writeln!(out, "ds_prefix_cache_bytes {p_bytes}");
+        let _ = writeln!(out, "# HELP ds_slot_win_blocks_bytes Unique host RAM bytes in active slot_win_blocks.");
+        let _ = writeln!(out, "# TYPE ds_slot_win_blocks_bytes gauge");
+        let _ = writeln!(out, "ds_slot_win_blocks_bytes {sw_bytes}");
+
+        if let Some(stats) = self.engram_gpu_stats.get() {
+            let (hits, misses, bypasses, cap_bytes) = stats.snapshot();
+            let total = hits.saturating_add(misses).saturating_add(bypasses);
+            let hit_rate = if total > 0 {
+                wide_f64(hits) / wide_f64(total)
+            } else {
+                0.0
+            };
+            let _ = writeln!(out, "# HELP ds_engram_gpu_cache_bytes Total GDDR7 bytes allocated to Sharded Hot-Engram Cache.");
+            let _ = writeln!(out, "# TYPE ds_engram_gpu_cache_bytes gauge");
+            let _ = writeln!(out, "ds_engram_gpu_cache_bytes {cap_bytes}");
+            let _ = writeln!(out, "# HELP ds_engram_gpu_cache_hits_total Engram row lookups served from GDDR7.");
+            let _ = writeln!(out, "# TYPE ds_engram_gpu_cache_hits_total counter");
+            let _ = writeln!(out, "ds_engram_gpu_cache_hits_total {hits}");
+            let _ = writeln!(out, "# HELP ds_engram_gpu_cache_misses_total Cold Engram row misses inserted into GDDR7.");
+            let _ = writeln!(out, "# TYPE ds_engram_gpu_cache_misses_total counter");
+            let _ = writeln!(out, "ds_engram_gpu_cache_misses_total {misses}");
+            let _ = writeln!(out, "# HELP ds_engram_gpu_cache_bypasses_total Engram rows served via direct saturation bypass.");
+            let _ = writeln!(out, "# TYPE ds_engram_gpu_cache_bypasses_total counter");
+            let _ = writeln!(out, "ds_engram_gpu_cache_bypasses_total {bypasses}");
+            let _ = writeln!(out, "# HELP ds_engram_gpu_cache_hit_rate Cumulative GDDR7 Engram cache hit ratio.");
+            let _ = writeln!(out, "# TYPE ds_engram_gpu_cache_hit_rate gauge");
+            let _ = writeln!(out, "ds_engram_gpu_cache_hit_rate {hit_rate:.6}");
         }
 
     }

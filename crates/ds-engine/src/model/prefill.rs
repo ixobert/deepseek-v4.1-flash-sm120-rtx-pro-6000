@@ -216,11 +216,13 @@ impl Gb300ModelRunner {
         encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
-        if self.tp_followers.is_some() {
+        if self.tp_followers.is_some() || (self.engram_gpu_active && self.engram_gpu_coordinator.is_some()) {
             static PROF_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let prof = *PROF_PREFILL.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
             let t_pf0 = if prof { Some(Instant::now()) } else { None };
             let k = tokens.len();
+
+            let mut gpu_engram_bank: Option<usize> = None;
             let pregathered: Option<Arc<[Vec<u16>; 2]>> =
                 if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
                     let mut hists = Vec::with_capacity(k);
@@ -230,32 +232,75 @@ impl Gb300ModelRunner {
                         let cid = hasher.compress_id(tid);
                         cur_h = [cur_h[1], cur_h[2], cid];
                     }
-                    let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
-                    let mut v0 = vec![0u16; elems];
-                    let mut v1 = vec![0u16; elems];
-                    for (eng_idx, dst_vec) in [(&mut v0), (&mut v1)].into_iter().enumerate() {
-                        let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-                        // SAFETY: `self.store` owns the immutable mmap backing these views.
-                        let (w_bytes, s_bytes) = unsafe {
-                            (
-                                std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                                std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                            )
-                        };
-                        // SAFETY: `u16` and `bf16` share identical size and alignment.
-                        let out_bf16: &mut [bf16] = unsafe {
-                            std::slice::from_raw_parts_mut(dst_vec.as_mut_ptr().cast::<bf16>(), elems)
-                        };
-                        hasher.hash_and_gather_dequant_bf16(
-                            eng_idx,
-                            tokens,
-                            &hists,
-                            w_bytes,
-                            s_bytes,
-                            out_bf16,
-                        )?;
+                    if self.engram_gpu_active && self.engram_gpu_coordinator.is_some() {
+                        let bank_idx = self
+                            .prefill_scratch
+                            .as_ref()
+                            .expect("prefill_scratch checked Some")
+                            .input_bank_idx;
+                        let coord = self
+                            .engram_gpu_coordinator
+                            .as_mut()
+                            .expect("checked Some above");
+                        // Ensure all ranks have finished reading `bank_idx` from any prior async chunk.
+                        coord.sync_prefill_bank_all_ranks(bank_idx)?;
+                        for eng_idx in 0..2 {
+                            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                            )]
+                            // SAFETY: `self.store` owns the immutable mmap backing these views.
+                            let (w_bytes, s_bytes) = unsafe {
+                                (
+                                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                )
+                            };
+                            coord.populate_prefill_layer(
+                                bank_idx,
+                                eng_idx,
+                                tokens,
+                                &hists,
+                                hasher,
+                                w_bytes,
+                                s_bytes,
+                            )?;
+                        }
+                        gpu_engram_bank = Some(bank_idx);
+                        None
+                    } else {
+                        let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                        let mut v0 = vec![0u16; elems];
+                        let mut v1 = vec![0u16; elems];
+                        for (eng_idx, dst_vec) in [(&mut v0), (&mut v1)].into_iter().enumerate() {
+                            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                            )]
+                            // SAFETY: `self.store` owns the immutable mmap backing these views.
+                            let (w_bytes, s_bytes) = unsafe {
+                                (
+                                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                )
+                            };
+                            // SAFETY: `u16` and `bf16` share identical size and alignment.
+                            let out_bf16: &mut [bf16] = unsafe {
+                                std::slice::from_raw_parts_mut(dst_vec.as_mut_ptr().cast::<bf16>(), elems)
+                            };
+                            hasher.hash_and_gather_dequant_bf16(
+                                eng_idx,
+                                tokens,
+                                &hists,
+                                w_bytes,
+                                s_bytes,
+                                out_bf16,
+                            )?;
+                        }
+                        Some(Arc::new([v0, v1]))
                     }
-                    Some(Arc::new([v0, v1]))
                 } else {
                     None
                 };
@@ -277,6 +322,7 @@ impl Gb300ModelRunner {
                     rng_state: rng_snap,
                     in_warmup,
                     pregathered_engram: pregathered.clone(),
+                    gpu_engram_bank,
                     encoded_images: encoded_images.map(<[crate::vision::EncodedImage]>::to_vec),
                 })?;
             }
@@ -294,6 +340,7 @@ impl Gb300ModelRunner {
                 encoded_images,
                 rng_state,
                 pregathered.as_deref(),
+                gpu_engram_bank,
             );
             let out = if let Some(ref followers) = self.tp_followers {
                 let f_res = followers.wait_all();
@@ -327,6 +374,7 @@ impl Gb300ModelRunner {
                 encoded_images,
                 rng_state,
                 None,
+                None,
             )
         }
     }
@@ -358,6 +406,7 @@ impl Gb300ModelRunner {
         encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
         pregathered_engram: Option<&[Vec<u16>; 2]>,
+        gpu_engram_bank: Option<usize>,
     ) -> Result<(u32, [i64; 3])> {
         let k = tokens.len();
         ensure!(
@@ -470,24 +519,29 @@ impl Gb300ModelRunner {
                 prefill.max_m
             );
             let pref_opt = prefill.prefetched_engram.take();
-            let (idx, hit) = match pref_opt {
-                Some(pref)
-                    if can_engram
-                        && !self.in_warmup
-                        && !self.is_probe_mode
-                        && pref.seq_slot == seq_slot
-                        && pref.start_pos == start_pos
-                        && pref.len == k
-                        && pref.init_hist == init_hist
-                        && pref.tokens_hash == cur_tokens_hash =>
-                {
-                    prefill.input_bank_idx = pref.bank_idx ^ 1;
-                    (pref.bank_idx, true)
-                }
-                _ => {
-                    let i = prefill.input_bank_idx;
-                    prefill.input_bank_idx = i ^ 1;
-                    (i, false)
+            let (idx, hit) = if let Some(forced_idx) = gpu_engram_bank {
+                prefill.input_bank_idx = forced_idx ^ 1;
+                (forced_idx, true)
+            } else {
+                match pref_opt {
+                    Some(pref)
+                        if can_engram
+                            && !self.in_warmup
+                            && !self.is_probe_mode
+                            && pref.seq_slot == seq_slot
+                            && pref.start_pos == start_pos
+                            && pref.len == k
+                            && pref.init_hist == init_hist
+                            && pref.tokens_hash == cur_tokens_hash =>
+                    {
+                        prefill.input_bank_idx = pref.bank_idx ^ 1;
+                        (pref.bank_idx, true)
+                    }
+                    _ => {
+                        let i = prefill.input_bank_idx;
+                        prefill.input_bank_idx = i ^ 1;
+                        (i, false)
+                    }
                 }
             };
             {
@@ -513,27 +567,40 @@ impl Gb300ModelRunner {
                     pos_sl[i] = count_i32(start_pos + i);
                     slot_sl[i] = seq_slot;
                 }
-                if let Some(eng) = pregathered_engram {
+                if let Some(eng) = pregathered_engram
+                    && let Some(ref mut uva) = bank.engram_emb_uva
+                {
                     let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
-                    bank.engram_emb_uva[0].as_mut_slice()[..elems].copy_from_slice(&eng[0][..elems]);
-                    bank.engram_emb_uva[1].as_mut_slice()[..elems].copy_from_slice(&eng[1][..elems]);
+                    uva[0].as_mut_slice()[..elems].copy_from_slice(&eng[0][..elems]);
+                    uva[1].as_mut_slice()[..elems].copy_from_slice(&eng[1][..elems]);
                 }
             }
-            let ptrs = [
-                prefill.input_banks[idx].engram_emb_uva[0].as_mut_slice().as_mut_ptr(),
-                prefill.input_banks[idx].engram_emb_uva[1].as_mut_slice().as_mut_ptr(),
-            ];
-            let next_plan = if can_engram && !self.in_warmup && !self.is_probe_mode && !is_final {
+            let ptrs = if let Some(ref mut uva) = prefill.input_banks[idx].engram_emb_uva {
+                [
+                    uva[0].as_mut_slice().as_mut_ptr(),
+                    uva[1].as_mut_slice().as_mut_ptr(),
+                ]
+            } else {
+                [std::ptr::null_mut(), std::ptr::null_mut()]
+            };
+            let next_plan = if gpu_engram_bank.is_none()
+                && can_engram
+                && !self.in_warmup
+                && !self.is_probe_mode
+                && !is_final
+            {
                 next_tokens.and_then(|nt| {
                     if nt.len() >= 64 && nt.len() <= prefill.max_m {
                         let nb_idx = idx ^ 1;
                         let nb = &mut prefill.input_banks[nb_idx];
                         let need_sync = nb.in_flight;
-                        let n_ptrs = [
-                            ptr_usize_mut(nb.engram_emb_uva[0].as_mut_slice().as_mut_ptr()),
-                            ptr_usize_mut(nb.engram_emb_uva[1].as_mut_slice().as_mut_ptr()),
-                        ];
-                        Some((nb_idx, need_sync, n_ptrs, nt, hash_prefill_tokens(nt)))
+                        nb.engram_emb_uva.as_mut().map(|uva| {
+                            let n_ptrs = [
+                                ptr_usize_mut(uva[0].as_mut_slice().as_mut_ptr()),
+                                ptr_usize_mut(uva[1].as_mut_slice().as_mut_ptr()),
+                            ];
+                            (nb_idx, need_sync, n_ptrs, nt, hash_prefill_tokens(nt))
+                        })
                     } else {
                         None
                     }
@@ -778,8 +845,8 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_cublaslt_mxfp8_gemm_bf16(
-                                in_bank.engram_emb_uva[eng.layer_hash_idx]
-                                    .as_ptr()
+                                in_bank
+                                    .engram_emb_ptr(eng.layer_hash_idx, self.engram_gpu_active)
                                     .add(so * eng_row),
                                 eng.wkv.weight.as_ptr(),
                                 eng.wkv.scale_swizzled.as_ptr(),

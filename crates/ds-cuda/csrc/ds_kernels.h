@@ -1258,6 +1258,40 @@ int ds_build_dspark_topk_idxs_batch(
     int nb,
     ds_stream_t stream);
 
+int ds_engram_cache_insert(
+    uint8_t* cache_weights,
+    uint8_t* cache_scales,
+    const uint32_t* miss_slots,
+    const uint8_t* miss_weights,
+    const uint8_t* miss_scales,
+    int n_misses,
+    ds_stream_t stream);
+
+int ds_engram_cache_gather_dequant_bf16(
+    const uint8_t* cache_weights,
+    const uint8_t* cache_scales,
+    const uint32_t* cache_slots,
+    const uint32_t* out_rows,
+    uint16_t* dst0,
+    uint16_t* dst1,
+    uint16_t* dst2,
+    uint16_t* dst3,
+    int world_size,
+    int n_ops,
+    ds_stream_t stream);
+
+int ds_engram_bypass_dequant_bf16(
+    const uint8_t* bypass_weights,
+    const uint8_t* bypass_scales,
+    const uint32_t* out_rows,
+    uint16_t* dst0,
+    uint16_t* dst1,
+    uint16_t* dst2,
+    uint16_t* dst3,
+    int world_size,
+    int n_ops,
+    ds_stream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

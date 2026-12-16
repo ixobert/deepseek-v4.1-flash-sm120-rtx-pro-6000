@@ -24,6 +24,7 @@ fn main() {
         "csrc/ds_megakernel.cu",
         "csrc/ds_vision.cu",
         "csrc/ds_p2p.cu",
+        "csrc/ds_engram_gpu.cu",
     ];
 
     println!("cargo:rerun-if-changed=csrc/ds_kernels.h");

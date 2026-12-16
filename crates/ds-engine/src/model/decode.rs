@@ -1,7 +1,6 @@
 
-use crate::alined::alined_slice_mut;
-use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramHasher, UvaPinnedBuf, bf16, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, tp4};
-use crate::nums::{addr_ptr, count_i32, dim_usize, dim_i16, id_usize};
+use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, tp4};
+use crate::nums::{count_i32, dim_usize, dim_i16, id_usize};
 
 
 impl Gb300ModelRunner {
@@ -464,40 +463,8 @@ impl Gb300ModelRunner {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
 
-        let gather_engram = |eng_idx: usize,
-                             ptrs: [(usize, usize, usize, usize); 2],
-                             hasher: &EngramHasher,
-                             engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
-         -> Result<()> {
-            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-            )]
-            // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
-            let (w_bytes, s_bytes) = unsafe {
-                (
-                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                )
-            };
-            let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
-                [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-            let out_bf16: &mut [bf16] =
-                alined_slice_mut(out_u16).context("engram bf16 gather destination")?;
-            hasher.hash_and_gather_dequant_bf16(
-                eng_idx,
-                token_ids,
-                engram_histories,
-                w_bytes,
-                s_bytes,
-                out_bf16,
-            )
-        };
-
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
-        //    and overlap CPU Engram gathers (L1, L14) completely behind GPU L0..L13!
-        let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+        //    and overlap CPU/GPU Engram gathers (L1, L14) completely behind GPU L0..L13!
         if self.real_graphs.contains_key(&b) {
             static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let prof = self.tp.rank == 0 && *PROF_STEP.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
@@ -523,7 +490,7 @@ impl Gb300ModelRunner {
             flight.set_subop(FlightSubop::EngramGather);
             let mut t_e0_us = 0u128;
             let mut t_e1_us = 0u128;
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+            if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
                     ready_ptr: rp,
@@ -532,45 +499,33 @@ impl Gb300ModelRunner {
                     done1: false,
                 };
                 let te0 = if prof { Some(std::time::Instant::now()) } else { None };
-                let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
-                if g0.is_err() {
+                let g0 = self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, true);
+                if let Err(err) = g0 {
+                    drop(guard);
                     if let Some(ref followers) = self.tp_followers {
                         followers.signal_engram_ready(0, epoch);
                         followers.signal_engram_ready(1, epoch);
                     }
-                    g0?;
-                }
-                // SAFETY: `rp` is a live pinned host flag cell owned by the runner.
-                unsafe {
-                    uva_store_release(rp, epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        0,
-                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    let _ = self.stream.sync();
+                    if let Some(ref followers) = self.tp_followers {
+                        let _ = followers.wait_all();
+                    }
+                    return Err(err);
                 }
                 if let Some(t) = te0 { t_e0_us = t.elapsed().as_micros(); }
                 guard.done0 = true;
                 let te1 = if prof { Some(std::time::Instant::now()) } else { None };
-                let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
-                if g1.is_err() {
+                let g1 = self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, true);
+                if let Err(err) = g1 {
+                    drop(guard);
                     if let Some(ref followers) = self.tp_followers {
                         followers.signal_engram_ready(1, epoch);
                     }
-                    g1?;
-                }
-                // SAFETY: `rp.add(1)` is a live pinned host flag cell owned by the runner.
-                unsafe {
-                    uva_store_release(rp.add(1), epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        1,
-                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    let _ = self.stream.sync();
+                    if let Some(ref followers) = self.tp_followers {
+                        let _ = followers.wait_all();
+                    }
+                    return Err(err);
                 }
                 if let Some(t) = te1 { t_e1_us = t.elapsed().as_micros(); }
                 guard.done1 = true;
@@ -608,20 +563,12 @@ impl Gb300ModelRunner {
                 }
             }
         } else {
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
+                self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
+                self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, false)?;
                 if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        0,
-                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
-                        epoch,
-                    );
-                    followers.publish_engram(
-                        1,
-                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
                 }
             } else if let Some(ref followers) = self.tp_followers {
                 followers.signal_engram_ready(0, epoch);
@@ -858,38 +805,6 @@ impl Gb300ModelRunner {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
 
-        let gather_engram = |eng_idx: usize,
-                             ptrs: [(usize, usize, usize, usize); 2],
-                             hasher: &EngramHasher,
-                             engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
-         -> Result<()> {
-            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-            )]
-            // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
-            let (w_bytes, s_bytes) = unsafe {
-                (
-                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                )
-            };
-            let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
-                [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-            let out_bf16: &mut [bf16] =
-                alined_slice_mut(out_u16).context("engram bf16 gather destination")?;
-            hasher.hash_and_gather_dequant_bf16(
-                eng_idx,
-                token_ids,
-                engram_histories,
-                w_bytes,
-                s_bytes,
-                out_bf16,
-            )
-        };
-
-        let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         let has_graph = self
             .dspark
             .as_ref()
@@ -918,7 +833,7 @@ impl Gb300ModelRunner {
                 .launch(&self.stream)?;
             let _ = self.stream.is_idle();
             flight.set_subop(FlightSubop::EngramGather);
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+            if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
                     ready_ptr: rp,
@@ -926,43 +841,31 @@ impl Gb300ModelRunner {
                     done0: false,
                     done1: false,
                 };
-                let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
-                if g0.is_err() {
+                let g0 = self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, true);
+                if let Err(err) = g0 {
+                    drop(guard);
                     if let Some(ref followers) = self.tp_followers {
                         followers.signal_engram_ready(0, epoch);
                         followers.signal_engram_ready(1, epoch);
                     }
-                    g0?;
-                }
-                // SAFETY: `rp` is a live pinned host flag cell owned by the runner.
-                unsafe {
-                    uva_store_release(rp, epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        0,
-                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    let _ = self.stream.sync();
+                    if let Some(ref followers) = self.tp_followers {
+                        let _ = followers.wait_all();
+                    }
+                    return Err(err);
                 }
                 guard.done0 = true;
-                let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
-                if g1.is_err() {
+                let g1 = self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, true);
+                if let Err(err) = g1 {
+                    drop(guard);
                     if let Some(ref followers) = self.tp_followers {
                         followers.signal_engram_ready(1, epoch);
                     }
-                    g1?;
-                }
-                // SAFETY: `rp.add(1)` is a live pinned host flag cell owned by the runner.
-                unsafe {
-                    uva_store_release(rp.add(1), epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        1,
-                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    let _ = self.stream.sync();
+                    if let Some(ref followers) = self.tp_followers {
+                        let _ = followers.wait_all();
+                    }
+                    return Err(err);
                 }
                 guard.done1 = true;
             } else if !self.engram_external_feeder {
@@ -983,20 +886,12 @@ impl Gb300ModelRunner {
                 followers.wait_all()?;
             }
         } else {
-            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
+                self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
+                self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, false)?;
                 if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        0,
-                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
-                        epoch,
-                    );
-                    followers.publish_engram(
-                        1,
-                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
                 }
             } else if let Some(ref followers) = self.tp_followers {
                 followers.signal_engram_ready(0, epoch);
@@ -1109,38 +1004,6 @@ impl Gb300ModelRunner {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
 
-        let gather_engram = |eng_idx: usize,
-                             ptrs: [(usize, usize, usize, usize); 2],
-                             hasher: &EngramHasher,
-                             engram_emb_uva: &mut [UvaPinnedBuf<u16>; 2]|
-         -> Result<()> {
-            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-            )]
-            // SAFETY: `self.store` owns the underlying immutable mmaps for the full lifetime of `self`.
-            let (w_bytes, s_bytes) = unsafe {
-                (
-                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                )
-            };
-            let out_u16 = &mut engram_emb_uva[eng_idx].as_mut_slice()
-                [..b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM];
-            let out_bf16: &mut [bf16] =
-                alined_slice_mut(out_u16).context("engram bf16 gather destination")?;
-            hasher.hash_and_gather_dequant_bf16(
-                eng_idx,
-                token_ids,
-                engram_histories,
-                w_bytes,
-                s_bytes,
-                out_bf16,
-            )
-        };
-
-        let engram_elems = b * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         if self.real_prefill_graphs.contains_key(&b) {
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
@@ -1155,9 +1018,7 @@ impl Gb300ModelRunner {
             }
             self.real_prefill_graphs[&b].launch(&self.stream)?;
             let _ = self.stream.is_idle();
-            if let (Some(ptrs), Some(hasher)) =
-                (self.engram_table_ptrs, self.engram_hasher.as_deref())
-            {
+            if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
                 let mut guard = EngramFlagGuard {
                     ready_ptr: rp,
@@ -1165,43 +1026,31 @@ impl Gb300ModelRunner {
                     done0: false,
                     done1: false,
                 };
-                let g0 = gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva);
-                if g0.is_err() {
+                let g0 = self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, true);
+                if let Err(err) = g0 {
+                    drop(guard);
                     if let Some(ref followers) = self.tp_followers {
                         followers.signal_engram_ready(0, epoch);
                         followers.signal_engram_ready(1, epoch);
                     }
-                    g0?;
-                }
-                // SAFETY: `rp` is a live pinned host flag cell owned by the runner.
-                unsafe {
-                    uva_store_release(rp, epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        0,
-                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    let _ = self.stream.sync();
+                    if let Some(ref followers) = self.tp_followers {
+                        let _ = followers.wait_all();
+                    }
+                    return Err(err);
                 }
                 guard.done0 = true;
-                let g1 = gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva);
-                if g1.is_err() {
+                let g1 = self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, true);
+                if let Err(err) = g1 {
+                    drop(guard);
                     if let Some(ref followers) = self.tp_followers {
                         followers.signal_engram_ready(1, epoch);
                     }
-                    g1?;
-                }
-                // SAFETY: `rp.add(1)` is a live pinned host flag cell owned by the runner.
-                unsafe {
-                    uva_store_release(rp.add(1), epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        1,
-                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    let _ = self.stream.sync();
+                    if let Some(ref followers) = self.tp_followers {
+                        let _ = followers.wait_all();
+                    }
+                    return Err(err);
                 }
                 guard.done1 = true;
             } else if !self.engram_external_feeder {
@@ -1221,22 +1070,12 @@ impl Gb300ModelRunner {
                 followers.wait_all()?;
             }
         } else {
-            if let (Some(ptrs), Some(hasher)) =
-                (self.engram_table_ptrs, self.engram_hasher.as_deref())
-            {
-                gather_engram(0, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
-                gather_engram(1, ptrs, hasher, &mut self.scratch.engram_emb_uva)?;
+            if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
+                self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
+                self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, false)?;
                 if let Some(ref followers) = self.tp_followers {
-                    followers.publish_engram(
-                        0,
-                        &self.scratch.engram_emb_uva[0].as_slice()[..engram_elems],
-                        epoch,
-                    );
-                    followers.publish_engram(
-                        1,
-                        &self.scratch.engram_emb_uva[1].as_slice()[..engram_elems],
-                        epoch,
-                    );
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
                 }
             } else if let Some(ref followers) = self.tp_followers {
                 followers.signal_engram_ready(0, epoch);

@@ -562,8 +562,14 @@ impl EngineHandle {
         let join = thread::Builder::new()
             .name("ds-engine-core".to_string())
             .spawn(move || {
-                let kv_blocks = max_batch.max(1)
-                    * (GB300_ACTUAL_MAX_CONTEXT_TOKENS / KV_BLOCK_TOKENS);
+                if let Some(ref r) = runner {
+                    metrics_thread.attach_engram_gpu_stats(Arc::clone(&r.engram_gpu_stats));
+                }
+                let min_1m_blocks = GB300_ACTUAL_MAX_CONTEXT_TOKENS / KV_BLOCK_TOKENS;
+                let kv_blocks = runner.as_ref().map_or_else(
+                    || max_batch.max(1) * min_1m_blocks,
+                    |r| r.kv_vram_capacity_blocks.max(min_1m_blocks),
+                );
                 let mut kv = PagedKvAllocator::new(kv_blocks);
                 let mut waiting: VecDeque<PendingJob> = VecDeque::new();
                 let mut active: Vec<ActiveSeq> = Vec::with_capacity(max_batch);
@@ -576,13 +582,25 @@ impl EngineHandle {
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
+                let mut cgroup_check_tick: u64 = 0;
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
                     .map_or(2, |h| h.pad_compressed_id());
 
-                info!(?mode, max_batch, "ds-engine continuous-batching scheduler started");
+                info!(?mode, max_batch, kv_blocks, "ds-engine continuous-batching scheduler started");
 
                 loop {
+                    if let Some(ref mut r) = runner {
+                        // P0 OOM fix: guarantee every idle slot immediately drops orphaned 5 MiB WindowBlocks.
+                        let reclaimed = r.clear_idle_slot_prefix_blocks(&free_slots);
+                        cgroup_check_tick = cgroup_check_tick.wrapping_add(1);
+                        if reclaimed || cgroup_check_tick == 1 || cgroup_check_tick.is_multiple_of(32) {
+                            let p_bytes = r.prefix_cache_resident_bytes();
+                            let sw_bytes = r.slot_win_blocks_resident_bytes();
+                            metrics_thread.update_host_cache_bytes(p_bytes, sw_bytes);
+                            enforce_cgroup_memory_headroom(r, p_bytes);
+                        }
+                    }
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
                     let kv_cap_blocks = runner.as_ref().map_or(kv.num_blocks(), |r| {
                         r.kv_vram_capacity_blocks.min(kv.num_blocks()).max(1)
@@ -676,6 +694,9 @@ impl EngineHandle {
                         &slot_dspark_drafts,
                         &slot_dspark_accepted,
                     );
+                    if let Some(ref mut r) = runner {
+                        r.clear_idle_slot_prefix_blocks(&free_slots);
+                    }
 
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
                     let kv_cap_blocks = runner.as_ref().map_or(kv.num_blocks(), |r| {
@@ -2013,6 +2034,66 @@ fn admit_waiting_sequences(
 
 fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
     waiting.retain(|job| !job.tx.is_disconnected());
+}
+
+/// Read Linux cgroup v2 non-reclaimable memory (`anon + kernel + shmem`) vs `memory.max` and
+/// proactively trim `prefix_cache` if non-reclaimable usage exceeds 75% of the cgroup ceiling,
+/// ensuring clean file page cache can never be starved to `CONSTRAINT_MEMCG` OOM.
+fn enforce_cgroup_memory_headroom(runner: &mut Gb300ModelRunner, prefix_bytes: usize) {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(max_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") else {
+            return;
+        };
+        let max_trim = max_txt.trim();
+        if max_trim == "max" {
+            return;
+        }
+        let Ok(limit_bytes) = max_trim.parse::<u64>() else {
+            return;
+        };
+        if limit_bytes == 0 {
+            return;
+        }
+        let Ok(stat_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.stat") else {
+            return;
+        };
+        let mut anon = 0u64;
+        let mut kernel = 0u64;
+        let mut shmem = 0u64;
+        for line in stat_txt.lines() {
+            let mut parts = line.split_whitespace();
+            if let (Some(k), Some(v)) = (parts.next(), parts.next())
+                && let Ok(val) = v.parse::<u64>()
+            {
+                match k {
+                    "anon" => anon = val,
+                    "kernel" => kernel = val,
+                    "shmem" => shmem = val,
+                    _ => {}
+                }
+            }
+        }
+        let non_reclaimable = anon.saturating_add(kernel).saturating_add(shmem);
+        let threshold = (limit_bytes / 4).saturating_mul(3); // 75% of cgroup memory.max
+        if non_reclaimable > threshold {
+            let excess = usize::try_from(non_reclaimable - threshold).unwrap_or(usize::MAX);
+            let target = prefix_bytes.saturating_sub(excess.max(512 * 1024 * 1024));
+            let evicted = runner.evict_prefix_cache_under_pressure(target);
+            if evicted > 0 {
+                tracing::warn!(
+                    evicted,
+                    non_reclaimable_gib = format_args!("{:.2}", crate::nums::wide_f64(non_reclaimable) / 1_073_741_824.0),
+                    limit_gib = format_args!("{:.2}", crate::nums::wide_f64(limit_bytes) / 1_073_741_824.0),
+                    "Cgroup memory pressure guard evicted prefix snapshots to preserve Engram page cache"
+                );
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (runner, prefix_bytes);
+    }
 }
 
 fn record_aborted_seq(

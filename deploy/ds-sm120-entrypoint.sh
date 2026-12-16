@@ -76,9 +76,15 @@ if [ -n "${DS_GPU_ORDER:-}" ]; then
   fi
 fi
 
+# Prevent glibc ptmalloc2 from raising M_MMAP_THRESHOLD up to 32 MiB and trapping freed 5-30 MiB
+# WindowBlock/PrefixSnapshot/Vision buffers in heap arenas (fixes 21+ GiB cold inactive_anon OOM).
+export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-4}"
+
 export DS_ENGRAM_BACKEND="${DS_ENGRAM_BACKEND:-mmap}"
-export DS_KV_VRAM_MAX_TOKS="${DS_KV_VRAM_MAX_TOKS:-1048576}"
+export DS_ENGRAM_GPU_CACHE_GIB_PER_GPU="${DS_ENGRAM_GPU_CACHE_GIB_PER_GPU:-8}"
+export DS_KV_VRAM_MAX_TOKS="${DS_KV_VRAM_MAX_TOKS:-262144}"
 export RUST_LOG="${RUST_LOG:-info}"
 
-echo "Launching ds-sm120 (model=${SNAP_DIR}, host=${HOST}, port=${PORT}, max_seqs=${MAX_SEQS}, gpus=${CUDA_VISIBLE_DEVICES:-all}, engram=${DS_ENGRAM_BACKEND}, kv_vram_max_toks=${DS_KV_VRAM_MAX_TOKS})"
+echo "Launching ds-sm120 (model=${SNAP_DIR}, host=${HOST}, port=${PORT}, max_seqs=${MAX_SEQS}, gpus=${CUDA_VISIBLE_DEVICES:-all}, engram=${DS_ENGRAM_BACKEND}, engram_gpu_gib=${DS_ENGRAM_GPU_CACHE_GIB_PER_GPU}/gpu, kv_vram_max_toks=${DS_KV_VRAM_MAX_TOKS})"
 exec /usr/local/bin/ds serve --host "$HOST" --port "$PORT" --max-num-seqs "$MAX_SEQS"

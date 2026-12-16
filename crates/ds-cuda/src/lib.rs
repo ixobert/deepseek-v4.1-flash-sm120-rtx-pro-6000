@@ -1549,6 +1549,43 @@ pub mod ffi {
             nb: i32,
             stream: DsStream,
         ) -> i32;
+        /// Scatters cold Engram miss rows (`256 B` FP8 weight + `8 B` UE8M0 scale) into local GDDR7 cache slabs.
+        pub fn ds_engram_cache_insert(
+            cache_weights: *mut u8,
+            cache_scales: *mut u8,
+            miss_slots: *const u32,
+            miss_weights: *const u8,
+            miss_scales: *const u8,
+            n_misses: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Gathers cached Engram rows from local GDDR7, dequantizes bit-exact to BF16, and writes to all `world_size` ranks.
+        pub fn ds_engram_cache_gather_dequant_bf16(
+            cache_weights: *const u8,
+            cache_scales: *const u8,
+            cache_slots: *const u32,
+            out_rows: *const u32,
+            dst0: *mut u16,
+            dst1: *mut u16,
+            dst2: *mut u16,
+            dst3: *mut u16,
+            world_size: i32,
+            n_ops: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Direct bypass dequantization for rare single-batch set-saturation overflow rows.
+        pub fn ds_engram_bypass_dequant_bf16(
+            bypass_weights: *const u8,
+            bypass_scales: *const u8,
+            out_rows: *const u32,
+            dst0: *mut u16,
+            dst1: *mut u16,
+            dst2: *mut u16,
+            dst3: *mut u16,
+            world_size: i32,
+            n_ops: i32,
+            stream: DsStream,
+        ) -> i32;
     }
 }
 
