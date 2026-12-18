@@ -760,16 +760,22 @@ impl Gb300ModelRunner {
                 use_tail_ring,
             })?;
         }
-        let dspark_restored = self.restore_prefix_snapshot_apply(
+        let apply_res = self.restore_prefix_snapshot_apply(
             seq_slot,
             &snap,
             best_len,
             best_exact,
             use_tail_ring,
-        )?;
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+        );
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        let dspark_restored = match (apply_res, follow_res) {
+            (Ok(v), Ok(())) => v,
+            (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
+        };
         if let Some(t0) = t_rest0 {
             tracing::info!(
                 seq_slot,
@@ -1235,11 +1241,16 @@ impl Gb300ModelRunner {
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::ZeroKvCaches)?;
         }
-        self.zero_kv_caches_local()?;
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+        let local_res = self.zero_kv_caches_local();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        local_res.and(follow_res)?;
         self.slot_kv_high_water.fill(0);
+        // Refresh physical GDDR7 KV capacity after CUDA graph captures & workspaces are resident.
+        self.recompute_kv_vram_capacity_blocks();
         Ok(())
     }
 

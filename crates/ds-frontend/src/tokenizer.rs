@@ -78,6 +78,7 @@ impl DeepSeekTokenizer {
         IncrementalDecoder {
             tokenizer: self.clone(),
             tokens: Vec::with_capacity(MAX_PENDING_TOKENS),
+            emitted_bytes: 0,
         }
     }
 }
@@ -120,12 +121,14 @@ const UTF8_MAX_LEAD_TOKENS: usize = 3;
 pub struct IncrementalDecoder {
     tokenizer: DeepSeekTokenizer,
     tokens: Vec<u32>,
+    emitted_bytes: usize,
 }
 
 impl std::fmt::Debug for IncrementalDecoder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IncrementalDecoder")
             .field("pending_tokens", &self.tokens.len())
+            .field("emitted_bytes", &self.emitted_bytes)
             .finish_non_exhaustive()
     }
 }
@@ -144,26 +147,49 @@ impl IncrementalDecoder {
             .decode_all(&self.tokens, SpecialTok::Keep)
             .unwrap_or_default();
         if decoded.is_empty() {
-            if self.tokens.len() == 1 {
+            if self.tokens.len() == 1 || self.tokens.len() >= MAX_PENDING_TOKENS {
                 self.tokens.clear();
+                self.emitted_bytes = 0;
             }
             return String::new();
         }
-        // Hold back trailing replacement char while a multi-byte UTF-8 sequence is incomplete.
+        // Hold back only the final incomplete UTF-8 char (`'\u{FFFD}'`): under maximal-subpart
+        // lossy decoding, at most ONE trailing replacement char can still be completed by future
+        // continuation bytes; every preceding byte (including earlier invalid-byte FFFDs) is final.
         if decoded.ends_with('\u{FFFD}') {
+            let fffd_len = '\u{FFFD}'.len_utf8();
+            let safe_end = decoded.len().saturating_sub(fffd_len);
+            let mut out = String::new();
+            if safe_end > self.emitted_bytes
+                && let Some(delta) = decoded.get(self.emitted_bytes..safe_end)
+            {
+                out.push_str(delta);
+                self.emitted_bytes = safe_end;
+            }
             if self.tokens.len() >= MAX_PENDING_TOKENS {
                 let flush_n = self.tokens.len() - UTF8_MAX_LEAD_TOKENS;
-                let prefix = self
-                    .tokenizer
-                    .decode_all(&self.tokens[..flush_n], SpecialTok::Keep)
-                    .unwrap_or_default();
                 self.tokens.drain(..flush_n);
-                return prefix;
+                let rem = self
+                    .tokenizer
+                    .decode_all(&self.tokens, SpecialTok::Keep)
+                    .unwrap_or_default();
+                if rem.ends_with('\u{FFFD}') {
+                    self.emitted_bytes = rem.len().saturating_sub(fffd_len);
+                } else {
+                    // Trailing tokens decoded to empty; the held-back FFFD came from drained tokens.
+                    out.push('\u{FFFD}');
+                    self.emitted_bytes = rem.len();
+                }
             }
-            return String::new();
+            return out;
         }
+        let delta = decoded
+            .get(self.emitted_bytes..)
+            .unwrap_or_default()
+            .to_string();
         self.tokens.clear();
-        decoded
+        self.emitted_bytes = 0;
+        delta
     }
 
     /// Flush any trailing incomplete UTF-8 tokens at end-of-stream.
@@ -175,8 +201,13 @@ impl IncrementalDecoder {
             .tokenizer
             .decode_all(&self.tokens, SpecialTok::Keep)
             .unwrap_or_default();
+        let delta = decoded
+            .get(self.emitted_bytes..)
+            .unwrap_or_default()
+            .to_string();
         self.tokens.clear();
-        decoded
+        self.emitted_bytes = 0;
+        delta
     }
 }
 
@@ -209,7 +240,8 @@ mod tests {
                     "Ł": 3,
                     "ĺ": 4,
                     "Ģ": 5,
-                    "ÿ": 6
+                    "ÿ": 6,
+                    "ŁĺĢð": 7
                 },
                 "merges": []
             }
@@ -269,5 +301,66 @@ mod tests {
             elapsed < std::time::Duration::from_secs(2),
             "50K incremental decodes must stay O(N), took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn incremental_decoder_preserves_long_straddling_multibyte_bpe_chains() {
+        let tok = test_bytelevel_tokenizer();
+        // 12 consecutive 4-byte emojis where every intermediate token (7 = [9F,98,80,F0])
+        // straddles a UTF-8 character boundary (> MAX_PENDING_TOKENS without a clean token cut).
+        let mut ids = vec![2u32];
+        ids.extend(std::iter::repeat_n(7u32, 11));
+        ids.extend_from_slice(&[3, 4, 5, 0]);
+
+        let full = tok
+            .decode_all(&ids, SpecialTok::Keep)
+            .expect("decode_all must succeed");
+        let mut dec = tok.incremental_decoder();
+        let mut out = String::new();
+        for &id in &ids {
+            out.push_str(&dec.push_token(id));
+            assert!(
+                dec.tokens.len() < MAX_PENDING_TOKENS,
+                "pending token holdback must stay strictly bounded (< {MAX_PENDING_TOKENS})"
+            );
+        }
+        out.push_str(&dec.flush());
+        assert_eq!(
+            out, full,
+            "straddling multi-byte BPE chain must match decode_all bit-for-bit without spurious FFFD"
+        );
+        assert_eq!(
+            out,
+            format!("{}hello", "😀".repeat(12)),
+            "all 12 split emojis must decode cleanly"
+        );
+
+        // Edge case 1: valid 3-byte continuation split right across the MAX_PENDING_TOKENS=8 drain boundary.
+        let split_at_cap = [2u32, 7, 7, 7, 7, 7, 3, 4, 5];
+        let full1 = tok
+            .decode_all(&split_at_cap, SpecialTok::Keep)
+            .expect("decode_all split_at_cap");
+        let mut dec1 = tok.incremental_decoder();
+        let mut out1 = String::new();
+        for &id in &split_at_cap {
+            out1.push_str(&dec1.push_token(id));
+            assert!(dec1.tokens.len() < MAX_PENDING_TOKENS, "holdback must stay bounded");
+        }
+        out1.push_str(&dec1.flush());
+        assert_eq!(out1, full1, "split-at-cap multi-byte sequence must match decode_all bit-for-bit");
+
+        // Edge case 2: valid straddling tokens immediately followed by invalid 0xFF bytes at cap.
+        let mixed_invalid = [2u32, 7, 7, 7, 7, 7, 6, 6];
+        let full2 = tok
+            .decode_all(&mixed_invalid, SpecialTok::Keep)
+            .expect("decode_all mixed_invalid");
+        let mut dec2 = tok.incremental_decoder();
+        let mut out2 = String::new();
+        for &id in &mixed_invalid {
+            out2.push_str(&dec2.push_token(id));
+            assert!(dec2.tokens.len() < MAX_PENDING_TOKENS, "holdback must stay bounded");
+        }
+        out2.push_str(&dec2.flush());
+        assert_eq!(out2, full2, "mixed straddling + invalid byte flood must match decode_all bit-for-bit");
     }
 }

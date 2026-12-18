@@ -428,6 +428,8 @@ pub struct EngineMetrics {
     pub prefix_cache_bytes: AtomicUsize,
     /// Resident host RAM bytes held by active `slot_win_blocks`.
     pub slot_win_blocks_bytes: AtomicUsize,
+    /// Resident host RAM bytes held by `VisionLruCache` image embeddings.
+    pub vision_cache_bytes: AtomicUsize,
     /// Optional shared counters from the Sharded Hot-Engram Cache in GDDR7.
     engram_gpu_stats: std::sync::OnceLock<Arc<crate::model::engram_gpu::GpuEngramStats>>,
 }
@@ -497,6 +499,7 @@ impl EngineMetrics {
             watchdog_stalls_total: AtomicU64::new(0),
             prefix_cache_bytes: AtomicUsize::new(0),
             slot_win_blocks_bytes: AtomicUsize::new(0),
+            vision_cache_bytes: AtomicUsize::new(0),
             engram_gpu_stats: std::sync::OnceLock::new(),
         }
     }
@@ -581,11 +584,17 @@ impl EngineMetrics {
         let _ = self.engram_gpu_stats.set(stats);
     }
 
-    /// Update live host RAM gauges for prefix snapshots and active slot window blocks.
+    /// Update live host RAM gauges for prefix snapshots, active slot window blocks, and vision LRU cache.
     #[inline]
-    pub fn update_host_cache_bytes(&self, prefix_bytes: usize, slot_win_bytes: usize) {
+    pub fn update_host_cache_bytes(
+        &self,
+        prefix_bytes: usize,
+        slot_win_bytes: usize,
+        vision_bytes: usize,
+    ) {
         self.prefix_cache_bytes.store(prefix_bytes, Ordering::Relaxed);
         self.slot_win_blocks_bytes.store(slot_win_bytes, Ordering::Relaxed);
+        self.vision_cache_bytes.store(vision_bytes, Ordering::Relaxed);
     }
 
     /// Publishes the scheduler's live gaauses (runs/waiting/KV blocks/prefix snapshots).
@@ -1236,12 +1245,16 @@ impl EngineMetrics {
         }
         let p_bytes = self.prefix_cache_bytes.load(Ordering::Relaxed);
         let sw_bytes = self.slot_win_blocks_bytes.load(Ordering::Relaxed);
+        let v_bytes = self.vision_cache_bytes.load(Ordering::Relaxed);
         let _ = writeln!(out, "# HELP ds_prefix_cache_bytes Unique host RAM bytes in prefix_cache.");
         let _ = writeln!(out, "# TYPE ds_prefix_cache_bytes gauge");
         let _ = writeln!(out, "ds_prefix_cache_bytes {p_bytes}");
         let _ = writeln!(out, "# HELP ds_slot_win_blocks_bytes Unique host RAM bytes in active slot_win_blocks.");
         let _ = writeln!(out, "# TYPE ds_slot_win_blocks_bytes gauge");
         let _ = writeln!(out, "ds_slot_win_blocks_bytes {sw_bytes}");
+        let _ = writeln!(out, "# HELP ds_vision_cache_bytes Host RAM bytes held by VisionLruCache image embeddings.");
+        let _ = writeln!(out, "# TYPE ds_vision_cache_bytes gauge");
+        let _ = writeln!(out, "ds_vision_cache_bytes {v_bytes}");
 
         if let Some(stats) = self.engram_gpu_stats.get() {
             let (hits, misses, bypasses, cap_bytes) = stats.snapshot();

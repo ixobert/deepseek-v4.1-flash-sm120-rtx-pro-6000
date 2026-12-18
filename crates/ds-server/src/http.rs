@@ -1082,6 +1082,7 @@ async fn handle_connection(
                 )
                 .await
                 else {
+                    state.engine.metrics().record_http(&metric_handler, 499);
                     tracing::debug!(
                         path = %metric_handler,
                         "client disconnected during non-streaming response; aborted engine job"
@@ -1097,6 +1098,7 @@ async fn handle_connection(
                 )
                 .await
                 else {
+                    state.engine.metrics().record_http(&metric_handler, 499);
                     tracing::debug!(
                         path = %metric_handler,
                         "client disconnected during non-streaming chat completion; aborted engine job"

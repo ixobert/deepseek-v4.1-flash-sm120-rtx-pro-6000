@@ -2218,15 +2218,19 @@ pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize>
 }
 
 /// Tiered per-slot GDDR7 KV ceiling matching min-index slot allocation:
-/// - Slots `0..12`: full `base_max_toks` (default 262,144) for low-concurrency and long-context runs.
-/// - Slots `12..32`: capped at 65,536 in GDDR7 (overflow past 64K advised to host RAM).
+/// - Slots `0..4`: full `base_max_toks` (default 262,144) for low-concurrency 256K runs (`c4_256k`).
+/// - Slots `4..8`: capped at 131,072 in GDDR7 for `C=8` @ 128K (`c8_128k`).
+/// - Slots `8..32`: capped at 32,768 in GDDR7 (overflow past 32K advised to host RAM), bounding
+///   worst-case simultaneous 32-slot live GDDR7 KV to ~7.03 GiB/GPU instead of 13.3 GiB/GPU.
 /// - Slots `32..`: capped at 16,384 in GDDR7 (overflow past 16K advised to host RAM).
 #[inline]
 const fn slot_kv_vram_max_toks(slot: usize, base_max_toks: usize) -> usize {
-    let cap = if slot < HOT_KV_SLOTS {
+    let cap = if slot < 4 {
         base_max_toks
+    } else if slot < 8 {
+        if base_max_toks < 131_072 { base_max_toks } else { 131_072 }
     } else if slot < 32 {
-        if base_max_toks < 65_536 { base_max_toks } else { 65_536 }
+        if base_max_toks < 32_768 { base_max_toks } else { 32_768 }
     } else if base_max_toks < 16_384 {
         base_max_toks
     } else {
@@ -3855,8 +3859,9 @@ impl Gb300ModelRunner {
         }
         // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every slot to host RAM using
         // a tiered per-slot GDDR7 budget matching min-index slot allocation:
-        // - Slots 0..12  (hot C=1..12 + 256K/1M): full `kv_vram_max_toks` (default 262,144)
-        // - Slots 12..32 (warm C=13..32):         capped at 65,536 in GDDR7
+        // - Slots 0..4   (hot C=1..4 + 256K/1M):  full `kv_vram_max_toks` (default 262,144)
+        // - Slots 4..8   (hot C=5..8 + 128K):     capped at 131,072 in GDDR7
+        // - Slots 8..32  (warm C=9..32):          capped at 32,768 in GDDR7 (~7.03 GiB worst-case @ C=32)
         // - Slots 32..   (overflow C=33..64):     capped at 16,384 in GDDR7
         // Combined with watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
         // hot long-context turns resident without UVM page re-faults while bounding GDDR7 pressure.
@@ -4158,22 +4163,41 @@ impl Gb300ModelRunner {
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::FlushAsyncPrefill)?;
         }
-        let fg = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::FlushAsyncPrefill, 0);
-        fg.set_subop(FlightSubop::StreamSync);
-        self.stream.sync()?;
-        if let Some(ref mut ps) = self.prefill_scratch {
-            for bank in &mut ps.input_banks {
-                bank.in_flight = false;
-                bank.in_flight_images.clear();
+        let local_res = (|| -> Result<()> {
+            let fg = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::FlushAsyncPrefill, 0);
+            fg.set_subop(FlightSubop::StreamSync);
+            self.stream.sync()?;
+            if let Some(ref mut ps) = self.prefill_scratch {
+                for bank in &mut ps.input_banks {
+                    bank.in_flight = false;
+                    bank.in_flight_images.clear();
+                }
             }
-        }
-        fg.set_subop(FlightSubop::WinBounceDrain);
-        self.flush_pending_win_blocks()?;
-        self.prefill_async_in_flight = false;
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
-        Ok(())
+            fg.set_subop(FlightSubop::WinBounceDrain);
+            self.flush_pending_win_blocks()?;
+            self.prefill_async_in_flight = false;
+            Ok(())
+        })();
+        let f_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        local_res.and(f_res)
+    }
+
+    /// Resident host RAM bytes currently held by `VisionLruCache`.
+    pub fn vision_cache_resident_bytes(&self) -> usize {
+        self.vision
+            .as_ref()
+            .map_or(0, crate::vision::VisionState::cache_resident_bytes)
+    }
+
+    /// Evict oldest cached image embeddings under cgroup memory pressure until at or below `target_bytes`.
+    pub fn evict_vision_cache_under_pressure(&mut self, target_bytes: usize) -> usize {
+        self.vision
+            .as_ref()
+            .map_or(0, |v| v.evict_cache_to_bytes(target_bytes))
     }
 
     /// Collect this rank's non-owning GDDR7 Engram target addresses (`decode_dev`, `prefill_dev`,
@@ -4202,7 +4226,7 @@ impl Gb300ModelRunner {
     }
 
     /// Recompute physical GDDR7 KV pool capacity from current free VRAM + prefaulted KV pages.
-    fn recompute_kv_vram_capacity_blocks(&mut self) {
+    pub(super) fn recompute_kv_vram_capacity_blocks(&mut self) {
         let kv_bytes_per_tok: usize = 3_200;
         let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
         let prefaulted_kv_bytes = self

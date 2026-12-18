@@ -321,6 +321,17 @@ impl VisionLruCache {
             self.entries.push_back((key, data, bytes));
         }
     }
+
+    fn evict_to_bytes(&mut self, target_bytes: usize) -> usize {
+        let mut evicted = 0usize;
+        while self.total_bytes > target_bytes
+            && let Some((_, _, old_bytes)) = self.entries.pop_front()
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+            evicted += 1;
+        }
+        evicted
+    }
 }
 
 struct VisionBlockWeights {
@@ -526,6 +537,16 @@ impl VisionState {
             ))),
             cache: parking_lot::Mutex::new(VisionLruCache::new()),
         }))
+    }
+
+    /// Total host RAM bytes currently held by `VisionLruCache`.
+    pub fn cache_resident_bytes(&self) -> usize {
+        self.cache.lock().total_bytes
+    }
+
+    /// Evict oldest cached image embeddings until `VisionLruCache` is at or below `target_bytes`.
+    pub fn evict_cache_to_bytes(&self, target_bytes: usize) -> usize {
+        self.cache.lock().evict_to_bytes(target_bytes)
     }
 
     /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on GB300 SM103

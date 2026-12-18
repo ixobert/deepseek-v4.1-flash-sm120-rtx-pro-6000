@@ -863,6 +863,7 @@ int ds_argmax_val_idx_f32(
     uint32_t vocab_offset,
     ds_stream_t stream) {
     if (m <= 0) return 0;
+    if (m > ARGMAX_MAX_M) return static_cast<int>(cudaErrorInvalidValue);
     auto st = static_cast<cudaStream_t>(stream);
     int d = ds_cur_dev();
     if (!g_argmax_part_val[d]) {

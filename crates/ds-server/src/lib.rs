@@ -267,6 +267,26 @@ fn expand_images(
     Ok(prepared_images)
 }
 
+/// Default server-side output token cap when a request omits `max_tokens` / `max_output_tokens`.
+/// Prevents runaway un-capped generations from holding 1M tokens of KV; explicit caller limits
+/// still allow up to the full remaining context window (`DS_DEFAULT_MAX_OUTPUT_TOKENS=0` disables).
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 131_072;
+
+fn default_max_output_tokens(available_output: usize) -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        std::env::var("DS_DEFAULT_MAX_OUTPUT_TOKENS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS)
+    });
+    if cap == 0 {
+        available_output
+    } else {
+        cap.min(available_output)
+    }
+}
+
 /// Shared request validation, arena prompt formatting, admission bounds check, and engine
 /// submission used by both `POST /v1/responses` and `POST /v1/chat/completions`.
 pub(crate) fn prepare_generation(
@@ -296,9 +316,10 @@ pub(crate) fn prepare_generation(
             "context_length_exceeded",
         ));
     }
+    let default_output_cap = default_max_output_tokens(available_output);
     let max_output_tokens = req
         .max_output_tokens
-        .unwrap_or(available_output)
+        .unwrap_or(default_output_cap)
         .min(available_output);
     if let Err(msg) = state
         .engine

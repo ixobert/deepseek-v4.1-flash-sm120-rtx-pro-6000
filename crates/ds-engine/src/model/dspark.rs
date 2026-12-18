@@ -93,29 +93,35 @@ impl Gb300ModelRunner {
                 n_tokens,
             })?;
         }
-        {
-            let dsp = self.dspark_mut();
-            let pos_sl = dsp.d_seed_pos.as_mut_slice();
-            let slot_sl = dsp.d_seed_slots.as_mut_slice();
-            for i in 0..n_tokens {
-                pos_sl[i] = start_pos + count_i32(i);
-                slot_sl[i] = seq_slot;
+        let local_res = (|| -> Result<()> {
+            {
+                let dsp = self.dspark_mut();
+                let pos_sl = dsp.d_seed_pos.as_mut_slice();
+                let slot_sl = dsp.d_seed_slots.as_mut_slice();
+                for i in 0..n_tokens {
+                    pos_sl[i] = start_pos + count_i32(i);
+                    slot_sl[i] = seq_slot;
+                }
             }
-        }
-        let has_graph = self.dspark().seed_graphs.contains_key(&n_tokens);
-        if has_graph {
-            self.dspark().seed_graphs[&n_tokens].launch(&self.stream)?;
+            let has_graph = self.dspark().seed_graphs.contains_key(&n_tokens);
+            if has_graph {
+                self.dspark().seed_graphs[&n_tokens].launch(&self.stream)?;
+            } else {
+                self.record_dspark_seed(n_tokens, &self.stream)?;
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    self.record_dspark_seed(n_tokens, st)
+                })?;
+                self.dspark_mut().seed_graphs.insert(n_tokens, graph);
+            }
+            Ok(())
+        })();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
         } else {
-            self.record_dspark_seed(n_tokens, &self.stream)?;
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                self.record_dspark_seed(n_tokens, st)
-            })?;
-            self.dspark_mut().seed_graphs.insert(n_tokens, graph);
-        }
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+            Ok(())
+        };
+        local_res.and(follow_res)?;
         if self.tp.rank == 0 && seq_slot >= 0 && start_pos >= 0 {
             let s0 = idx_usize(start_pos);
             self.mark_slot_mtp_seeded(idx_usize(seq_slot), s0, s0.saturating_add(n_tokens));
@@ -1075,6 +1081,7 @@ impl Gb300ModelRunner {
             "dspark_draft_5 first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
+        ensure!(self.dspark.is_some(), "dspark not loaded");
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::DsparkDraft5 {
                 seq_slot,
@@ -1082,38 +1089,43 @@ impl Gb300ModelRunner {
                 first_tok,
             })?;
         }
-        {
-            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-            let tids = dsp.d_draft_tids.as_mut_slice();
-            tids[0] = first_tok;
-            for tid in tids.iter_mut().take(5).skip(1) {
-                *tid = ds41::DSPARK_NOISE_TOKEN_ID;
+        let local_res = (|| -> Result<()> {
+            {
+                let dsp = self.dspark_mut();
+                let tids = dsp.d_draft_tids.as_mut_slice();
+                tids[0] = first_tok;
+                for tid in tids.iter_mut().take(5).skip(1) {
+                    *tid = ds41::DSPARK_NOISE_TOKEN_ID;
+                }
+                let pos = dsp.d_draft_pos.as_mut_slice();
+                let slots = dsp.d_draft_slots.as_mut_slice();
+                for i in 0..5 {
+                    pos[i] = start_pos + 1 + count_i32(i);
+                    slots[i] = seq_slot;
+                }
+                dsp.d_start_pos.as_mut_slice()[0] = start_pos;
+                dsp.d_out_ids.as_mut_slice()[0] = first_tok;
             }
-            let pos = dsp.d_draft_pos.as_mut_slice();
-            let slots = dsp.d_draft_slots.as_mut_slice();
-            for i in 0..5 {
-                pos[i] = start_pos + 1 + count_i32(i);
-                slots[i] = seq_slot;
+            let has_graph = self.dspark().draft_graph.is_some();
+            if has_graph {
+                self.dspark().draft_graph_for().launch(&self.stream)?;
+                self.stream.sync()?;
+            } else {
+                self.record_dspark_draft(DsparkDraftMath::Greedy, 1, 5, &self.stream)?;
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    self.record_dspark_draft(DsparkDraftMath::Greedy, 1, 5, st)
+                })?;
+                self.dspark_mut().draft_graph = Some(graph);
             }
-            dsp.d_start_pos.as_mut_slice()[0] = start_pos;
-            dsp.d_out_ids.as_mut_slice()[0] = first_tok;
-        }
-        let has_graph = self.dspark().draft_graph.is_some();
-        if has_graph {
-            self.dspark().draft_graph_for()
-                .launch(&self.stream)?;
-            self.stream.sync()?;
+            Ok(())
+        })();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
         } else {
-            self.record_dspark_draft(DsparkDraftMath::Greedy, 1, 5, &self.stream)?;
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                self.record_dspark_draft(DsparkDraftMath::Greedy, 1, 5, st)
-            })?;
-            self.dspark_mut().draft_graph = Some(graph);
-        }
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+            Ok(())
+        };
+        local_res.and(follow_res)?;
         let draft = {
             let out = self.dspark().d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]
@@ -1152,45 +1164,51 @@ impl Gb300ModelRunner {
                 k_steps: ks,
             })?;
         }
-        let block = ds41::DSPARK_BLOCK_SIZE;
-        {
-            let dsp = self.dspark_mut();
-            let tids = dsp.d_draft_tids.as_mut_slice();
-            let pos = dsp.d_draft_pos.as_mut_slice();
-            let slots = dsp.d_draft_slots.as_mut_slice();
-            let starts = dsp.d_start_pos.as_mut_slice();
-            let out_ids = dsp.d_out_ids.as_mut_slice();
-            for (s_idx, &(seq_slot, start_pos, first_tok)) in items.iter().enumerate() {
-                let row0 = s_idx * block;
-                tids[row0] = first_tok;
-                for j in 1..block {
-                    tids[row0 + j] = ds41::DSPARK_NOISE_TOKEN_ID;
+        let local_res = (|| -> Result<()> {
+            let block = ds41::DSPARK_BLOCK_SIZE;
+            {
+                let dsp = self.dspark_mut();
+                let tids = dsp.d_draft_tids.as_mut_slice();
+                let pos = dsp.d_draft_pos.as_mut_slice();
+                let slots = dsp.d_draft_slots.as_mut_slice();
+                let starts = dsp.d_start_pos.as_mut_slice();
+                let out_ids = dsp.d_out_ids.as_mut_slice();
+                for (s_idx, &(seq_slot, start_pos, first_tok)) in items.iter().enumerate() {
+                    let row0 = s_idx * block;
+                    tids[row0] = first_tok;
+                    for j in 1..block {
+                        tids[row0 + j] = ds41::DSPARK_NOISE_TOKEN_ID;
+                    }
+                    for j in 0..block {
+                        pos[row0 + j] = start_pos + 1 + count_i32(j);
+                        slots[row0 + j] = seq_slot;
+                    }
+                    starts[s_idx] = start_pos;
+                    out_ids[s_idx] = first_tok;
                 }
-                for j in 0..block {
-                    pos[row0 + j] = start_pos + 1 + count_i32(j);
-                    slots[row0 + j] = seq_slot;
-                }
-                starts[s_idx] = start_pos;
-                out_ids[s_idx] = first_tok;
             }
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        let key = (nb, ks);
-        let has_graph = self.dspark().draft_batch_graphs.contains_key(&key);
-        if has_graph {
-            self.dspark().draft_batch_graphs[&key].launch(&self.stream)?;
-            self.stream.sync()?;
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let key = (nb, ks);
+            let has_graph = self.dspark().draft_batch_graphs.contains_key(&key);
+            if has_graph {
+                self.dspark().draft_batch_graphs[&key].launch(&self.stream)?;
+                self.stream.sync()?;
+            } else {
+                self.record_dspark_draft(DsparkDraftMath::Greedy, nb, ks, &self.stream)?;
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    self.record_dspark_draft(DsparkDraftMath::Greedy, nb, ks, st)
+                })?;
+                self.dspark_mut().draft_batch_graphs.insert(key, graph);
+            }
+            Ok(())
+        })();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
         } else {
-            self.record_dspark_draft(DsparkDraftMath::Greedy, nb, ks, &self.stream)?;
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                self.record_dspark_draft(DsparkDraftMath::Greedy, nb, ks, st)
-            })?;
-            self.dspark_mut().draft_batch_graphs.insert(key, graph);
-        }
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+            Ok(())
+        };
+        local_res.and(follow_res)?;
         let mut drafts = vec![[0u32; 5]; nb];
         {
             let out = self.dspark().d_out_ids.as_slice();
@@ -1248,87 +1266,93 @@ impl Gb300ModelRunner {
                 stash_base_stream,
             })?;
         }
-        let block = ds41::DSPARK_BLOCK_SIZE;
-        {
-            let dsp = self.dspark_mut();
-            let tids = dsp.d_draft_tids.as_mut_slice();
-            let pos = dsp.d_draft_pos.as_mut_slice();
-            let slots = dsp.d_draft_slots.as_mut_slice();
-            let starts = dsp.d_start_pos.as_mut_slice();
-            let out_ids = dsp.d_out_ids.as_mut_slice();
-            let temps = dsp.d_prob_temp.as_mut_slice();
-            let top_ps = dsp.d_prob_top_p.as_mut_slice();
-            let rng_u = dsp.d_prob_rng_u.as_mut_slice();
-            for (s_idx, &(seq_slot, start_pos, first_tok, temp, top_p, u5)) in items.iter().enumerate() {
-                let row0 = s_idx * block;
-                tids[row0] = first_tok;
-                for j in 1..block {
-                    tids[row0 + j] = ds41::DSPARK_NOISE_TOKEN_ID;
+        let local_res = (|| -> Result<()> {
+            let block = ds41::DSPARK_BLOCK_SIZE;
+            {
+                let dsp = self.dspark_mut();
+                let tids = dsp.d_draft_tids.as_mut_slice();
+                let pos = dsp.d_draft_pos.as_mut_slice();
+                let slots = dsp.d_draft_slots.as_mut_slice();
+                let starts = dsp.d_start_pos.as_mut_slice();
+                let out_ids = dsp.d_out_ids.as_mut_slice();
+                let temps = dsp.d_prob_temp.as_mut_slice();
+                let top_ps = dsp.d_prob_top_p.as_mut_slice();
+                let rng_u = dsp.d_prob_rng_u.as_mut_slice();
+                for (s_idx, &(seq_slot, start_pos, first_tok, temp, top_p, u5)) in items.iter().enumerate() {
+                    let row0 = s_idx * block;
+                    tids[row0] = first_tok;
+                    for j in 1..block {
+                        tids[row0 + j] = ds41::DSPARK_NOISE_TOKEN_ID;
+                    }
+                    for j in 0..block {
+                        pos[row0 + j] = start_pos + 1 + count_i32(j);
+                        slots[row0 + j] = seq_slot;
+                        rng_u[row0 + j] = u5[j];
+                    }
+                    starts[s_idx] = start_pos;
+                    out_ids[s_idx] = first_tok;
+                    temps[s_idx] = temp;
+                    top_ps[s_idx] = top_p;
                 }
-                for j in 0..block {
-                    pos[row0 + j] = start_pos + 1 + count_i32(j);
-                    slots[row0 + j] = seq_slot;
-                    rng_u[row0 + j] = u5[j];
-                }
-                starts[s_idx] = start_pos;
-                out_ids[s_idx] = first_tok;
-                temps[s_idx] = temp;
-                top_ps[s_idx] = top_p;
             }
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        let key = (nb, ks);
-        let has_graph = self.dspark().draft_batch_prob_graphs.contains_key(&key);
-        if has_graph {
-            self.dspark().draft_batch_prob_graphs[&key].launch(&self.stream)?;
-        } else {
-            self.record_dspark_draft(DsparkDraftMath::Probabilistic, nb, ks, &self.stream)?;
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                self.record_dspark_draft(DsparkDraftMath::Probabilistic, nb, ks, st)
-            })?;
-            self.dspark_mut().draft_batch_prob_graphs.insert(key, graph);
-        }
-        // Stash each stream's `ks` Markov-augmented draft logit rows + chunk meta [37..+nb*ks] -> [12+base*ks..].
-        {
-            let dsp = self.dspark();
-            let vocab = ds41::VOCAB_SIZE;
-            let row_bytes = ks * vocab * std::mem::size_of::<f32>();
-            for s_idx in 0..nb {
-                // SAFETY: `s_idx * block + ks <= b <= max_batch` stays inside `self.scratch.logits`.
-                let src = unsafe { self.scratch.logits.as_ptr().add(s_idx * block * vocab) };
-                // SAFETY: `(stash_base_stream + s_idx + 1) * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS`.
-                let dst = unsafe {
-                    dsp.draft_logits_batch
-                        .as_ptr()
-                        .cast_mut()
-                        .add((stash_base_stream + s_idx) * ks * vocab)
-                };
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let key = (nb, ks);
+            let has_graph = self.dspark().draft_batch_prob_graphs.contains_key(&key);
+            if has_graph {
+                self.dspark().draft_batch_prob_graphs[&key].launch(&self.stream)?;
+            } else {
+                self.record_dspark_draft(DsparkDraftMath::Probabilistic, nb, ks, &self.stream)?;
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    self.record_dspark_draft(DsparkDraftMath::Probabilistic, nb, ks, st)
+                })?;
+                self.dspark_mut().draft_batch_prob_graphs.insert(key, graph);
+            }
+            // Stash each stream's `ks` Markov-augmented draft logit rows + chunk meta [37..+nb*ks] -> [12+base*ks..].
+            {
+                let dsp = self.dspark();
+                let vocab = ds41::VOCAB_SIZE;
+                let row_bytes = ks * vocab * std::mem::size_of::<f32>();
+                for s_idx in 0..nb {
+                    // SAFETY: `s_idx * block + ks <= b <= max_batch` stays inside `self.scratch.logits`.
+                    let src = unsafe { self.scratch.logits.as_ptr().add(s_idx * block * vocab) };
+                    // SAFETY: `(stash_base_stream + s_idx + 1) * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS`.
+                    let dst = unsafe {
+                        dsp.draft_logits_batch
+                            .as_ptr()
+                            .cast_mut()
+                            .add((stash_base_stream + s_idx) * ks * vocab)
+                    };
+                    check_cuda(
+                        // SAFETY: disjoint device buffers live on `self.stream`.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(dst.cast(), src.cast(), row_bytes, self.stream.raw())
+                        },
+                        "dspark_batch_prob_save_draft_logits",
+                    )?;
+                }
                 check_cuda(
-                    // SAFETY: disjoint device buffers live on `self.stream`.
+                    // SAFETY: `[37..37+nb*ks)` and `[12+stash_base_stream*ks..+nb*ks)` are disjoint within `MB_MAX_ROWS=64`.
                     unsafe {
-                        ffi::ds_cuda_memcpy_d2d(dst.cast(), src.cast(), row_bytes, self.stream.raw())
+                        ffi::ds_dspark_stash_draft_meta_from(
+                            count_i32(12 + stash_base_stream * ks),
+                            37,
+                            count_i32(nb * ks),
+                            self.stream.raw(),
+                        )
                     },
-                    "dspark_batch_prob_save_draft_logits",
+                    "dspark_batch_prob_stash_meta",
                 )?;
             }
-            check_cuda(
-                // SAFETY: `[37..37+nb*ks)` and `[12+stash_base_stream*ks..+nb*ks)` are disjoint within `MB_MAX_ROWS=64`.
-                unsafe {
-                    ffi::ds_dspark_stash_draft_meta_from(
-                        count_i32(12 + stash_base_stream * ks),
-                        37,
-                        count_i32(nb * ks),
-                        self.stream.raw(),
-                    )
-                },
-                "dspark_batch_prob_stash_meta",
-            )?;
-        }
-        self.stream.sync()?;
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+            self.stream.sync()?;
+            Ok(())
+        })();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        local_res.and(follow_res)?;
         let mut drafts = vec![[0u32; 5]; nb];
         {
             let out = self.dspark().d_out_ids.as_slice();
@@ -1393,6 +1417,7 @@ impl Gb300ModelRunner {
             "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
             ds41::VOCAB_SIZE
         );
+        ensure!(self.dspark.is_some(), "dspark not loaded");
         let rng_snapshot = *rng_state;
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::DsparkDraftKProb {
@@ -1406,141 +1431,147 @@ impl Gb300ModelRunner {
                 stash_batch_idx,
             })?;
         }
-        {
-            let dsp = self.dspark.as_mut().context("dspark not loaded")?;
-            let tids = dsp.d_draft_tids.as_mut_slice();
-            tids[0] = first_tok;
-            for tid in tids.iter_mut().take(5).skip(1) {
-                *tid = ds41::DSPARK_NOISE_TOKEN_ID;
+        let local_res = (|| -> Result<()> {
+            {
+                let dsp = self.dspark_mut();
+                let tids = dsp.d_draft_tids.as_mut_slice();
+                tids[0] = first_tok;
+                for tid in tids.iter_mut().take(5).skip(1) {
+                    *tid = ds41::DSPARK_NOISE_TOKEN_ID;
+                }
+                let pos = dsp.d_draft_pos.as_mut_slice();
+                let slots = dsp.d_draft_slots.as_mut_slice();
+                for i in 0..5 {
+                    pos[i] = start_pos + 1 + count_i32(i);
+                    slots[i] = seq_slot;
+                }
+                dsp.d_start_pos.as_mut_slice()[0] = start_pos;
+                dsp.d_out_ids.as_mut_slice()[0] = first_tok;
+                dsp.d_prob_temp.as_mut_slice()[0] = temperature;
+                dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
+                for slot in dsp.d_prob_rng_u.as_mut_slice().iter_mut().take(5) {
+                    *slot = next_uniform_f32(rng_state);
+                }
             }
-            let pos = dsp.d_draft_pos.as_mut_slice();
-            let slots = dsp.d_draft_slots.as_mut_slice();
-            for i in 0..5 {
-                pos[i] = start_pos + 1 + count_i32(i);
-                slots[i] = seq_slot;
-            }
-            dsp.d_start_pos.as_mut_slice()[0] = start_pos;
-            dsp.d_out_ids.as_mut_slice()[0] = first_tok;
-            dsp.d_prob_temp.as_mut_slice()[0] = temperature;
-            dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
-            for slot in dsp.d_prob_rng_u.as_mut_slice().iter_mut().take(5) {
-                *slot = next_uniform_f32(rng_state);
-            }
-        }
-        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-        let ks = match k_steps {
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            4 => 4,
-            _ => 5,
-        };
-        let has_graph = {
-            let dsp = self.dspark();
-            match ks {
-                1 => dsp.draft_prob_graph_k1.is_some(),
-                2 => dsp.draft_prob_graph_k2.is_some(),
-                3 => dsp.draft_prob_graph_k3.is_some(),
-                4 => dsp.draft_prob_graph_k4.is_some(),
-                _ => dsp.draft_prob_graph.is_some(),
-            }
-        };
-        if has_graph {
-            let dsp = self.dspark();
-            dsp.draft_prob_graph_for(ks).launch(&self.stream)?;
-            if let Some(s_idx) = stash_batch_idx {
-                let vocab = ds41::VOCAB_SIZE;
-                // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                // residency this runner holds for the whole step, so every pointer and shape is
-                // live and no other writer races it.
-                let dst = unsafe {
-                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
-                };
-                check_cuda(
-                    // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                    // residency this runner holds for the whole step, so every pointer and shape is
-                    // live and no other writer races it.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2d(
-                            dst.cast(),
-                            dsp.draft_logits.as_ptr().cast(),
-                            k_steps * vocab * std::mem::size_of::<f32>(),
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_batch_save_draft_logits",
-                )?;
-                check_cuda(
-                    // SAFETY: `ds_dspark_stash_draft_meta` runs on the step stream over buffers whose
-                    // residency this runner holds for the whole step, so every pointer and shape is
-                    // live and no other writer races it.
-                    unsafe {
-                        ffi::ds_dspark_stash_draft_meta(
-                            count_i32(12 + s_idx * k_steps),
-                            count_i32(k_steps),
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_stash_draft_meta",
-                )?;
-            }
-            self.stream.sync()?;
-        } else {
-            self.record_dspark_draft(DsparkDraftMath::Probabilistic, 1, ks, &self.stream)?;
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                self.record_dspark_draft(DsparkDraftMath::Probabilistic, 1, ks, st)
-            })?;
-            let dsp = self.dspark_mut();
-            match ks {
-                1 => dsp.draft_prob_graph_k1 = Some(graph),
-                2 => dsp.draft_prob_graph_k2 = Some(graph),
-                3 => dsp.draft_prob_graph_k3 = Some(graph),
-                4 => dsp.draft_prob_graph_k4 = Some(graph),
-                _ => dsp.draft_prob_graph = Some(graph),
-            }
-            if let Some(s_idx) = stash_batch_idx {
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let ks = match k_steps {
+                1 => 1,
+                2 => 2,
+                3 => 3,
+                4 => 4,
+                _ => 5,
+            };
+            let has_graph = {
                 let dsp = self.dspark();
-                let vocab = ds41::VOCAB_SIZE;
-                // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                // residency this runner holds for the whole step, so every pointer and shape is
-                // live and no other writer races it.
-                let dst = unsafe {
-                    dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
-                };
-                check_cuda(
+                match ks {
+                    1 => dsp.draft_prob_graph_k1.is_some(),
+                    2 => dsp.draft_prob_graph_k2.is_some(),
+                    3 => dsp.draft_prob_graph_k3.is_some(),
+                    4 => dsp.draft_prob_graph_k4.is_some(),
+                    _ => dsp.draft_prob_graph.is_some(),
+                }
+            };
+            if has_graph {
+                let dsp = self.dspark();
+                dsp.draft_prob_graph_for(ks).launch(&self.stream)?;
+                if let Some(s_idx) = stash_batch_idx {
+                    let vocab = ds41::VOCAB_SIZE;
                     // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
                     // residency this runner holds for the whole step, so every pointer and shape is
                     // live and no other writer races it.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_d2d(
-                            dst.cast(),
-                            dsp.draft_logits.as_ptr().cast(),
-                            k_steps * vocab * std::mem::size_of::<f32>(),
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_batch_save_draft_logits",
-                )?;
-                check_cuda(
-                    // SAFETY: `ds_dspark_stash_draft_meta` runs on the step stream over buffers whose
+                    let dst = unsafe {
+                        dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                    };
+                    check_cuda(
+                        // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
+                        // residency this runner holds for the whole step, so every pointer and shape is
+                        // live and no other writer races it.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                dst.cast(),
+                                dsp.draft_logits.as_ptr().cast(),
+                                k_steps * vocab * std::mem::size_of::<f32>(),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dspark_batch_save_draft_logits",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `ds_dspark_stash_draft_meta` runs on the step stream over buffers whose
+                        // residency this runner holds for the whole step, so every pointer and shape is
+                        // live and no other writer races it.
+                        unsafe {
+                            ffi::ds_dspark_stash_draft_meta(
+                                count_i32(12 + s_idx * k_steps),
+                                count_i32(k_steps),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dspark_stash_draft_meta",
+                    )?;
+                }
+                self.stream.sync()?;
+            } else {
+                self.record_dspark_draft(DsparkDraftMath::Probabilistic, 1, ks, &self.stream)?;
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    self.record_dspark_draft(DsparkDraftMath::Probabilistic, 1, ks, st)
+                })?;
+                let dsp = self.dspark_mut();
+                match ks {
+                    1 => dsp.draft_prob_graph_k1 = Some(graph),
+                    2 => dsp.draft_prob_graph_k2 = Some(graph),
+                    3 => dsp.draft_prob_graph_k3 = Some(graph),
+                    4 => dsp.draft_prob_graph_k4 = Some(graph),
+                    _ => dsp.draft_prob_graph = Some(graph),
+                }
+                if let Some(s_idx) = stash_batch_idx {
+                    let dsp = self.dspark();
+                    let vocab = ds41::VOCAB_SIZE;
+                    // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
                     // residency this runner holds for the whole step, so every pointer and shape is
                     // live and no other writer races it.
-                    unsafe {
-                        ffi::ds_dspark_stash_draft_meta(
-                            count_i32(12 + s_idx * k_steps),
-                            count_i32(k_steps),
-                            self.stream.raw(),
-                        )
-                    },
-                    "dspark_stash_draft_meta",
-                )?;
-                self.stream.sync()?;
+                    let dst = unsafe {
+                        dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                    };
+                    check_cuda(
+                        // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
+                        // residency this runner holds for the whole step, so every pointer and shape is
+                        // live and no other writer races it.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                dst.cast(),
+                                dsp.draft_logits.as_ptr().cast(),
+                                k_steps * vocab * std::mem::size_of::<f32>(),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dspark_batch_save_draft_logits",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `ds_dspark_stash_draft_meta` runs on the step stream over buffers whose
+                        // residency this runner holds for the whole step, so every pointer and shape is
+                        // live and no other writer races it.
+                        unsafe {
+                            ffi::ds_dspark_stash_draft_meta(
+                                count_i32(12 + s_idx * k_steps),
+                                count_i32(k_steps),
+                                self.stream.raw(),
+                            )
+                        },
+                        "dspark_stash_draft_meta",
+                    )?;
+                    self.stream.sync()?;
+                }
             }
-        }
-        if let Some(ref followers) = self.tp_followers {
-            followers.wait_all()?;
-        }
+            Ok(())
+        })();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        local_res.and(follow_res)?;
         let draft = {
             let out = self.dspark().d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]

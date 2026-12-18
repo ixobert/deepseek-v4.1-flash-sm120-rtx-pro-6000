@@ -301,36 +301,42 @@ impl Gb300ModelRunner {
             })?;
         }
 
-        // Write validated ATS-coherent UVA inputs BEFORE any cold-graph warm-up/capture
-        // so RoPE/KV indexing never reads uninitialized pinned host memory.
-        self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
-        self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
+        let local_res = (|| -> Result<()> {
+            // Write validated ATS-coherent UVA inputs BEFORE any cold-graph warm-up/capture
+            // so RoPE/KV indexing never reads uninitialized pinned host memory.
+            self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
+            self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
 
-        if !self.graphs.contains_key(&b) {
-            let n_layers = self.layers.len();
-            for lid in 0..n_layers {
-                self.record_layer_pre_moe(lid, b, false, &self.stream)?;
-                self.record_layer_post_moe(lid, b, false, &self.stream)?;
-            }
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
+            if !self.graphs.contains_key(&b) {
+                let n_layers = self.layers.len();
                 for lid in 0..n_layers {
-                    self.record_layer_pre_moe(lid, b, false, st)?;
-                    self.record_layer_post_moe(lid, b, false, st)?;
+                    self.record_layer_pre_moe(lid, b, false, &self.stream)?;
+                    self.record_layer_post_moe(lid, b, false, &self.stream)?;
                 }
-                Ok(())
-            })?;
-            self.graphs.insert(b, graph);
-            self.scratch.d_layer_uva_miss.as_mut_slice().fill(-1);
-        }
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    for lid in 0..n_layers {
+                        self.record_layer_pre_moe(lid, b, false, st)?;
+                        self.record_layer_post_moe(lid, b, false, st)?;
+                    }
+                    Ok(())
+                })?;
+                self.graphs.insert(b, graph);
+                self.scratch.d_layer_uva_miss.as_mut_slice().fill(-1);
+            }
 
-        {
             self.graphs[&b].launch(&self.stream)?;
             self.stream.sync()?;
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            Ok(())
+        })();
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        local_res.and(follow_res)?;
 
+        {
             if self.head_weight.is_some() && self.tp.rank == 0 {
                 next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
                 self.validate_output_tokens("forward_step", &next_tokens)?;
@@ -474,6 +480,9 @@ impl Gb300ModelRunner {
             static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let prof = self.tp.rank == 0 && *PROF_STEP.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
             let t_s0 = if prof { Some(std::time::Instant::now()) } else { None };
+            if !self.pending_swaps.is_empty() {
+                self.commit_completed_hot_swaps()?;
+            }
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealStep {
                     token_ids: token_ids.to_vec(),
@@ -485,10 +494,14 @@ impl Gb300ModelRunner {
                     rng_states: rng_states.to_vec(),
                 })?;
             }
-            if !self.pending_swaps.is_empty() {
-                self.commit_completed_hot_swaps()?;
+            if let Err(err) = self.real_graphs[&b].launch(&self.stream) {
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
+                    let _ = followers.wait_all();
+                }
+                return Err(err);
             }
-            self.real_graphs[&b].launch(&self.stream)?;
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
             let _ = self.stream.is_idle();
             let t_launched = if prof { Some(std::time::Instant::now()) } else { None };
@@ -548,11 +561,14 @@ impl Gb300ModelRunner {
             }
             flight.set_subop(FlightSubop::StreamSync);
             let t_pre_sync = if prof { Some(std::time::Instant::now()) } else { None };
-            self.stream.sync()?;
+            let sync_res = self.stream.sync();
             let t_post_sync = if prof { Some(std::time::Instant::now()) } else { None };
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            sync_res.and(follow_res)?;
             if let (Some(ts0), Some(tl), Some(tps), Some(tpos)) = (t_s0, t_launched, t_pre_sync, t_post_sync) {
                 if (epoch % 16) == 0 {
                     tracing::info!(
@@ -598,45 +614,51 @@ impl Gb300ModelRunner {
                     rng_states: rng_states.to_vec(),
                 })?;
             }
-            let n_layers = self.layers.len();
-            let prof_dec_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && b == 6;
-            for lid in 0..n_layers {
-                let td0 = if prof_dec_stages && (lid == 0 || lid == 1 || lid == 2 || lid == 20 || lid == 39) {
-                    self.stream.sync()?;
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
-                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                let td1 = if td0.is_some() { self.stream.sync()?; Some(std::time::Instant::now()) } else { None };
-                self.record_layer_post_moe(lid, b, true, &self.stream)?;
-                if let (Some(t0), Some(t1)) = (td0, td1) {
-                    self.stream.sync()?;
-                    let t2 = std::time::Instant::now();
-                    if self.tp.rank == 0 {
-                        tracing::info!(
-                            lid,
-                            b,
-                            pre_moe_us = t1.duration_since(t0).as_micros(),
-                            post_moe_us = t2.duration_since(t1).as_micros(),
-                            total_us = t2.duration_since(t0).as_micros(),
-                            "PROFILE_DECODE_LAYER"
-                        );
+            let local_res = (|| -> Result<()> {
+                let n_layers = self.layers.len();
+                let prof_dec_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && b == 6;
+                for lid in 0..n_layers {
+                    let td0 = if prof_dec_stages && (lid == 0 || lid == 1 || lid == 2 || lid == 20 || lid == 39) {
+                        self.stream.sync()?;
+                        Some(std::time::Instant::now())
+                    } else {
+                        None
+                    };
+                    self.record_layer_pre_moe(lid, b, true, &self.stream)?;
+                    let td1 = if td0.is_some() { self.stream.sync()?; Some(std::time::Instant::now()) } else { None };
+                    self.record_layer_post_moe(lid, b, true, &self.stream)?;
+                    if let (Some(t0), Some(t1)) = (td0, td1) {
+                        self.stream.sync()?;
+                        let t2 = std::time::Instant::now();
+                        if self.tp.rank == 0 {
+                            tracing::info!(
+                                lid,
+                                b,
+                                pre_moe_us = t1.duration_since(t0).as_micros(),
+                                post_moe_us = t2.duration_since(t1).as_micros(),
+                                total_us = t2.duration_since(t0).as_micros(),
+                                "PROFILE_DECODE_LAYER"
+                            );
+                        }
                     }
                 }
-            }
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
-                for lid in 0..n_layers {
-                    self.record_layer_pre_moe(lid, b, true, st)?;
-                    self.record_layer_post_moe(lid, b, true, st)?;
-                }
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    for lid in 0..n_layers {
+                        self.record_layer_pre_moe(lid, b, true, st)?;
+                        self.record_layer_post_moe(lid, b, true, st)?;
+                    }
+                    Ok(())
+                })?;
+                self.real_graphs.insert(b, graph);
                 Ok(())
-            })?;
-            self.real_graphs.insert(b, graph);
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            })();
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            local_res.and(follow_res)?;
         }
         if !self.pending_swaps.is_empty() || b <= 16 {
             flight.set_subop(FlightSubop::HotSwap);
@@ -820,6 +842,9 @@ impl Gb300ModelRunner {
             .as_ref()
             .is_some_and(|d| d.verify_prob_graph_b6.is_some());
         if has_graph {
+            if !self.pending_swaps.is_empty() {
+                self.commit_completed_hot_swaps()?;
+            }
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealVerifyProbB6 {
                     token_ids: *token_ids,
@@ -831,16 +856,22 @@ impl Gb300ModelRunner {
                     rng_state: rng_snapshot,
                 })?;
             }
-            if !self.pending_swaps.is_empty() {
-                self.commit_completed_hot_swaps()?;
-            }
-            self.dspark
+            if let Err(err) = self
+                .dspark
                 .as_ref()
                 .expect("dspark loaded for the B=6 verifi-graph path")
                 .verify_prob_graph_b6
                 .as_ref()
                 .expect("the B=6 verifi-prob graph was captured at load")
-                .launch(&self.stream)?;
+                .launch(&self.stream)
+            {
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
+                    let _ = followers.wait_all();
+                }
+                return Err(err);
+            }
             let _ = self.stream.is_idle();
             flight.set_subop(FlightSubop::EngramGather);
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
@@ -891,10 +922,13 @@ impl Gb300ModelRunner {
                 }
             }
             flight.set_subop(FlightSubop::StreamSync);
-            self.stream.sync()?;
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            let sync_res = self.stream.sync();
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            sync_res.and(follow_res)?;
         } else {
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
@@ -926,26 +960,32 @@ impl Gb300ModelRunner {
                     rng_state: rng_snapshot,
                 })?;
             }
-            let n_layers = self.layers.len();
-            for lid in 0..n_layers {
-                self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
-            }
-            self.stream.sync()?;
-            let graph = CudaGraphExec::capture(&self.stream, |st| {
+            let local_res = (|| -> Result<()> {
+                let n_layers = self.layers.len();
                 for lid in 0..n_layers {
-                    self.record_layer_pre_moe(lid, b, true, st)?;
-                    self.record_layer_post_moe_opts(lid, b, true, true, st)?;
+                    self.record_layer_pre_moe(lid, b, true, &self.stream)?;
+                    self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
                 }
+                self.stream.sync()?;
+                let graph = CudaGraphExec::capture(&self.stream, |st| {
+                    for lid in 0..n_layers {
+                        self.record_layer_pre_moe(lid, b, true, st)?;
+                        self.record_layer_post_moe_opts(lid, b, true, true, st)?;
+                    }
+                    Ok(())
+                })?;
+                self.dspark
+                    .as_mut()
+                    .expect("dspark loaded for the B=6 verifi-graph path")
+                    .verify_prob_graph_b6 = Some(graph);
                 Ok(())
-            })?;
-            self.dspark
-                .as_mut()
-                .expect("dspark loaded for the B=6 verifi-graph path")
-                .verify_prob_graph_b6 = Some(graph);
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            })();
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            local_res.and(follow_res)?;
         }
 
         // Kick async hot-swaps AFTER sync so DMA overlaps behind next step's draft_prob_graph!
@@ -1020,6 +1060,9 @@ impl Gb300ModelRunner {
         }
 
         if self.real_prefill_graphs.contains_key(&b) {
+            if !self.pending_swaps.is_empty() {
+                self.commit_completed_hot_swaps()?;
+            }
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
                     token_ids: token_ids.to_vec(),
@@ -1028,10 +1071,14 @@ impl Gb300ModelRunner {
                     engram_histories: engram_histories.to_vec(),
                 })?;
             }
-            if !self.pending_swaps.is_empty() {
-                self.commit_completed_hot_swaps()?;
+            if let Err(err) = self.real_prefill_graphs[&b].launch(&self.stream) {
+                if let Some(ref followers) = self.tp_followers {
+                    followers.signal_engram_ready(0, epoch);
+                    followers.signal_engram_ready(1, epoch);
+                    let _ = followers.wait_all();
+                }
+                return Err(err);
             }
-            self.real_prefill_graphs[&b].launch(&self.stream)?;
             let _ = self.stream.is_idle();
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 let rp = self.scratch.d_engram_ready.as_mut_ptr();
@@ -1080,10 +1127,13 @@ impl Gb300ModelRunner {
                     followers.signal_engram_ready(1, epoch);
                 }
             }
-            self.stream.sync()?;
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            let sync_res = self.stream.sync();
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            sync_res.and(follow_res)?;
         } else {
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
@@ -1112,14 +1162,20 @@ impl Gb300ModelRunner {
                     engram_histories: engram_histories.to_vec(),
                 })?;
             }
-            self.record_real_prefill_step(b, &self.stream)?;
-            self.stream.sync()?;
-            let graph =
-                CudaGraphExec::capture(&self.stream, |st| self.record_real_prefill_step(b, st))?;
-            self.real_prefill_graphs.insert(b, graph);
-            if let Some(ref followers) = self.tp_followers {
-                followers.wait_all()?;
-            }
+            let local_res = (|| -> Result<()> {
+                self.record_real_prefill_step(b, &self.stream)?;
+                self.stream.sync()?;
+                let graph =
+                    CudaGraphExec::capture(&self.stream, |st| self.record_real_prefill_step(b, st))?;
+                self.real_prefill_graphs.insert(b, graph);
+                Ok(())
+            })();
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            local_res.and(follow_res)?;
         }
 
         if !self.is_probe_mode && !self.in_warmup {

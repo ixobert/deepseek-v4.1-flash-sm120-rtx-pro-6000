@@ -597,8 +597,13 @@ impl EngineHandle {
                         if reclaimed || cgroup_check_tick == 1 || cgroup_check_tick.is_multiple_of(32) {
                             let p_bytes = r.prefix_cache_resident_bytes();
                             let sw_bytes = r.slot_win_blocks_resident_bytes();
-                            metrics_thread.update_host_cache_bytes(p_bytes, sw_bytes);
-                            enforce_cgroup_memory_headroom(r, p_bytes);
+                            let v_bytes = r.vision_cache_resident_bytes();
+                            enforce_cgroup_memory_headroom(r, p_bytes, v_bytes);
+                            metrics_thread.update_host_cache_bytes(
+                                r.prefix_cache_resident_bytes(),
+                                sw_bytes,
+                                r.vision_cache_resident_bytes(),
+                            );
                         }
                     }
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
@@ -2043,9 +2048,13 @@ fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
 }
 
 /// Read Linux cgroup v2 non-reclaimable memory (`anon + kernel + shmem`) vs `memory.max` and
-/// proactively trim `prefix_cache` if non-reclaimable usage exceeds 75% of the cgroup ceiling,
-/// ensuring clean file page cache can never be starved to `CONSTRAINT_MEMCG` OOM.
-fn enforce_cgroup_memory_headroom(runner: &mut Gb300ModelRunner, prefix_bytes: usize) {
+/// proactively trim `prefix_cache` and `VisionLruCache` if non-reclaimable usage exceeds 75% of
+/// the cgroup ceiling, ensuring clean file page cache can never be starved to `CONSTRAINT_MEMCG` OOM.
+fn enforce_cgroup_memory_headroom(
+    runner: &mut Gb300ModelRunner,
+    prefix_bytes: usize,
+    vision_bytes: usize,
+) {
     #[cfg(target_os = "linux")]
     {
         let Ok(max_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") else {
@@ -2083,22 +2092,33 @@ fn enforce_cgroup_memory_headroom(runner: &mut Gb300ModelRunner, prefix_bytes: u
         let non_reclaimable = anon.saturating_add(kernel).saturating_add(shmem);
         let threshold = (limit_bytes / 4).saturating_mul(3); // 75% of cgroup memory.max
         if non_reclaimable > threshold {
-            let excess = usize::try_from(non_reclaimable - threshold).unwrap_or(usize::MAX);
-            let target = prefix_bytes.saturating_sub(excess.max(512 * 1024 * 1024));
-            let evicted = runner.evict_prefix_cache_under_pressure(target);
-            if evicted > 0 {
+            let need_reclaim =
+                usize::try_from(non_reclaimable - threshold).unwrap_or(usize::MAX).max(512 * 1024 * 1024);
+            let target_prefix = prefix_bytes.saturating_sub(need_reclaim);
+            let evicted_prefix = runner.evict_prefix_cache_under_pressure(target_prefix);
+            let prefix_after = runner.prefix_cache_resident_bytes();
+            let reclaimed_prefix = prefix_bytes.saturating_sub(prefix_after);
+            let rem_need = need_reclaim.saturating_sub(reclaimed_prefix);
+            let evicted_vision = if rem_need > 0 && vision_bytes > 0 {
+                let target_vision = vision_bytes.saturating_sub(rem_need);
+                runner.evict_vision_cache_under_pressure(target_vision)
+            } else {
+                0
+            };
+            if evicted_prefix > 0 || evicted_vision > 0 {
                 tracing::warn!(
-                    evicted,
+                    evicted_prefix,
+                    evicted_vision,
                     non_reclaimable_gib = format_args!("{:.2}", crate::nums::wide_f64(non_reclaimable) / 1_073_741_824.0),
                     limit_gib = format_args!("{:.2}", crate::nums::wide_f64(limit_bytes) / 1_073_741_824.0),
-                    "Cgroup memory pressure guard evicted prefix snapshots to preserve Engram page cache"
+                    "Cgroup memory pressure guard evicted host caches to preserve Engram page cache"
                 );
             }
         }
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (runner, prefix_bytes);
+        let _ = (runner, prefix_bytes, vision_bytes);
     }
 }
 

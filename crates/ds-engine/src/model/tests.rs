@@ -587,7 +587,7 @@
     #[test]
     fn dspark_batch_k_drafts_respects_all_buffer_and_meta_invariants() {
         use super::{
-            DSPARK_BATCH_MAX_DRAFT_LOGITS, DSPARK_BATCH_MAX_STREAMS, HOT_KV_SLOTS,
+            DSPARK_BATCH_MAX_DRAFT_LOGITS, DSPARK_BATCH_MAX_STREAMS,
             dspark_batch_k_drafts, slot_kv_vram_max_toks,
         };
 
@@ -648,30 +648,48 @@
             }
         }
 
-        // Tiered KV VRAM caps for C=32 specialist.
+        // Tiered KV VRAM caps for C=32 specialist (bounds 32-slot simultaneous live GDDR7 <= 7.03 GiB/GPU).
         assert_eq!(
             slot_kv_vram_max_toks(0, 262_144),
             262_144,
             "slot 0 must get full 262K GDDR7 KV cap"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(HOT_KV_SLOTS - 1, 262_144),
+            slot_kv_vram_max_toks(3, 262_144),
             262_144,
-            "last hot slot must get full 262K GDDR7 KV cap"
+            "slot 3 must get full 262K GDDR7 KV cap for c4_256k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(HOT_KV_SLOTS, 262_144),
-            65_536,
-            "first warm slot must cap at 64K GDDR7 KV"
+            slot_kv_vram_max_toks(4, 262_144),
+            131_072,
+            "slot 4 must cap at 128K GDDR7 KV for c8_128k"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(7, 262_144),
+            131_072,
+            "slot 7 must cap at 128K GDDR7 KV for c8_128k"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(8, 262_144),
+            32_768,
+            "slot 8 must cap at 32K GDDR7 KV"
         );
         assert_eq!(
             slot_kv_vram_max_toks(31, 262_144),
-            65_536,
-            "slot 31 must cap at 64K GDDR7 KV"
+            32_768,
+            "slot 31 must cap at 32K GDDR7 KV"
         );
         assert_eq!(
             slot_kv_vram_max_toks(32, 262_144),
             16_384,
             "overflow slot 32 must cap at 16K GDDR7 KV"
+        );
+        let max_c32_live_bytes: usize = (0..32)
+            .map(|s| slot_kv_vram_max_toks(s, 262_144) * 3_200)
+            .sum();
+        assert_eq!(
+            max_c32_live_bytes,
+            7_549_747_200,
+            "worst-case 32-slot live GDDR7 KV must be exactly 7.03 GiB/GPU"
         );
     }
