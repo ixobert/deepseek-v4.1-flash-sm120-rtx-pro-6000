@@ -24,11 +24,17 @@ MAX_SEQS="32"
 while [ $# -gt 0 ]; do
   case "$1" in
     --host)
-      HOST="$2"; shift 2 ;;
+      [ $# -ge 2 ] && { HOST="$2"; shift 2; } || shift ;;
+    --host=*)
+      HOST="${1#*=}"; shift ;;
     --port)
-      PORT="$2"; shift 2 ;;
+      [ $# -ge 2 ] && { PORT="$2"; shift 2; } || shift ;;
+    --port=*)
+      PORT="${1#*=}"; shift ;;
     --max-num-seqs)
-      MAX_SEQS="$2"; shift 2 ;;
+      [ $# -ge 2 ] && { MAX_SEQS="$2"; shift 2; } || shift ;;
+    --max-num-seqs=*)
+      MAX_SEQS="${1#*=}"; shift ;;
     *)
       shift ;;
   esac
