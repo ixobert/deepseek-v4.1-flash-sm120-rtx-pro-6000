@@ -853,6 +853,21 @@ impl EngineHandle {
                                 let cur = active[p_idx].prefill_idx;
                                 let max_prefill_chunk = r.max_prefill_chunk();
                                 let mut stop_at = target.unwrap_or(seq_plen);
+                                // Never split an image span across two prefill chunks so bidirectional
+                                // in-image attention always sees the full image span in `prefill_win_kv`.
+                                if !active[p_idx].image_keys.is_empty() {
+                                    let tentative_end =
+                                        cur + choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
+                                    for span in &active[p_idx].image_keys {
+                                        let span_end = span.end;
+                                        if span.start > cur
+                                            && span.start < tentative_end
+                                            && tentative_end < span_end
+                                        {
+                                            stop_at = stop_at.min(span.start);
+                                        }
+                                    }
+                                }
                                 // When using the small-chunk (k<=16) path, stop on 128-token
                                 // boundaries so `capture_prefill_window_block` snapshots cleanly.
                                 // Large-chunk prefill (k>=32) captures all crossed 128-token
@@ -881,10 +896,28 @@ impl EngineHandle {
                                 let next_tokens = if is_final {
                                     None
                                 } else {
-                                    let rem_after = stop_at.saturating_sub(cur + k);
+                                    let next_cur = cur + k;
+                                    let mut next_stop = target.unwrap_or(seq_plen);
+                                    let rem_after = next_stop.saturating_sub(next_cur);
                                     if rem_after >= 64 && max_prefill_chunk >= 64 {
-                                        let next_k = choose_prefill_chunk(rem_after, max_prefill_chunk);
-                                        Some(&seq.req.prompt_tokens[cur + k..cur + k + next_k])
+                                        let tentative_next_end =
+                                            next_cur + choose_prefill_chunk(rem_after, max_prefill_chunk);
+                                        for span in &seq.image_keys {
+                                            let span_end = span.end;
+                                            if span.start > next_cur
+                                                && span.start < tentative_next_end
+                                                && tentative_next_end < span_end
+                                            {
+                                                next_stop = next_stop.min(span.start);
+                                            }
+                                        }
+                                        let next_rem = next_stop.saturating_sub(next_cur);
+                                        if next_rem >= 64 {
+                                            let next_k = choose_prefill_chunk(next_rem, max_prefill_chunk);
+                                            Some(&seq.req.prompt_tokens[next_cur..next_cur + next_k])
+                                        } else {
+                                            None
+                                        }
                                     } else {
                                         None
                                     }

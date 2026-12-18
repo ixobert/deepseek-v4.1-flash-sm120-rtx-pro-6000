@@ -246,6 +246,19 @@ int ds_engram_gate_bf16(
     float eps,
     ds_stream_t stream);
 
+int ds_engram_gate_masked_bf16(
+    uint16_t* x_hc,            // [N, hc_mult, D] in/out
+    const uint16_t* kv_proj,   // [N, (hc_mult + 1) * D] BF16
+    const uint16_t* q_weight,  // [hc_mult, D] BF16
+    const uint16_t* k_weight,  // [hc_mult, D] BF16
+    const uint32_t* token_ids, // [N] U32 (NULL disables masking)
+    uint32_t dead_token_id,    // token id whose gate is zeroed (IMAGE_TOKEN_ID = 129264)
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    ds_stream_t stream);
+
 int ds_rope_bf16(
     uint16_t* x,           // [N, n_heads, head_dim] (rotates last rope_dim)
     const float* cos_sin,  // [max_pos, rope_dim] interleaved (cos, sin)
@@ -332,6 +345,30 @@ int ds_build_window_topk_idxs_ring(
     int n_tokens,
     int window_size,
     int ring_cap,
+    ds_stream_t stream);
+
+int ds_build_window_topk_idxs_bidi_ring(
+    const int32_t* pos_ids,
+    const int32_t* left_vis,
+    const int32_t* right_vis,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int out_width,
+    int ring_cap,
+    ds_stream_t stream);
+
+int ds_widen_topk_idxs_bidi_ring(
+    const int32_t* pos_ids,
+    const int32_t* left_vis,
+    const int32_t* right_vis,
+    const int32_t* src_topk_idxs,
+    int32_t* dst_topk_idxs,
+    int n_tokens,
+    int window_size,
+    int out_swa_width,
+    int ring_cap,
+    int index_topk,
     ds_stream_t stream);
 
 int ds_indexer_score_topk_ring_bf16(
@@ -644,6 +681,21 @@ int ds_moe_gate_topk(
     int n_experts,
     int topk,
     float route_scale,
+    ds_stream_t stream);
+
+int ds_moe_gate_topk_vl(
+    const float* logits_f32,       // [M, n_experts]
+    const float* bias_f32,         // [n_experts] text correction bias
+    const float* bias_vl_f32,      // [n_experts] vision sentinel bias (NULL -> text only)
+    const uint32_t* token_ids,     // [M] raw token ids (NULL -> text only)
+    float* out_weights,            // [M, topk]
+    int32_t* out_indices,          // [M, topk]
+    int m,
+    int n_experts,
+    int topk,
+    float route_scale,
+    uint32_t image_sentinel_lo,
+    uint32_t image_sentinel_count,
     ds_stream_t stream);
 
 int ds_moe_gate_topk_and_group(

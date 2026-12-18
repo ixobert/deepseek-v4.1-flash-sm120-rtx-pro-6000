@@ -4014,7 +4014,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
     if (m <= 0 || n_heads <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
+        if (comp_kv_base == nullptr && topk <= 128 && m >= 128 && (n_heads & 3) == 0) {
             auto k = sparse_mla_tc_causal_window_4h_kernel<true, false>;
             ensure_mla_smem_attr(reinterpret_cast<const void*>(k), 65536);
             dim3 g(n_heads >> 2, (m + 15) / 16);
@@ -4023,7 +4023,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (comp_kv_base == nullptr && m >= 32) {
+        if (comp_kv_base == nullptr && topk <= 128 && m >= 32) {
             dim3 g(n_heads, (m + 15) / 16);
             sparse_mla_tc_causal_window_kernel<true, false><<<g, 128, 0, st>>>(
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
@@ -4089,7 +4089,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                 q_bf16, win_kv_base, nullptr, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
         }
-        if (comp_kv_base == nullptr && m >= 128 && (n_heads & 3) == 0) {
+        if (comp_kv_base == nullptr && topk <= 128 && m >= 128 && (n_heads & 3) == 0) {
             auto k = sparse_mla_tc_causal_window_4h_kernel<true, true>;
             ensure_mla_smem_attr(reinterpret_cast<const void*>(k), 65536);
             dim3 g(n_heads >> 2, (m + 15) / 16);
@@ -4098,7 +4098,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (comp_kv_base == nullptr && m >= 32) {
+        if (comp_kv_base == nullptr && topk <= 128 && m >= 32) {
             dim3 g(n_heads, (m + 15) / 16);
             sparse_mla_tc_causal_window_kernel<true, true><<<g, 128, 0, st>>>(
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,

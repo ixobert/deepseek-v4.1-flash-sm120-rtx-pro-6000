@@ -22,6 +22,10 @@ use tokenizers::{NormalizedString, Normalizer, Tokenizer};
 mod uring_store;
 pub use uring_store::EngramUringStore;
 
+/// Sentinel compressed token id for dead tokens (image spans) that break n-grams.
+/// Matches `DEAD_ID = -1` in DeepSeek-V4.1 `engram.py`.
+pub const ENGRAM_DEAD_ID: i64 = -1;
+
 /// Exact hash multipliers matching `engram.py` (`np.random.default_rng(10007 * layer_id)`)
 /// for DeepSeek-V4.1-Flash-1017 (`engram_layer_ids = [1, 14]`, `engram_compressed_vocab_size = 99092`).
 pub const ENGRAM_MULTIPLIERS: [[i64; ds41::ENGRAM_MAX_NGRAM_SIZE]; 2] = [
@@ -516,12 +520,17 @@ impl EngramHasher {
         self.uring.as_ref().map(|u| u.stats(layer_idx))
     }
 
-    /// Map a checkpoint token id to its compressed Engram id (pad on unlisted ids).
+    /// Map a checkpoint token id to its compressed Engram id, returning [`ENGRAM_DEAD_ID`] (`-1`)
+    /// for image-span tokens (`ds41::IMAGE_TOKEN_ID`) so n-grams never cross image spans, and
+    /// `pad_compressed_id` on unlisted ids.
     ///
     /// # Panics
     /// Panics if a `u32` token id does not fit in `usize`; lossless on this 64-bit host.
     #[inline]
     pub fn compress_id(&self, tid: u32) -> i64 {
+        if tid == ds41::IMAGE_TOKEN_ID {
+            return ENGRAM_DEAD_ID;
+        }
         self.token_map
             .get(usize::try_from(tid).expect("token id fits in usize"))
             .copied()
@@ -536,6 +545,9 @@ impl EngramHasher {
 
     /// Compute 24 Engram row indices for a single token given its 3 preceding compressed IDs `[t-3, t-2, t-1]`.
     ///
+    /// Matches DeepSeek-V4.1 `_hash_ids_kernel`: any [`ENGRAM_DEAD_ID`] (`< 0`, i.e. image token)
+    /// latches `blocked = true` for that shift and all larger shifts, substituting `pad_compressed_id`.
+    ///
     /// # Panics
     /// Panics if the token id does not fit in `usize`; lossless on this 64-bit host.
     #[inline]
@@ -544,10 +556,16 @@ impl EngramHasher {
         let primes = &self.layout.primes[layer_idx];
         let offsets = &self.layout.offsets[layer_idx];
         let ring = [self.compress_id(tid), history[2], history[1], history[0]];
-        let mut rolling = ring[0].wrapping_mul(mult[0]);
+        let mut blocked = ring[0] < 0;
+        let v0 = if blocked { self.pad_compressed_id } else { ring[0] };
+        let mut rolling = v0.wrapping_mul(mult[0]);
         let mut col = 0usize;
         for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
-            rolling ^= ring[ng].wrapping_mul(mult[ng]);
+            if ring[ng] < 0 {
+                blocked = true;
+            }
+            let val = if blocked { self.pad_compressed_id } else { ring[ng] };
+            rolling ^= val.wrapping_mul(mult[ng]);
             let rolling_u = rolling.cast_unsigned();
             for prime in primes[ng - 1] {
                 out[col] = (rolling_u % prime) + offsets[col];
@@ -584,11 +602,17 @@ impl EngramHasher {
             let cid = self.compress_id(tid);
             ring[0] = cid;
 
-            let mut rolling = ring[0].wrapping_mul(mult[0]);
+            let mut blocked = ring[0] < 0;
+            let v0 = if blocked { self.pad_compressed_id } else { ring[0] };
+            let mut rolling = v0.wrapping_mul(mult[0]);
             let mut col = 0usize;
             for ng in 1..ds41::ENGRAM_MAX_NGRAM_SIZE {
-                rolling ^= ring[ng].wrapping_mul(mult[ng]);
-                // Python `%` on non-negative int64: `ring[k] >= 0`, `mult[k] > 0`, bounded so product >= 0.
+                if ring[ng] < 0 {
+                    blocked = true;
+                }
+                let val = if blocked { self.pad_compressed_id } else { ring[ng] };
+                rolling ^= val.wrapping_mul(mult[ng]);
+                // Python `%` on non-negative int64: `val >= 0`, `mult[k] > 0`, bounded so product >= 0.
                 let rolling_u = rolling.cast_unsigned();
                 for prime in primes[ng - 1] {
                     out.push((rolling_u % prime) + offsets[col]);
@@ -1137,5 +1161,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn engram_image_token_breaks_ngrams_like_reference() {
+        let fp8_lut = fp8_e4m3_to_f32_lut();
+        let fp8_bf16_lut = fp8_e4m3_to_bf16_bits_lut(&fp8_lut);
+        let hasher = EngramHasher {
+            layout: EngramLayout::deepseek_v41(),
+            token_map: (0..130_000i64).collect(),
+            compressed_vocab_size: 130_000,
+            pad_compressed_id: 2,
+            fp8_lut,
+            fp8_bf16_lut,
+            uring: None,
+        };
+        assert_eq!(hasher.compress_id(ds41::IMAGE_TOKEN_ID), ENGRAM_DEAD_ID);
+        assert_eq!(hasher.compress_id(42), 42);
+
+        // Sequence: [10, 20, IMG, 30, 40, 50, 60]
+        // At IMG: blocked from shift=0 -> all 4 shifts use pad (2, 2, 2, 2).
+        // At 30:  ring = [30, -1, 20, 10] -> blocked at shift=1 -> [30, 2, 2, 2] (even though t-2=20!).
+        // At 40:  ring = [40, 30, -1, 20] -> blocked at shift=2 -> [40, 30, 2, 2].
+        // At 50:  ring = [50, 40, 30, -1] -> blocked at shift=3 -> [50, 40, 30, 2].
+        // At 60:  ring = [60, 50, 40, 30] -> unblocked -> [60, 50, 40, 30].
+        let toks = [10u32, 20, ds41::IMAGE_TOKEN_ID, 30, 40, 50, 60];
+        let arena = BumpArena::new(64 * 1024);
+        let seq_hashes = hasher.hash_sequence_in(0, &[2, 2, 2], &toks, &arena);
+
+        let mut single = [0u64; 24];
+        let mut expected = [0u64; 24];
+        // IMG == pad-only [2, 2, 2, 2]
+        hasher.hash_single(0, &[2, 2, 2], 2, &mut expected);
+        hasher.hash_single(0, &[2, 10, 20], ds41::IMAGE_TOKEN_ID, &mut single);
+        assert_eq!(single, expected);
+        assert_eq!(&seq_hashes[2 * 24..3 * 24], &expected);
+
+        // Token 30 right after IMG: 20 and 10 MUST be blocked by -1!
+        hasher.hash_single(0, &[2, 2, 2], 30, &mut expected);
+        hasher.hash_single(0, &[10, 20, ENGRAM_DEAD_ID], 30, &mut single);
+        assert_eq!(single, expected);
+        assert_eq!(&seq_hashes[3 * 24..4 * 24], &expected);
+
+        // Token 40 (2nd after IMG): 2-gram uses (40, 30), 3/4-gram use pad (20 blocked by -1).
+        hasher.hash_single(0, &[2, 2, 30], 40, &mut expected);
+        hasher.hash_single(0, &[20, ENGRAM_DEAD_ID, 30], 40, &mut single);
+        assert_eq!(single, expected);
+        assert_eq!(&seq_hashes[4 * 24..5 * 24], &expected);
+
+        // Token 50 (3rd after IMG): 2/3-gram use (50, 40, 30), 4-gram uses pad.
+        hasher.hash_single(0, &[2, 30, 40], 50, &mut expected);
+        hasher.hash_single(0, &[ENGRAM_DEAD_ID, 30, 40], 50, &mut single);
+        assert_eq!(single, expected);
+        assert_eq!(&seq_hashes[5 * 24..6 * 24], &expected);
+
+        // Token 60 (4th after IMG): fully unblocked.
+        hasher.hash_single(0, &[30, 40, 50], 60, &mut expected);
+        assert_eq!(&seq_hashes[6 * 24..7 * 24], &expected);
     }
 }

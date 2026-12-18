@@ -469,6 +469,20 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Same as `ds_engram_gate_bf16`, zeroing the gate on tokens with `token_ids[i] == dead_token_id` (image spans).
+        pub fn ds_engram_gate_masked_bf16(
+            x_hc: *mut u16,
+            kv_proj: *const u16,
+            q_weight: *const u16,
+            k_weight: *const u16,
+            token_ids: *const u32,
+            dead_token_id: u32,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Aplies rotational position embedding in place, optionally inverse, over `[n_tokens, n_heads, head_dim]` BF16.
         pub fn ds_rope_bf16(
             x: *mut u16,
@@ -562,6 +576,32 @@ pub mod ffi {
             n_tokens: i32,
             window_size: i32,
             ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Bidirectional in-image sliding-window top-k build for SWA-only prefill layers.
+        pub fn ds_build_window_topk_idxs_bidi_ring(
+            pos_ids: *const i32,
+            left_vis: *const i32,
+            right_vis: *const i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            out_width: i32,
+            ring_cap: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Widens indexer top-k rows with bidirectional in-image SWA visibility while keeping compressed top-k slots.
+        pub fn ds_widen_topk_idxs_bidi_ring(
+            pos_ids: *const i32,
+            left_vis: *const i32,
+            right_vis: *const i32,
+            src_topk_idxs: *const i32,
+            dst_topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            out_swa_width: i32,
+            ring_cap: i32,
+            index_topk: i32,
             stream: DsStream,
         ) -> i32;
         /// Scores the index keys against the query over the ring and selects the `index_topk` compressed latents.
@@ -888,6 +928,22 @@ pub mod ffi {
             n_experts: i32,
             topk: i32,
             route_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// `MoE` router with per-token `bias_vl` selection for vision sentinel tokens `[image_sentinel_lo, +count)`.
+        pub fn ds_moe_gate_topk_vl(
+            logits_f32: *const f32,
+            bias_f32: *const f32,
+            bias_vl_f32: *const f32,
+            token_ids: *const u32,
+            out_weights: *mut f32,
+            out_indices: *mut i32,
+            m: i32,
+            n_experts: i32,
+            topk: i32,
+            route_scale: f32,
+            image_sentinel_lo: u32,
+            image_sentinel_count: u32,
             stream: DsStream,
         ) -> i32;
         /// `MoE` router plus load grouping: also resolves which selected experts are HBM-resident and produces the `group_ws` work schedule.

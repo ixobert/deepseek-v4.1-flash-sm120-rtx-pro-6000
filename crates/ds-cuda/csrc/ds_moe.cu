@@ -150,6 +150,171 @@ __global__ void moe_gate_topk_kernel(
     }
 }
 
+// Specialized zero-stack-frame 100%-register warp-parallel Top-6 over 384 experts
+// with per-token vision sentinel bias (`bias_vl_f32` for token_id in [image_sentinel_lo, +count)).
+__global__ void moe_gate_topk_384_6_vl_kernel(
+    const float* __restrict__ logits_f32,
+    const float* __restrict__ bias_f32,
+    const float* __restrict__ bias_vl_f32,
+    const uint32_t* __restrict__ token_ids,
+    float* __restrict__ out_weights,
+    int32_t* __restrict__ out_indices,
+    float route_scale,
+    uint32_t image_sentinel_lo,
+    uint32_t image_sentinel_count) {
+    int tok = blockIdx.x;
+    int lane = threadIdx.x;
+    const float* row = logits_f32 + static_cast<size_t>(tok) * 384;
+    const float* active_bias = bias_f32;
+    if (bias_vl_f32 != nullptr && token_ids != nullptr && image_sentinel_count > 0) {
+        uint32_t tid = __ldg(token_ids + tok);
+        if (tid >= image_sentinel_lo && (tid - image_sentinel_lo) < image_sentinel_count) {
+            active_bias = bias_vl_f32;
+        }
+    }
+
+    float reg_x[12];
+    float reg_b[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) {
+        int e = lane + i * 32;
+        reg_x[i] = __ldg(row + e);
+        reg_b[i] = __ldg(active_bias + e);
+    }
+
+    float reg_sc[12];
+    float reg_bi[12];
+#pragma unroll
+    for (int i = 0; i < 12; ++i) {
+        float sc = sqrt_softplus(reg_x[i]);
+        reg_sc[i] = sc;
+        reg_bi[i] = sc + reg_b[i];
+    }
+
+    __shared__ int32_t s_idx[6];
+    __shared__ float s_w[6];
+    float sum_w = 0.0f;
+
+#pragma unroll
+    for (int k = 0; k < 6; ++k) {
+        float best_v = -1e30f;
+        int best_e = 0;
+#pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            if (reg_bi[i] > best_v) {
+                best_v = reg_bi[i];
+                best_e = lane + i * 32;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        float w_val = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 12; ++i) {
+            if ((lane + i * 32) == best_e) {
+                w_val = reg_sc[i];
+                reg_bi[i] = -1e30f;
+            }
+        }
+        w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+        if (lane == 0) {
+            s_idx[k] = best_e;
+            s_w[k] = w_val;
+        }
+        sum_w += w_val;
+    }
+    __syncwarp();
+    if (lane < 6) {
+        float inv = route_scale / (sum_w + 1e-20f);
+        out_indices[static_cast<size_t>(tok) * 6 + lane] = s_idx[lane];
+        out_weights[static_cast<size_t>(tok) * 6 + lane] = s_w[lane] * inv;
+    }
+}
+
+// Generic warp-parallel register Top-K with per-token vision sentinel bias.
+__global__ void moe_gate_topk_vl_kernel(
+    const float* __restrict__ logits_f32,
+    const float* __restrict__ bias_f32,
+    const float* __restrict__ bias_vl_f32,
+    const uint32_t* __restrict__ token_ids,
+    float* __restrict__ out_weights,
+    int32_t* __restrict__ out_indices,
+    int n_experts,
+    int topk,
+    float route_scale,
+    uint32_t image_sentinel_lo,
+    uint32_t image_sentinel_count) {
+    int tok = blockIdx.x;
+    int lane = threadIdx.x;
+    if (lane >= 32) return;
+    const float* row = logits_f32 + static_cast<size_t>(tok) * n_experts;
+    const float* active_bias = bias_f32;
+    if (bias_vl_f32 != nullptr && token_ids != nullptr && image_sentinel_count > 0) {
+        uint32_t tid = __ldg(token_ids + tok);
+        if (tid >= image_sentinel_lo && (tid - image_sentinel_lo) < image_sentinel_count) {
+            active_bias = bias_vl_f32;
+        }
+    }
+
+    float reg_sc[16];
+    float reg_bi[16];
+    int n_local = 0;
+    for (int e = lane; e < n_experts; e += 32) {
+        float sc = sqrt_softplus(row[e]);
+        reg_sc[n_local] = sc;
+        reg_bi[n_local] = sc + active_bias[e];
+        ++n_local;
+    }
+
+    int32_t chosen_idx[8];
+    float chosen_w[8];
+    float sum_w = 0.0f;
+
+    for (int k = 0; k < topk; ++k) {
+        float best_v = -1e30f;
+        int best_e = 0;
+        int best_li = -1;
+        for (int i = 0; i < n_local; ++i) {
+            if (reg_bi[i] > best_v) {
+                best_v = reg_bi[i];
+                best_e = lane + i * 32;
+                best_li = i;
+            }
+        }
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+            int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+            if (ov > best_v || (ov == best_v && oe < best_e)) {
+                best_v = ov;
+                best_e = oe;
+            }
+        }
+        float w_val = 0.0f;
+        if ((best_e & 31) == lane && best_li >= 0 && (lane + best_li * 32) == best_e) {
+            w_val = reg_sc[best_li];
+            reg_bi[best_li] = -1e30f;
+        }
+        w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+        chosen_idx[k] = best_e;
+        chosen_w[k] = w_val;
+        sum_w += w_val;
+    }
+
+    if (lane < topk) {
+        float inv = (topk > 1) ? (route_scale / (sum_w + 1e-20f)) : route_scale;
+        out_indices[static_cast<size_t>(tok) * topk + lane] = chosen_idx[lane];
+        out_weights[static_cast<size_t>(tok) * topk + lane] = chosen_w[lane] * inv;
+    }
+}
+
 __global__ void swiglu_clamped_bf16_kernel(
     const uint16_t* __restrict__ gate_bf16,
     const uint16_t* __restrict__ up_bf16,
@@ -794,6 +959,37 @@ int ds_moe_gate_topk(
     } else {
         moe_gate_topk_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
             logits_f32, bias_f32, out_weights, out_indices, n_experts, topk, route_scale);
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_moe_gate_topk_vl(
+    const float* logits_f32,
+    const float* bias_f32,
+    const float* bias_vl_f32,
+    const uint32_t* token_ids,
+    float* out_weights,
+    int32_t* out_indices,
+    int m,
+    int n_experts,
+    int topk,
+    float route_scale,
+    uint32_t image_sentinel_lo,
+    uint32_t image_sentinel_count,
+    ds_stream_t stream) {
+    if (m <= 0) return 0;
+    if (bias_vl_f32 == nullptr || token_ids == nullptr || image_sentinel_count == 0) {
+        return ds_moe_gate_topk(
+            logits_f32, bias_f32, out_weights, out_indices, m, n_experts, topk, route_scale, stream);
+    }
+    if (n_experts == 384 && topk == 6) {
+        moe_gate_topk_384_6_vl_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits_f32, bias_f32, bias_vl_f32, token_ids, out_weights, out_indices,
+            route_scale, image_sentinel_lo, image_sentinel_count);
+    } else {
+        moe_gate_topk_vl_kernel<<<m, 32, 0, static_cast<cudaStream_t>(stream)>>>(
+            logits_f32, bias_f32, bias_vl_f32, token_ids, out_weights, out_indices,
+            n_experts, topk, route_scale, image_sentinel_lo, image_sentinel_count);
     }
     return static_cast<int>(cudaGetLastError());
 }

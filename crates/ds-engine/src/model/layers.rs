@@ -116,11 +116,13 @@ impl Gb300ModelRunner {
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        ffi::ds_engram_gate_bf16(
+                        ffi::ds_engram_gate_masked_bf16(
                             h_a,
                             self.scratch.engram_kv_proj.as_ptr(),
                             eng.q_weight.as_ptr(),
                             eng.k_weight.as_ptr(),
+                            self.scratch.d_token_ids.as_ptr(),
+                            ds41::IMAGE_TOKEN_ID,
                             count_i32(b),
                             d,
                             hc,
@@ -1796,11 +1798,13 @@ impl Gb300ModelRunner {
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    ffi::ds_engram_gate_bf16(
+                    ffi::ds_engram_gate_masked_bf16(
                         h_a,
                         self.scratch.engram_kv_proj.as_ptr(),
                         eng.q_weight.as_ptr(),
                         eng.k_weight.as_ptr(),
+                        self.scratch.d_token_ids.as_ptr(),
+                        ds41::IMAGE_TOKEN_ID,
                         count_i32(b),
                         d,
                         hc,
