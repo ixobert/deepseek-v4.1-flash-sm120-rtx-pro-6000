@@ -126,6 +126,33 @@
         "cold_prefill_tps": 8584.8,
         "content_preview": "916427"
       }
+    },
+    "c8_128k": {
+      "name": "c8_128k",
+      "concurrency": 8,
+      "agg_output_tps": 353.2,
+      "per_stream_decode_tps": 77.3,
+      "ttft_p50_ms": 2180.7,
+      "trials": [
+        {
+          "wall_s": 5.799,
+          "total_out_tokens": 2048,
+          "agg_output_tps": 353.2,
+          "per_stream_decode_tps_p50": 77.3,
+          "ttft_p50_ms": 2180.7,
+          "ttft_p95_ms": 2659.1,
+          "tpot_p50_ms": 12.94,
+          "avg_prompt_tokens": 129068,
+          "avg_cached_tokens": 129002.0
+        }
+      ],
+      "needle": {
+        "pass": true,
+        "prompt_tokens": 129040,
+        "ttft_ms": 14340.4,
+        "cold_prefill_tps": 8998.3,
+        "content_preview": "385194"
+      }
     }
   }
 }

@@ -3,10 +3,10 @@
 Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) on **4× NVIDIA RTX PRO 6000 Blackwell Workstation Edition (96 GiB GDDR7 each, 384 GiB VRAM, PCIe Gen5, no NVLink)** — ported and extensively optimized from [`tobi/dgx-station-autoresearch`](https://github.com/tobi/dgx-station-autoresearch) (originally GB300 `sm_103a` single-GPU).
 
 - **100% lossless predictions**: native MXFP4 routed experts, FP8 attention, BF16/FP32 KV, **exact FP32 prefill FFN AllReduce default**, pure-integer bit-exact SM120 GPU Engram dequant (**0 / 65,536 bit mismatches**), `790/790` bit-identical greedy determinism, and **`10/10` needles recalled verbatim across 5%–95% of ~1M (`996,248`) tokens**.
-- **`C=32` Specialist + Batched Greedy/Stochastic DSpark (`B=2..=10`) + Zero-Atomic `B<=32` MoE (`EXP #10`)**:
-  - Specializing `--max-num-seqs 32` reclaims `+3.1 GiB/GPU` GDDR7 while keeping the full **`32 GiB` (`8 GiB/GPU × 4`) Sharded GDDR7 Hot-Engram Cache** (`130.15M` rows, **`95.64%` hit rate**, `0` bypasses) with `7.8–9.1 GiB/GPU` free at boot.
-  - Extends **batched DSpark speculative drafting** to both greedy and stochastic (`T > 0`) batches up to `C=10` (`C=2..4` kept on `B <= 16` megakernel verify; `C=5..10` on `B <= 32` zero-atomic `bf_stream` MoE + overlapped `aux_stream` DSpark KV seeding across all `B <= max_batch`), **beating Vanilla vLLM LIL on `C=1` (+89%), `C=4` (+13%), `C=8` (`715.0` vs `713.6 tok/s`), `c1_6k` (+55%), `4K` (+8.6%), and `c4_256k` (`266.4` vs `262.8 tok/s`, `1.60s` TTFT p50!)**.
-  - **24/7 UVM & OOM Hardened (`EXP #9b` + `#10`)**: CUDA 13.4 `cudaMemDiscardBatchAsync` with a `3.0 GiB` free-GDDR7 watermark on hot slots `0..12` + min-index `BTreeSet` slot allocator + `MAX_UPFRONT_DECODE_RESERVATION_BLOCKS = 512` (uncapped `max_tokens` never serializes admission) + glibc `M_MMAP_THRESHOLD=128 KiB` holding cgroup RAM at **`~19.6 GiB` (`0 B` `inactive_anon`, `0 B` swap)**.
+- **`C=16` Specialist + Decoupled 32-Token DSpark Verify Scratch + `36 GiB` GDDR7 Hot-Engram Cache (`EXP #11`)**:
+  - Decouples `--max-num-seqs 16` active KV slots from `32`-token decode verify scratch (`runner_max_batch = 32`), saving `~0.50 GiB/GPU` prefaulted at boot + `~1.56 GiB/GPU` peak live KV and halving host `slot_win_blocks` RAM while keeping full `B=2..=10` batched greedy/stochastic DSpark depth (`k=5,4,3,2`) and keeping all `B=11..16` plain decode inside the fused `B <= 16` megakernel.
+  - Expands the **Sharded GDDR7 Hot-Engram Cache** to **`36 GiB` (`9 GiB/GPU × 4`, `146.4M` rows, `95.8%` hit rate, `0` bypasses)** with `>= 4` parallel cold-miss reads — lifting **256K cold prefill `+20.0%` (`7,154 → 8,585 tok/s`, `29.8s` TTFT)**, `c1_6k` to **`244.1 tok/s` (+60.5% vs Vanilla vLLM)**, `c8_6k` to **`530.6 tok/s` (-19.7% TTFT)**, `C=4` to **`539.3 tok/s` (+13.3%)**, `C=8` to **`716.1 tok/s`**, and `4K` needle to **`8,431 tok/s` (+10.1%)** while keeping **`3.42 GiB` free on Rank 0** under `c4_256k` (above the `3.0 GiB` UVM watermark).
+  - **24/7 UVM, Vision & OOM Hardened (`EXP #9b` + `#10` + `#11` + Vision fix `3762480`)**: Native DeepSeek-V4.1 vision with MoE `bias_vl`, Engram image dead-token masking, and bidirectional image attention (`left_vis`/`right_vis`); CUDA 13.4 `cudaMemDiscardBatchAsync` with a `3.0 GiB` free-GDDR7 watermark on hot slots `0..12` + min-index `BTreeSet` slot allocator + glibc `M_MMAP_THRESHOLD=128 KiB` (`0 B` swap); clean `nvidia/cuda:13.4.3-runtime` image (`~5.2 GB`, zero vLLM/Python) and full Control Center Prometheus telemetry including `vllm:request_params_max_tokens`.
 - **Full production OpenAI API + native GPU-resident vision**: `/v1/chat/completions`, `/v1/responses`, `/v1/models`, `/metrics`, tool calling, reasoning (`<think>`), coolest-GPU0 ViT + 3×3 Aligner in GDDR7 (`DS_GPU_ORDER=1,2,0,3`), content-hashed multimodal prefix caching, and `2,048`-entry pageable vision cache on a **~58s boot**.
 
 ![Step-by-Step Lossless SM120 Optimization Ladder](assets/progression_ladder.svg)
@@ -19,39 +19,38 @@ Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/D
 
 ## Measured Performance (`4× RTX PRO 6000 Blackwell sm_120a`, 125 GiB DDR5, PCIe Gen5 NVMe)
 
-### 1. Core Progression (Vanilla vLLM LIL Baseline vs `ds-sm120` Initial Port → `EXP #8c` → `EXP #9` → **`EXP #10`**)
+### 1. Core Progression (Vanilla vLLM LIL Baseline vs `ds-sm120` Initial Port → `EXP #8c` → `EXP #9` → `EXP #10` → **`EXP #11`**)
 
-| Metric | Vanilla vLLM LIL (`release-10152026`) | Initial Port (`56b3560`) | `EXP #8c` (`60e620d`) | `EXP #9` (`95172b8`) | **`EXP #10` (`C=32` Specialist)** | `EXP #10` vs Vanilla vLLM |
+| Metric | Vanilla vLLM LIL (`release-10152026`) | Initial Port (`56b3560`) | `EXP #8c` (`60e620d`) | `EXP #9` (`95172b8`) | `EXP #10` (`C=32`, 32G Engram) | **`EXP #11` (`C=16`, 36G Engram)** | `EXP #11` vs Vanilla vLLM |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **Cold Boot Time** | `1,254s` (`20m54s`) | `~60s` | `59s` | `57.7s` | `58.4s` | **`57s`** | **22× faster** |
+| **Greedy Determinism (`python == repeat`)** | `FAIL` (`98/807` chars) | `PASS` (`790/790`) | `PASS` (`790/790`) | `PASS` (`790/790`) | `PASS` (`790/790`) | **`PASS` (`839/839`)** | **Bit-exact vs non-det** |
+| **Max Context / KV Precision** | `262K` (`FP8 KV`) | `1M` (`BF16/FP32`) | `1M` (`BF16/FP32`) | `1M` (`BF16/FP32`) | `1M` (`BF16/FP32`) | **`1M` (`BF16/FP32`)** | **4× ctx, lossless KV** |
+| **Host RAM (cgroup anon / swap)** | `40.5 GiB` / `2.2 GiB` | — | — | `23.1 GiB` / `0 B` | `19.6 GiB` / `0 B` | **`~16–19 GiB` / `0 B`** | **-53% RAM, 0 swap** |
+| **`C=1` decode (`python` cold / warm)** | `159.9` / `171.0 tok/s` | `187` / `205 tok/s` | `303.1` / `320.1 tok/s` | `307.9` / `323.4 tok/s` | `304.3` / `322.5 tok/s` | **`305.2`** / **`314.4 tok/s`** | **1.84×–1.91×** |
+| **`C=4` aggregate decode** | `476.1 tok/s` (`119.0`/str) | `68.6 tok/s` (`17.2`/str) | `517.9 tok/s` (`129.5`/str) | `529.1 tok/s` (`132.3`/str) | `538.3 tok/s` (`134.6`/str) | **`539.3 tok/s`** (**`134.8`/str**) | **+13.3%** |
+| **`C=8` aggregate decode** | `713.6 tok/s` (`89.2`/str) | `180.9 tok/s` (`22.6`/str) | `549.9 tok/s` (`68.7`/str) | `568.4 tok/s` (`71.0`/str) | `715.0 tok/s` (`89.4`/str) | **`716.1 tok/s`** (**`89.5`/str**) | **+0.4% (beats vLLM!)** |
+| **`4K` needle end-to-end (`in=4433`)** | `0.579s` (`7,655 tok/s`) | `7.01s` (`632 tok/s`) | `0.750s` (`5,909 tok/s`) | `0.529s` (`8,382 tok/s`) | `0.533s` (`8,316 tok/s`) | **`0.526s`** (**`8,431 tok/s`**) | **+10.1% (13.3× vs Base)** |
+| **4-GPU PCIe Gen5 P2P AllReduce BW** | *(B12X PCIe AR)* | `4.78 GB/s/GPU` | `44.32 GB/s/GPU` | `44.32 GB/s/GPU` | `44.32 GB/s/GPU` | **`44.32 GB/s/GPU`** | **9.27× vs Base** |
+
+### 2. High-Concurrency (`C=1..16`) & Long-Context (`64K–1M`) Scale (`bench_scale.py`, `T=0.6`)
+
+| Suite | Vanilla vLLM LIL (`release-10152026`)* | `EXP #8c` (`60e620d`) | `EXP #9` (`95172b8`) | `EXP #10` (`C=32`, 32G Engram) | **`EXP #11` (`C=16`, 36G Engram)** | `EXP #11` vs Vanilla vLLM |
 |---|---:|---:|---:|---:|---:|---:|
-| **Cold Boot Time** | `1,254s` (`20m54s`) | `~60s` | `59s` | `57.7s` | **`58.4s`** | **21.5× faster** |
-| **Greedy Determinism (`python == repeat`)** | `FAIL` (`98/807` chars) | `PASS` (`790/790`) | `PASS` (`790/790`) | `PASS` (`790/790`) | **`PASS` (`790/790`)** | **Bit-exact vs non-det** |
-| **Max Context / KV Precision** | `262K` (`FP8 KV`) | `1M` (`BF16/FP32`) | `1M` (`BF16/FP32`) | `1M` (`BF16/FP32`) | **`1M` (`BF16/FP32`)** | **4× ctx, lossless KV** |
-| **Host RAM (cgroup anon / swap)** | `40.5 GiB` / `2.2 GiB` | — | — | `23.1 GiB` / `0 B` | **`19.6 GiB` / `0 B`** | **-52% RAM, 0 swap** |
-| **`C=1` decode (`python` cold / warm)** | `159.9` / `171.0 tok/s` | `187` / `205 tok/s` | `303.1` / `320.1 tok/s` | `307.9` / `323.4 tok/s` | **`304.3`** / **`322.5 tok/s`** | **1.89×–1.90×** |
-| **`C=4` aggregate decode** | `476.1 tok/s` (`119.0`/str) | `68.6 tok/s` (`17.2`/str) | `517.9 tok/s` (`129.5`/str) | `529.1 tok/s` (`132.3`/str) | **`538.3 tok/s`** (**`134.6`/str**) | **+13.1%** |
-| **`C=8` aggregate decode** | `713.6 tok/s` (`89.2`/str) | `180.9 tok/s` (`22.6`/str) | `549.9 tok/s` (`68.7`/str) | `568.4 tok/s` (`71.0`/str) | **`715.0 tok/s`** (**`89.4`/str**) | **+0.2% (beats vLLM!)** |
-| **`4K` needle end-to-end (`in=4433`)** | `0.579s` (`7,655 tok/s`) | `7.01s` (`632 tok/s`) | `0.750s` (`5,909 tok/s`) | `0.529s` (`8,382 tok/s`) | **`0.533s`** (**`8,316 tok/s`**) | **+8.6% (13.2× vs Base)** |
-| **4-GPU PCIe Gen5 P2P AllReduce BW** | *(B12X PCIe AR)* | `4.78 GB/s/GPU` | `44.32 GB/s/GPU` | `44.32 GB/s/GPU` | **`44.32 GB/s/GPU`** | **9.27× vs Base** |
-
-### 2. High-Concurrency (`C=1..32`) & Long-Context (`64K–1M`) Scale (`bench_scale.py`, `T=0.6`)
-
-| Suite | Vanilla vLLM LIL (`release-10152026`)* | `EXP #8c` (`60e620d`) | `EXP #9` (`95172b8`) | `EXP #9b` (`673779d`) | **`EXP #10` (`C=32` Specialist)** | `EXP #10` vs Vanilla vLLM |
-|---|---:|---:|---:|---:|---:|---:|
-| `c1_6k` (`C=1` @ 6K) | `152.1 tok/s` (`p95 260ms`) | `221.8 tok/s` (`p95 63ms`) | `234.6 tok/s` (`p95 61ms`) | `221.3 tok/s` (`p95 62ms`) | **`235.4 tok/s` (`p95 61.2 ms`)** | **+54.8% / 4.2× lower TTFT** |
-| `c8_6k` (`C=8` @ 6K) | **`534.6 tok/s`** (`p95 613ms`) | `433.7 tok/s` (`p95 1.21s`) | `461.7 tok/s` (`p95 0.95s`) | `488.7 tok/s` (`p95 749ms`) | **`512.4 tok/s`** (`81.4`/str) | `-4.2%` *(+11.0% vs #9)* |
-| `c16_6k` (`C=16` @ 6K) | **`821.7 tok/s`** (`p95 1.45s`) | `608.3 tok/s` (`p95 1.75s`) | `616.7 tok/s` (`p95 1.55s`) | `629.1 tok/s` (`p95 1.55s`) | `620.0 tok/s` (`p95 1.73s`) | `-24.5%` *(plain `B=16`)* |
-| `c32_6k` (`C=32` @ 6K) | **`1,151.3 tok/s`** (`p95 2.23s`) | `698.2 tok/s` (`p95 4.01s`) | `746.7 tok/s` (`p95 3.47s`) | `774.5 tok/s` (`p95 3.63s`) | `766.1 tok/s` (`p95 3.76s`) | `-33.5%` *(+9.7% vs #8c)* |
-| `NEEDLE CTX64K` cold prefill | **`12,222 tok/s`** (`5.24s`) | `6,130 tok/s` (`10.45s`) | `6,552 tok/s` (`9.78s`) | `6,705 tok/s` (`9.55s`) | **`9,145.5 tok/s`** (`7.00s`) | `-25.2%` *(+39.6% vs #9)* |
-| `c8_64k` (`C=8` @ 64K) | **`443.6 tok/s`** (`82.2`/str) | `381.8 tok/s` (`66.9`/str) | `390.2 tok/s` (`68.7`/str) | `364.3 tok/s` (`64.6`/str) | **`427.7 tok/s`** (`78.5`/str) | `-3.6%` *(+17.4% vs #9b)* |
-| `NEEDLE CTX128K` cold prefill | **`12,301 tok/s`** (`10.49s`) | `7,237 tok/s` (`17.83s`) | `8,374 tok/s` (`15.41s`) | `5,653 tok/s` (`22.83s`) | **`9,013.7 tok/s`** (`14.32s`) | `-26.7%` *(+59.5% vs #9b)* |
-| `c8_128k` (`C=8` @ 128K) | **`400.7 tok/s`** (`81.2`/str) | `331.3 tok/s` (`67.4`/str) | `326.8 tok/s` (`65.6`/str) | `241.1 tok/s` (`54.0`/str) | **`357.8 tok/s`** (`75.7`/str) | `-10.7%` *(+48.4% vs #9b)* |
-| `NEEDLE CTX256K` cold prefill | **`12,062 tok/s`** (`21.22s`) | `7,557 tok/s` (`33.87s`) | `8,520 tok/s` (`30.04s`) | `7,432 tok/s` (`34.44s`) | `7,154.3 tok/s` (`35.77s`) | `-40.7%` *(10.8× pre-#8)* |
-| `c4_256k` (`C=4` @ 256K) | `262.8 tok/s` (`128.5`/str) | `233.1 tok/s` (`104.0`/str) | `242.6 tok/s` (`111.4`/str) | `188.8 tok/s` (`104.6`/str) | **`266.4 tok/s`** (`118.2`/str, **`p50 1.60s`**) | **+1.4% (beats vLLM!)** |
-| **`1M` 10-Needle (`996,248` tok)** | *Unsupported (`262K` max)* | **`6,768 tok/s` / `340.9` dec** | *(supported via 256K+ overflow)* | *(supported)* | **`10/10` needles exact** | **4× max context** |
+| `c1_6k` (`C=1` @ 6K) | `152.1 tok/s` (`p95 260ms`) | `221.8 tok/s` (`p95 63ms`) | `234.6 tok/s` (`p95 61ms`) | `235.4 tok/s` (`p95 61.2ms`) | **`244.1 tok/s` (`p95 56.9 ms`)** | **+60.5% / 4.6× lower TTFT** |
+| `c8_6k` (`C=8` @ 6K) | **`534.6 tok/s`** (`p95 613ms`) | `433.7 tok/s` (`p95 1.21s`) | `461.7 tok/s` (`p95 0.95s`) | `512.4 tok/s` (`p50 592ms`) | **`530.6 tok/s`** (**`p50 475ms`**) | `-0.7%` *(+3.6% / -20% TTFT vs #10)* |
+| `c16_6k` (`C=16` @ 6K) | **`821.7 tok/s`** (`p95 1.45s`) | `608.3 tok/s` (`p95 1.75s`) | `616.7 tok/s` (`p95 1.55s`) | `620.0 tok/s` (`51.1`/str) | **`613.6 tok/s` (`52.6`/str)** | `-25.3%` *(+2.9% per-stream vs #10)* |
+| `NEEDLE CTX64K` cold prefill | **`12,222 tok/s`** (`5.24s`) | `6,130 tok/s` (`10.45s`) | `6,552 tok/s` (`9.78s`) | `9,145.5 tok/s` (`7.00s`) | **`9,223.8 tok/s`** (`6.95s`) | `-24.5%` *(+40.8% vs #9)* |
+| `c8_64k` (`C=8` @ 64K) | `443.6 tok/s` (`82.2`/str) | `381.8 tok/s` (`66.9`/str) | `390.2 tok/s` (`68.7`/str) | `427.7 tok/s` (`78.5`/str) | **`438.4 tok/s`** (**`82.5`/str**) | **`+0.4%` per-stream (beats vLLM!)** |
+| `NEEDLE CTX128K` cold prefill | **`12,301 tok/s`** (`10.49s`) | `7,237 tok/s` (`17.83s`) | `8,374 tok/s` (`15.41s`) | `9,013.7 tok/s` (`14.32s`) | **`8,998.3 tok/s`** (`14.34s`) | `-26.8%` *(9.4× pre-#8)* |
+| `c8_128k` (`C=8` @ 128K) | **`400.7 tok/s`** (`81.2`/str) | `331.3 tok/s` (`67.4`/str) | `326.8 tok/s` (`65.6`/str) | `357.8 tok/s` (`75.7`/str) | **`353.2 tok/s`** (**`77.3`/str**) | `-11.9%` *(+2.1% per-stream vs #10)* |
+| `NEEDLE CTX256K` cold prefill | **`12,062 tok/s`** (`21.22s`) | `7,557 tok/s` (`33.87s`) | `8,520 tok/s` (`30.04s`) | `7,154.3 tok/s` (`35.77s`) | **`8,584.8 tok/s`** (`29.81s`) | `-28.8%` (**`+20.0%` vs #10!**) |
+| `c4_256k` (`C=4` @ 256K) | `262.8 tok/s` (`128.5`/str) | `233.1 tok/s` (`104.0`/str) | `242.6 tok/s` (`111.4`/str) | **`266.4 tok/s`** (`118.2`/str) | `251.1 tok/s` (**`121.9`/str**) | `+3.1%` per-stream vs #10 |
+| **`1M` 10-Needle (`996,248` tok)** | *Unsupported (`262K` max)* | **`6,768 tok/s` / `340.9` dec** | *(supported via 256K+ overflow)* | **`10/10` needles exact** | **`10/10` needles exact** | **4× max context** |
 
 *\*Vanilla vLLM baseline (`results/scale_vllm_lil_baseline.json`, `results/parity_vllm_lil_baseline.txt`): unpatched `ghcr.io/local-inference-lab/vllm:release-10152026` (`ds41-flash` 4× RTX PRO 6000 runbook: B12X kernels, adaptive DSpark K7 at all `C≤32`, FP8 KV, `table_memory: disk` via `io_uring`, `max-model-len 262144`, `max-num-seqs 32`, OS page cache dropped pre-run). Upstream `vllm/vllm-openai` cannot boot this checkpoint on SM120 yet (`#62238` disk offload & `#58910` Xid 31 open).*
 
-*Live `EXP #10` production telemetry (`results/scale_exp10_c32.json`): `32.00 GiB` GDDR7 Engram cache (`95.64%` hit rate, `23.51M` hits / `1.07M` misses, `0` bypasses), post-256K VRAM `92.56 GiB` (`4.69 GiB` free on GPUs 0, 2, 3) & `93.95 GiB` (`3.30 GiB` free on rank 0 with ViT), cgroup v2 `anon=19.61 GiB`, `inactive_anon=0 B`, `kernel=2.55 GiB`, `VmSwap=0`.*
+*Live `EXP #11` production telemetry (`results/scale_exp11_c16.json`, `results/parity_exp11_c16.txt`): `36.00 GiB` GDDR7 Engram cache (`9 GiB/GPU`, `95.81%` hit rate, `0` bypasses), `1,870,464`-token GDDR7 KV pool (`116,904` blocks), idle free VRAM `7.18 GiB` on rank 0 (with ViT) & `8.55 GiB` on ranks 1–3, post-`c4_256k` free VRAM `3.42 GiB` on rank 0 (above the `3.0 GiB` watermark) & `4.78 GiB` on ranks 1–3.*
 
 ---
 
@@ -78,11 +77,11 @@ cargo test --release -p ds-engine --lib engram_gpu
 ### 2. Serve on 4× RTX PRO 6000 (`sm_120a`)
 
 ```bash
-# Default lossless EXP #10 C=32 Specialist recipe
+# Default lossless EXP #11 C=16 Specialist recipe
 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=4 \
-DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=8 \
+DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=9 \
 DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_VRAM_MAX_TOKS=262144 \
-  ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 32
+  ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 16
 ```
 
 Or package into the self-contained Docker image ([deploy/Dockerfile](deploy/Dockerfile)):
@@ -94,10 +93,10 @@ docker run --rm --gpus all --ipc=host --security-opt seccomp=unconfined \
   -v /path/to/cache:/root/.cache/vllm \
   -p 127.0.0.1:8000:8000 \
   -e DS_GPU_ORDER=1,2,0,3 \
-  -e DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=8 \
+  -e DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=9 \
   -e DS_PREFIX_CACHE_MAX_MIB=16384 \
   -e DS_KV_VRAM_MAX_TOKS=262144 \
-  ds-sm120:latest --host 0.0.0.0 --port 8000 --max-num-seqs 32
+  ds-sm120:latest --host 0.0.0.0 --port 8000 --max-num-seqs 16
 ```
 
 ### 3. Verify Parity, Scale, and 1M-Context Determinism

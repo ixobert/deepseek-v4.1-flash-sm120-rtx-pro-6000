@@ -1,0 +1,14 @@
+=== 1. STRICT PARITY & C=1 THROUGHPUT ===
+CASE factual        | OK       | in=  16 out=   3 | dt=0.059s |   50.9 tok/s
+CASE math           | OK       | in=  20 out=   2 | dt=0.043s |   46.2 tok/s
+CASE python         | OK       | in=  17 out= 256 | dt=0.839s |  305.2 tok/s
+CASE python_repeat  | OK       | in=  17 out= 256 | dt=0.814s |  314.4 tok/s
+CASE long_code      | OK       | in=  23 out= 512 | dt=1.831s |  279.6 tok/s
+DETERMINISM python == python_repeat: True (common_prefix=839/839 chars)
+
+=== 2. 4K-TOKEN PREFILL + NEEDLE TEST ===
+NEEDLE 4K | pass=True | in=4433 out=10 | dt=0.526s | prefill_tps=8431 | ans='ALPHA-7391-OMEGA'
+
+=== 3. CONCURRENCY SWEEP (C=4, C=8) ===
+C=4 | total_out=1024 | wall=1.899s | agg= 539.3 tok/s | per_stream=134.8 tok/s
+C=8 | total_out=2048 | wall=2.860s | agg= 716.1 tok/s | per_stream= 89.5 tok/s
