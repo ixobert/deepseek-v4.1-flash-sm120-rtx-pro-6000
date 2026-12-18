@@ -10,7 +10,7 @@ pub mod http;
 pub mod sse_fsm;
 
 use std::sync::Arc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ds_arena::ArenaPool;
 use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
@@ -106,8 +106,8 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
             let id = &p["/v1/models/".len()..];
             DispatchResult::Response(get_model(&state, id))
         }
-        ("POST", "/v1/responses") => create_response_route(state, req.body).await,
-        ("POST", "/v1/chat/completions") => chat::create_chat_completion_route(state, req.body).await,
+        ("POST", "/v1/responses") => create_response_route(&state, &req.body),
+        ("POST", "/v1/chat/completions") => chat::create_chat_completion_route(&state, &req.body),
         ("POST", "/v1/decisions" | "/v1/systemone" | "/v1/decisions/batch") => {
             d1_proxy::forward_decision_route(&req.path, req.body).await
         }
@@ -435,7 +435,25 @@ pub(crate) fn maybe_tap_request_trace(
         let mut cached_tokens = 0usize;
         let mut output_tokens = 0usize;
         let mut status: u16 = 200;
-        while let Ok(ev) = rx.recv_async().await {
+        loop {
+            let ev = match rx.try_recv() {
+                Ok(ev) => ev,
+                Err(flume::TryRecvError::Disconnected) => break,
+                Err(flume::TryRecvError::Empty) => {
+                    if tx.is_disconnected() {
+                        break;
+                    }
+                    let recv_fut = rx.recv_async();
+                    let tick_fut = monoio::time::sleep(Duration::from_millis(50));
+                    monoio::select! {
+                        res = recv_fut => match res {
+                            Ok(ev) => ev,
+                            Err(_) => break,
+                        },
+                        () = tick_fut => continue,
+                    }
+                }
+            };
             match &ev {
                 StreamEvent::PromptStats {
                     prompt_tokens: pt,
@@ -565,11 +583,11 @@ fn get_model(state: &AppState, id: &str) -> HttpResponse {
     )
 }
 
-async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchResult {
+fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
     let trace_body = ds_engine::trace_elapsed_ms()
-        .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
+        .map(|ms| (ms, String::from_utf8_lossy(body).into_owned()));
     // ARM64 NEON SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
-    let req: ResponsesRequest = match sonic_rs::from_slice(&body) {
+    let req: ResponsesRequest = match sonic_rs::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
             return DispatchResult::Response(error_response(
@@ -596,7 +614,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
     let created_at = unix_ts();
 
     let (rx, prompt_tokens_len, thinking_enabled) =
-        match prepare_generation(&state, &req, response_id.clone()) {
+        match prepare_generation(state, &req, response_id.clone()) {
             Ok(v) => v,
             Err(resp) => return DispatchResult::Response(resp),
         };
@@ -615,7 +633,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
             rx,
         })
     } else {
-        let jod = ResponsesSseJob {
+        let job = ResponsesSseJob {
             response_id,
             created_at,
             model,
@@ -626,7 +644,7 @@ async fn create_response_route(state: Arc<AppState>, body: Vec<u8>) -> DispatchR
             tokenizer: state.tokenizer.clone(),
             rx,
         };
-        DispatchResult::Response(collect_non_streaming_response(jod).await)
+        DispatchResult::CollectResponses(job)
     }
 }
 
@@ -845,7 +863,7 @@ impl NonStreamingPipe {
 }
 
 /// Collect a whole non-streaming response (`stream = false`) into one JSON body.
-async fn collect_non_streaming_response(job: ResponsesSseJob) -> HttpResponse {
+pub(crate) async fn collect_non_streaming_response(job: ResponsesSseJob) -> HttpResponse {
     let ResponsesSseJob {
         response_id,
         created_at,

@@ -11,6 +11,7 @@ ds-engine.workspace = true
 ds-frontend.workspace = true
 flume.workspace = true
 httparse.workspace = true
+libc.workspace = true
 monoio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

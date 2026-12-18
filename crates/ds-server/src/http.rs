@@ -867,10 +867,15 @@ Access-Control-Allow-Headers: *\r\n",
     clippy::exhaustive_enums,
     reason = "closed dispatch outcome set of the HTTP router; a new outcome needs a new handler in `handle_connection`"
 )]
-/// What one HTTP request dispatches to: a complete response or a streaming job.
+/// What one HTTP request dispatches to: a complete response, a non-streaming generation job,
+/// or a streaming SSE job.
 pub enum DispatchResult {
     /// Complete the request with a static response.
     Response(HttpResponse),
+    /// Collect a non-streaming `/v1/responses` job while monitoring the client socket for EOF/RST.
+    CollectResponses(crate::ResponsesSseJob),
+    /// Collect a non-streaming `/v1/chat/completions` job while monitoring the client socket for EOF/RST.
+    CollectChat(crate::chat::ChatSseJob),
     /// Stream `/v1/responses` SSE from the engine.
     StreamResponses(crate::ResponsesSseJob),
     /// Stream `/v1/chat/completions` SSE from the engine.
@@ -881,9 +886,135 @@ impl Debug for DispatchResult {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Response(_) => "DispatchResult::Response",
+            Self::CollectResponses(_) => "DispatchResult::CollectResponses",
+            Self::CollectChat(_) => "DispatchResult::CollectChat",
             Self::StreamResponses(_) => "DispatchResult::StreamResponses",
             Self::StreamChat(_) => "DispatchResult::StreamChat",
         })
+    }
+}
+
+/// Polling interval used only when unread pipelined HTTP/1.1 bytes are already sitting in the
+/// kernel receive buffer (where `readable(false)` would otherwise wake immediately).
+const PIPELINED_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerState {
+    /// Peer closed the socket (`FIN` / EOF) or hit a socket error (`RST`, `EPIPE`, ...).
+    Disconnected,
+    /// No unread bytes and no disconnect yet.
+    Empty,
+    /// Unread pipelined bytes are waiting in the kernel receive buffer.
+    DataReady,
+}
+
+#[cfg(target_os = "linux")]
+const fn peer_disconnect_poll_mask() -> libc::c_short {
+    libc::POLLRDHUP | libc::POLLERR | libc::POLLHUP
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+const fn peer_disconnect_poll_mask() -> libc::c_short {
+    libc::POLLERR | libc::POLLHUP
+}
+
+/// Non-blocking check for peer half-close (`POLLRDHUP`) or socket error/hangup (`POLLERR`/`POLLHUP`).
+#[cfg(unix)]
+fn is_peer_half_closed_or_err(fd: std::os::fd::RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: peer_disconnect_poll_mask(),
+        revents: 0,
+    };
+    // SAFETY: `pfd` is a valid stack-allocated `libc::pollfd` for a single non-blocking (`timeout = 0`)
+    // `poll(2)` call on an open socket descriptor owned by `TcpStream`.
+    let rc = unsafe { libc::poll(&raw mut pfd, 1, 0) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        return err.raw_os_error() != Some(libc::EINTR);
+    }
+    rc > 0 && (pfd.revents & (peer_disconnect_poll_mask() | libc::POLLNVAL)) != 0
+}
+
+/// Peek at the TCP socket without consuming any bytes (`MSG_PEEK | MSG_DONTWAIT`), so HTTP/1.1
+/// keep-alive / pipelined requests are never truncated while still detecting `CLOSE_WAIT` (`FIN`)
+/// and `RST` immediately.
+#[cfg(unix)]
+fn peek_peer_state(stream: &TcpStream) -> PeerState {
+    use std::os::fd::AsRawFd as _;
+
+    let fd = stream.as_raw_fd();
+    let mut byte = 0u8;
+    // SAFETY: `fd` is an open socket owned by `stream`; `byte` is a 1-byte stack buffer valid for
+    // writing; `MSG_PEEK | MSG_DONTWAIT` never blocks and leaves all kernel receive bytes intact.
+    let n = unsafe {
+        libc::recv(
+            fd,
+            (&raw mut byte).cast::<libc::c_void>(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n == 0 {
+        return PeerState::Disconnected;
+    }
+    if n > 0 {
+        return if is_peer_half_closed_or_err(fd) {
+            PeerState::Disconnected
+        } else {
+            PeerState::DataReady
+        };
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::EAGAIN | libc::EINTR) => PeerState::Empty,
+        _ if err.kind() == std::io::ErrorKind::WouldBlock => PeerState::Empty,
+        _ => PeerState::Disconnected,
+    }
+}
+
+/// Wait until the peer disconnects (`FIN` / `CLOSE_WAIT` or `RST` / socket error), without
+/// consuming any bytes from the socket.
+///
+/// Uses a single `io_uring` `PollAdd` (`stream.readable(false)`) for the entire non-streaming
+/// generation — zero per-token overhead and zero allocations.
+#[cfg(unix)]
+async fn wait_for_peer_disconnect(stream: &TcpStream) {
+    loop {
+        match peek_peer_state(stream) {
+            PeerState::Disconnected => return,
+            PeerState::Empty => {
+                if stream.readable(false).await.is_err() {
+                    return;
+                }
+            }
+            PeerState::DataReady => {
+                // Pipelined bytes are sitting in the kernel buffer, so `readable(false)` would
+                // wake immediately; check `POLLRDHUP | POLLERR | POLLHUP` on a calm timer without
+                // disturbing those bytes.
+                monoio::time::sleep(PIPELINED_DISCONNECT_POLL_INTERVAL).await;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+async fn wait_for_peer_disconnect(_stream: &TcpStream) {
+    std::future::pending::<()>().await;
+}
+
+/// Race a non-streaming generation future against client TCP disconnect (`FIN`/`RST`).
+///
+/// If the peer disconnects before the response is ready, `collect_fut` is dropped immediately
+/// (dropping its engine `flume::Receiver` so the scheduler aborts the slot on the next step).
+async fn collect_or_abort_on_disconnect<F>(stream: &TcpStream, collect_fut: F) -> Option<HttpResponse>
+where
+    F: std::future::Future<Output = HttpResponse>,
+{
+    let disconnect_fut = wait_for_peer_disconnect(stream);
+    monoio::select! {
+        resp = collect_fut => Some(resp),
+        () = disconnect_fut => None,
     }
 }
 
@@ -942,14 +1073,37 @@ async fn handle_connection(
             KeepAlive::Close
         };
 
-        match crate::dispatch_request(Arc::clone(&state), req).await {
-            DispatchResult::Response(resp) => {
-                state.engine.metrics().record_http(&metric_handler, resp.status);
-                if !write_http_response(&mut stream, &mut wire_buf, &resp, keep_alive).await
-                    || matches!(keep_alive, KeepAlive::Close)
-                {
+        let resp = match crate::dispatch_request(Arc::clone(&state), req).await {
+            DispatchResult::Response(resp) => resp,
+            DispatchResult::CollectResponses(job) => {
+                let Some(resp) = collect_or_abort_on_disconnect(
+                    &stream,
+                    crate::collect_non_streaming_response(job),
+                )
+                .await
+                else {
+                    tracing::debug!(
+                        path = %metric_handler,
+                        "client disconnected during non-streaming response; aborted engine job"
+                    );
                     return;
-                }
+                };
+                resp
+            }
+            DispatchResult::CollectChat(job) => {
+                let Some(resp) = collect_or_abort_on_disconnect(
+                    &stream,
+                    crate::chat::collect_non_streaming_chat_completion(job),
+                )
+                .await
+                else {
+                    tracing::debug!(
+                        path = %metric_handler,
+                        "client disconnected during non-streaming chat completion; aborted engine job"
+                    );
+                    return;
+                };
+                resp
             }
             DispatchResult::StreamResponses(job) => {
                 state.engine.metrics().record_http(&metric_handler, 200);
@@ -965,6 +1119,170 @@ async fn handle_connection(
                 }
                 return;
             }
+        };
+        state.engine.metrics().record_http(&metric_handler, resp.status);
+        if !write_http_response(&mut stream, &mut wire_buf, &resp, keep_alive).await
+            || matches!(keep_alive, KeepAlive::Close)
+        {
+            return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    #[test]
+    fn non_streaming_aborts_promptly_on_peer_close_wait() {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (abort_tx, abort_rx) = std_mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .expect("build monoio runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("monoio bind");
+                let addr = listener.local_addr().expect("local addr");
+                addr_tx.send(addr).expect("signal bound addr");
+                let (stream, _) = listener.accept().await.expect("accept client");
+                let (tx, rx) = flume::unbounded::<u32>();
+                let res = collect_or_abort_on_disconnect(&stream, async move {
+                    let _ = rx.recv_async().await;
+                    HttpResponse::text(200, "text/plain", b"done".to_vec())
+                })
+                .await;
+                abort_tx
+                    .send((res.is_none(), tx.is_disconnected()))
+                    .expect("send result");
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server bound addr");
+        let client = std::net::TcpStream::connect(addr).expect("connect client");
+        thread::sleep(Duration::from_millis(40));
+        // Close client socket (FIN -> server enters CLOSE_WAIT); server must drop `rx` promptly.
+        drop(client);
+
+        let (aborted, rx_dropped) = abort_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("server should abort promptly on peer FIN");
+        assert!(aborted, "collect_or_abort_on_disconnect must return None on FIN");
+        assert!(rx_dropped, "engine flume::Receiver must be dropped on disconnect");
+        server.join().expect("server thread join");
+    }
+
+    #[test]
+    fn non_streaming_preserves_pipelined_bytes_without_false_disconnect() {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (gate_tx, gate_rx) = flume::unbounded::<()>();
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let expected = b"PIPELINED-NEXT-REQ";
+
+        let server = thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .expect("build monoio runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("monoio bind");
+                let addr = listener.local_addr().expect("local addr");
+                addr_tx.send(addr).expect("signal bound addr");
+                let (mut stream, _) = listener.accept().await.expect("accept client");
+
+                // Wait until the client has written pipelined bytes so `PeerState::DataReady` is
+                // guaranteed to be exercised during `collect_or_abort_on_disconnect`.
+                let _ = gate_rx.recv_async().await;
+                let res = collect_or_abort_on_disconnect(&stream, async {
+                    monoio::time::sleep(Duration::from_millis(80)).await;
+                    HttpResponse::text(200, "text/plain", b"ok".to_vec())
+                })
+                .await;
+                let got_ok = res.is_some();
+
+                // Read all pipelined bytes back — zero bytes must have been consumed by the watcher.
+                let mut pipelined = Vec::with_capacity(expected.len());
+                while pipelined.len() < expected.len() {
+                    let need = expected.len() - pipelined.len();
+                    let (n, buf) = stream.read(vec![0u8; need]).await;
+                    let k = n.expect("read pipelined bytes");
+                    assert!(k > 0, "unexpected EOF while reading pipelined bytes");
+                    pipelined.extend_from_slice(&buf[..k]);
+                }
+                done_tx.send((got_ok, pipelined)).expect("send result");
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server bound addr");
+        let mut client = std::net::TcpStream::connect(addr).expect("connect client");
+        client.write_all(expected).expect("write pipelined bytes");
+        client.flush().expect("flush");
+        gate_tx.send(()).expect("release server into watcher");
+
+        let (got_ok, pipelined) = done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server should finish without false disconnect");
+        assert!(got_ok, "pipelined bytes must not trigger false disconnect");
+        assert_eq!(
+            pipelined, expected,
+            "disconnect watcher must not consume pipelined socket bytes"
+        );
+        drop(client);
+        server.join().expect("server thread join");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn non_streaming_aborts_when_peer_closes_after_pipelined_bytes() {
+        let (addr_tx, addr_rx) = std_mpsc::channel();
+        let (abort_tx, abort_rx) = std_mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .expect("build monoio runtime");
+            rt.block_on(async move {
+                let listener = TcpListener::bind("127.0.0.1:0").expect("monoio bind");
+                let addr = listener.local_addr().expect("local addr");
+                addr_tx.send(addr).expect("signal bound addr");
+                let (stream, _) = listener.accept().await.expect("accept client");
+                let (tx, rx) = flume::unbounded::<u32>();
+                let res = collect_or_abort_on_disconnect(&stream, async move {
+                    let _ = rx.recv_async().await;
+                    HttpResponse::text(200, "text/plain", b"done".to_vec())
+                })
+                .await;
+                abort_tx
+                    .send((res.is_none(), tx.is_disconnected()))
+                    .expect("send result");
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("server bound addr");
+        let mut client = std::net::TcpStream::connect(addr).expect("connect client");
+        client
+            .write_all(b"TRAILING-BYTES")
+            .expect("write trailing bytes");
+        client.flush().expect("flush");
+        thread::sleep(Duration::from_millis(30));
+        // On Linux, `POLLRDHUP` detects peer FIN even while unread bytes sit in the recv buffer.
+        drop(client);
+
+        let (aborted, rx_dropped) = abort_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("server should abort via POLLRDHUP even with unread bytes");
+        assert!(aborted, "must detect FIN even after pipelined bytes");
+        assert!(rx_dropped, "engine flume::Receiver must be dropped");
+        server.join().expect("server thread join");
     }
 }

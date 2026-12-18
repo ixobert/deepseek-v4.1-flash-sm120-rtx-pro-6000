@@ -3,7 +3,6 @@
 //! natively on Monoio `io_uring` without Tokio or Axum.
 
 use std::fmt::{self, Debug};
-use std::sync::Arc;
 
 use ds_engine::StreamEvent;
 use ds_frontend::{
@@ -131,13 +130,10 @@ impl Debug for ChatSseJob {
             .finish_non_exhaustive()
     }
 }
-pub(crate) async fn create_chat_completion_route(
-    state: Arc<AppState>,
-    body: Vec<u8>,
-) -> DispatchResult {
+pub(crate) fn create_chat_completion_route(state: &AppState, body: &[u8]) -> DispatchResult {
     let trace_body = ds_engine::trace_elapsed_ms()
-        .map(|ms| (ms, String::from_utf8_lossy(&body).into_owned()));
-    let chat_req: ChatCompletionRequest = match sonic_rs::from_slice(&body) {
+        .map(|ms| (ms, String::from_utf8_lossy(body).into_owned()));
+    let chat_req: ChatCompletionRequest = match sonic_rs::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
             return DispatchResult::Response(error_response(
@@ -182,7 +178,7 @@ pub(crate) async fn create_chat_completion_route(
     let created = unix_ts();
 
     let (rx, prompt_tokens_len, thinking_enabled) =
-        match prepare_generation(&state, &resp_req, completion_id.clone()) {
+        match prepare_generation(state, &resp_req, completion_id.clone()) {
             Ok(v) => v,
             Err(resp) => return DispatchResult::Response(resp),
         };
@@ -201,20 +197,17 @@ pub(crate) async fn create_chat_completion_route(
             rx,
         })
     } else {
-        DispatchResult::Response(
-            collect_non_streaming_chat_completion(ChatSseJob {
-                completion_id,
-                created,
-                model,
-                fallback_prompt_tokens: prompt_tokens_len,
-                include_usage,
-                thinking_enabled,
-                stop_sequences,
-                tokenizer: state.tokenizer.clone(),
-                    rx,
-            })
-            .await,
-        )
+        DispatchResult::CollectChat(ChatSseJob {
+            completion_id,
+            created,
+            model,
+            fallback_prompt_tokens: prompt_tokens_len,
+            include_usage,
+            thinking_enabled,
+            stop_sequences,
+            tokenizer: state.tokenizer.clone(),
+            rx,
+        })
     }
 }
 
@@ -377,7 +370,7 @@ impl ChatPipe {
 }
 
 /// Collect a whole non-streaming chat completion (`stream = false`) into one JSON body.
-async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> HttpResponse {
+pub(crate) async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> HttpResponse {
     let ChatSseJob {
         completion_id,
         created,
