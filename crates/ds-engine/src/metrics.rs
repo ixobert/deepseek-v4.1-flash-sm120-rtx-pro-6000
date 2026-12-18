@@ -260,15 +260,37 @@ impl AtomicHistogram {
     }
 
     fn render(&self, out: &mut String, name: &str, help: &str, labels: &str) {
+        self.render_inner(out, name, help, labels, false);
+    }
+
+    fn render_float_bounds(&self, out: &mut String, name: &str, help: &str, labels: &str) {
+        self.render_inner(out, name, help, labels, true);
+    }
+
+    fn render_inner(
+        &self,
+        out: &mut String,
+        name: &str,
+        help: &str,
+        labels: &str,
+        force_decimal: bool,
+    ) {
         let _ = writeln!(out, "# HELP {name} {help}");
         let _ = writeln!(out, "# TYPE {name} histogram");
         let mut cumulative = 0u64;
         for (bound, counter) in self.bounds.iter().zip(self.buckets.iter()) {
             cumulative += counter.load(Ordering::Relaxed);
-            let _ = writeln!(
-                out,
-                "{name}_bucket{{{labels},le=\"{bound}\"}} {cumulative}"
-            );
+            if force_decimal && bound.fract() == 0.0 {
+                let _ = writeln!(
+                    out,
+                    "{name}_bucket{{{labels},le=\"{bound:.1}\"}} {cumulative}"
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "{name}_bucket{{{labels},le=\"{bound}\"}} {cumulative}"
+                );
+            }
         }
         let total_count = self.count.load(Ordering::Relaxed);
         let total_sum = wide_f64(self.sum_scaled.load(Ordering::Relaxed)) / self.scale;
@@ -287,6 +309,8 @@ pub struct RequestCompletion<'a> {
     pub cached_tokens: usize,
     /// Tokens the verifier emitted.
     pub output_tokens: usize,
+    /// Requested `max_tokens` cap for the request (for `vllm:request_params_max_tokens`).
+    pub max_output_tokens: usize,
     /// Why decode stopped (`stop`, `length`, ...).
     pub finish_reason: &'a str,
     /// Seconds the job spent queued before admission.
@@ -388,6 +412,8 @@ pub struct EngineMetrics {
     pub request_prompt_tokens: AtomicHistogram,
     /// Generated-token counts per request.
     pub request_generation_tokens: AtomicHistogram,
+    /// Requested `max_tokens` cap per finished request (`vllm:request_params_max_tokens`).
+    pub request_params_max_tokens: AtomicHistogram,
 
     // HTTP route counters (responses, chat_completions, models, health, metrics)
     /// `/v1/responses` calls answered with a 2xx status.
@@ -481,6 +507,7 @@ impl EngineMetrics {
             decode_time_seconds: AtomicHistogram::new(REQUEST_LATENCY_BUCKETS, 1_000_000.0),
             request_prompt_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS, 1.0),
             request_generation_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS, 1.0),
+            request_params_max_tokens: AtomicHistogram::new(TOKEN_COUNT_BUCKETS, 1.0),
             http_responses_2xx: AtomicU64::new(0),
             http_responses_4xx: AtomicU64::new(0),
             http_responses_5xx: AtomicU64::new(0),
@@ -712,6 +739,7 @@ impl EngineMetrics {
             prompt_tokens,
             cached_tokens,
             output_tokens,
+            max_output_tokens,
             finish_reason,
             queue_secs,
             prefill_secs,
@@ -771,6 +799,8 @@ impl EngineMetrics {
         self.tpot_seconds.observe(tpot);
         self.request_prompt_tokens.observe(size_f64(prompt_tokens));
         self.request_generation_tokens.observe(size_f64(output_tokens));
+        self.request_params_max_tokens
+            .observe(size_f64(max_output_tokens));
     }
 
     /// Render all metrics in Prometheus text exposition format (0.0.4), matching vLLM V1 names.
@@ -1152,7 +1182,12 @@ impl EngineMetrics {
             "Number of generation tokens processed per request.",
             labels,
         );
-
+        self.request_params_max_tokens.render_float_bounds(
+            out,
+            "vllm:request_params_max_tokens",
+            "Histogram of the max_tokens request parameter.",
+            labels,
+        );
     }
 
     /// Renderers the "HTTP counters" group into `out`.
@@ -1415,4 +1450,57 @@ pub fn read_numa_node_memfree_bytes(node: usize) -> Option<u64> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EngineMetrics, RequestCompletion};
+
+    #[test]
+    fn renders_request_params_max_tokens_with_decimal_le_bounds() {
+        let m = EngineMetrics::new();
+        m.record_request_finished(&RequestCompletion {
+            prompt_tokens: 32,
+            cached_tokens: 0,
+            output_tokens: 16,
+            max_output_tokens: 16,
+            finish_reason: "length",
+            queue_secs: 0.001,
+            prefill_secs: 0.01,
+            ttft_secs: 0.011,
+            decode_secs: 0.05,
+            e2e_secs: 0.061,
+            dspark_steps: 0,
+            dspark_draft_tokens: 0,
+            dspark_accepted: 0,
+        });
+        m.record_request_finished(&RequestCompletion {
+            prompt_tokens: 100,
+            cached_tokens: 50,
+            output_tokens: 200,
+            max_output_tokens: 8192,
+            finish_reason: "stop",
+            queue_secs: 0.001,
+            prefill_secs: 0.01,
+            ttft_secs: 0.011,
+            decode_secs: 0.5,
+            e2e_secs: 0.511,
+            dspark_steps: 0,
+            dspark_draft_tokens: 0,
+            dspark_accepted: 0,
+        });
+        let prom = m.render_prometheus("deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        assert!(
+            prom.contains("vllm:request_params_max_tokens_bucket{engine=\"0\",model_name=\"deepseek-ai/DeepSeek-V4.1-Flash-1214\",le=\"20.0\"} 1\n"),
+            "expected probe bucket le=\"20.0\" to equal 1:\n{prom}"
+        );
+        assert!(
+            prom.contains("vllm:request_params_max_tokens_count{engine=\"0\",model_name=\"deepseek-ai/DeepSeek-V4.1-Flash-1214\"} 2\n"),
+            "expected count 2"
+        );
+        assert!(
+            prom.contains("vllm:request_params_max_tokens_sum{engine=\"0\",model_name=\"deepseek-ai/DeepSeek-V4.1-Flash-1214\"} 8208.000000\n"),
+            "expected sum 8208.0"
+        );
+    }
 }

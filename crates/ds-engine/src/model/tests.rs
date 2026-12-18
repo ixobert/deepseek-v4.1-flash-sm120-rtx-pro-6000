@@ -591,24 +591,32 @@
             dspark_batch_k_drafts, slot_kv_vram_max_toks,
         };
 
-        // Exact C=32 schedule (keeps C=2..4 on B<=16 megakernel path, C=5..10 on B<=32 bf_stream,
-        // and C=11..32 on plain decode).
+        // Exact C=16/C=32 schedule (keeps C=2..4 on B<=16 megakernel path, C=5..16 on B<=32 bf_stream
+        // with k=1 for C=11..16 so 100% of C=1..16 runs inside batched DSpark).
         assert_eq!(dspark_batch_k_drafts(0, 32), None, "nb=0 must disable batch DSpark");
         assert_eq!(dspark_batch_k_drafts(1, 32), None, "nb=1 uses single-stream DSpark");
-        assert_eq!(dspark_batch_k_drafts(2, 32), Some(5), "nb=2 at C=32 must use k=5 (verify=12)");
-        assert_eq!(dspark_batch_k_drafts(3, 32), Some(4), "nb=3 at C=32 must use k=4 (verify=15)");
-        assert_eq!(dspark_batch_k_drafts(4, 32), Some(3), "nb=4 at C=32 must use k=3 (verify=16)");
-        assert_eq!(dspark_batch_k_drafts(5, 32), Some(5), "nb=5 at C=32 must use k=5 (verify=30)");
-        assert_eq!(dspark_batch_k_drafts(6, 32), Some(4), "nb=6 at C=32 must use k=4 (verify=30)");
-        assert_eq!(dspark_batch_k_drafts(7, 32), Some(3), "nb=7 at C=32 must use k=3 (verify=28)");
-        assert_eq!(dspark_batch_k_drafts(8, 32), Some(3), "nb=8 at C=32 must use k=3 (verify=32)");
-        assert_eq!(dspark_batch_k_drafts(9, 32), Some(2), "nb=9 at C=32 must use k=2 (verify=27)");
-        assert_eq!(dspark_batch_k_drafts(10, 32), Some(2), "nb=10 at C=32 must use k=2 (verify=30)");
-        for nb in 11..=32 {
+        assert_eq!(dspark_batch_k_drafts(2, 32), Some(5), "nb=2 at verify=32 must use k=5 (verify=12)");
+        assert_eq!(dspark_batch_k_drafts(3, 32), Some(4), "nb=3 at verify=32 must use k=4 (verify=15)");
+        assert_eq!(dspark_batch_k_drafts(4, 32), Some(3), "nb=4 at verify=32 must use k=3 (verify=16)");
+        assert_eq!(dspark_batch_k_drafts(5, 32), Some(5), "nb=5 at verify=32 must use k=5 (verify=30)");
+        assert_eq!(dspark_batch_k_drafts(6, 32), Some(4), "nb=6 at verify=32 must use k=4 (verify=30)");
+        assert_eq!(dspark_batch_k_drafts(7, 32), Some(3), "nb=7 at verify=32 must use k=3 (verify=28)");
+        assert_eq!(dspark_batch_k_drafts(8, 32), Some(3), "nb=8 at verify=32 must use k=3 (verify=32)");
+        assert_eq!(dspark_batch_k_drafts(9, 32), Some(2), "nb=9 at verify=32 must use k=2 (verify=27)");
+        assert_eq!(dspark_batch_k_drafts(10, 32), Some(2), "nb=10 at verify=32 must use k=2 (verify=30)");
+        for nb in 11..=16 {
+            assert_eq!(
+                dspark_batch_k_drafts(nb, 32),
+                Some(1),
+                "nb={nb} at verify=32 must use k=1 (verify={})",
+                nb * 2
+            );
+        }
+        for nb in 17..=32 {
             assert_eq!(
                 dspark_batch_k_drafts(nb, 32),
                 None,
-                "nb={nb} at C=32 must use plain decode"
+                "nb={nb} at verify=32 must use plain decode"
             );
         }
 

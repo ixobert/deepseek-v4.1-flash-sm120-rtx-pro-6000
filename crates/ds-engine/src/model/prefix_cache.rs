@@ -1189,6 +1189,9 @@ impl Gb300ModelRunner {
                 (5, 5),
                 (6, 4),
                 (5, 2),
+                (6, 1),
+                (5, 1),
+                (4, 1),
             ] {
                 if nb <= max_ds {
                     self.idle_warmup_queue
@@ -1360,6 +1363,9 @@ impl Gb300ModelRunner {
         self.scratch.d_layer_uva_miss.as_mut_slice().fill(-1);
         self.scratch.d_layer_used_mask.as_mut_slice().fill(0);
         res?;
+        if self.idle_warmup_queue.is_empty() {
+            self.recompute_kv_vram_capacity_blocks();
+        }
         Ok(true)
     }
 

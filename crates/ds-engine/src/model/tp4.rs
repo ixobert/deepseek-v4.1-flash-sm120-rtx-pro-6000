@@ -173,6 +173,7 @@ impl TpFollowers {
         store: Arc<SafetensorsStore>,
         shared_embed: Arc<UvaPinnedBuf<u16>>,
         max_batch: usize,
+        max_active_slots: usize,
     ) -> Result<TpFollowersPending> {
         ensure!(world_size > 1, "TpFollowers requires world_size > 1");
         let n_followers = world_size - 1;
@@ -201,6 +202,7 @@ impl TpFollowers {
                         None,
                         Some(emb),
                         max_batch,
+                        max_active_slots,
                         tp,
                         true,
                         &mut |_| {},

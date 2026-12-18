@@ -2172,6 +2172,10 @@ pub struct Gb300ModelRunner {
     pub loaded_uva_experts: usize,
     /// Physical GDDR7 KV cache pool capacity expressed in `KV_BLOCK_TOKENS` (16-token) blocks.
     pub kv_vram_capacity_blocks: usize,
+    /// Number of active KV slots admitted by the scheduler (`<= scratch.max_batch`).
+    /// When `--max-num-seqs 16` is paired with 32-token DSpark verify scratch (`max_batch = 32`),
+    /// only slots `0..max_active_slots` are prefaulted in GDDR7 and counted toward KV capacity.
+    pub max_active_slots: usize,
 }
 
 const HOT_EXPERT_CACHE_MAGIC: &[u8; 8] = b"DSHOTEX1";
@@ -2188,17 +2192,36 @@ const HOT_KV_SLOTS: usize = 12;
 /// (`~3.3 GiB` free on rank 0, zero `+1.2s` UVM page re-faults on `c4_256k`), while immediately
 /// discarding idle UVM KV tails if sustained pressure ever pushes free GDDR7 below `3.0 GiB`.
 const UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES: usize = 3 * 1024 * 1024 * 1024;
-/// Maximum concurrent decode streams supported by batched DSpark (`B = 2..=10`).
-pub const DSPARK_BATCH_MAX_STREAMS: usize = 10;
+/// Maximum concurrent decode streams supported by batched DSpark (`B = 2..=16`).
+pub const DSPARK_BATCH_MAX_STREAMS: usize = 16;
 /// Maximum total stashed draft logit rows across one batched DSpark step (`5 * 5 = 25`).
 pub const DSPARK_BATCH_MAX_DRAFT_LOGITS: usize = 25;
+
+/// Default runtime cap on batched DSpark streams (`B = 2..=10`). Empirically on 4x RTX PRO 6000
+/// (`c16_6k`), plain `B = 11..16` on the fused `B <= 16` megakernel (`613.6` agg / `52.6` stream)
+/// beats `k = 1` DSpark (`607.2` / `48.4`, which pays 3 sequential draft chunks = 7.3 ms).
+/// Override with `DS_DSPARK_BATCH_MAX_STREAMS=16` to opt into `k = 1` for `B = 11..16`.
+pub const DEFAULT_DSPARK_BATCH_MAX_STREAMS: usize = 10;
+
+/// Runtime cap on batched DSpark streams (`DS_DSPARK_BATCH_MAX_STREAMS`, default `10`,
+/// clamped to `1..=DSPARK_BATCH_MAX_STREAMS`) for lossless A/B benchmarking.
+#[inline]
+#[must_use]
+pub fn configured_dspark_batch_max_streams() -> usize {
+    std::env::var("DS_DSPARK_BATCH_MAX_STREAMS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(DEFAULT_DSPARK_BATCH_MAX_STREAMS, |v| {
+            v.clamp(1, DSPARK_BATCH_MAX_STREAMS)
+        })
+}
 
 /// Optimal lossless draft depth `k_drafts` for batched DSpark across `nb` concurrent decode
 /// streams given `max_batch`, tuned around the `B <= 16` router+sinkhorn megakernel cliff and
 /// `B <= 32` zero-atomic `bf_stream` MoE path:
 /// - At `max_batch >= 32`: `2 -> 5` (`B=12`), `3 -> 4` (`B=15`), `4 -> 3` (`B=16`),
 ///   `5 -> 5` (`B=30`), `6 -> 4` (`B=30`), `7..=8 -> 3` (`B=28..32`), `9..=10 -> 2` (`B=27..30`),
-///   `>= 11 -> None` (plain `B=11..32` decode beats `k=1` DSpark on throughput and TTFT).
+///   `11..=16 -> 1` (`B=22..32`, keeping 100% of `C = 1..16` inside batched DSpark).
 /// - At `16 <= max_batch < 32` (`total_toks <= 16`):
 ///   `2 -> 5`, `3 -> 4`, `4 -> 3`, `5 -> 2`, `6 -> 1`.
 #[inline]
@@ -2215,7 +2238,8 @@ pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize>
             5 => Some(5),
             6 => Some(4),
             7..=8 => Some(3),
-            9..=DSPARK_BATCH_MAX_STREAMS => Some(2),
+            9..=10 => Some(2),
+            11..=DSPARK_BATCH_MAX_STREAMS => Some(1),
             _ => None,
         }
     } else if max_batch >= 16 {
@@ -3528,6 +3552,7 @@ impl Gb300ModelRunner {
             loaded_uva_experts: uva_exp,
             kv_vram_capacity_blocks: max_batch.max(1)
                 * (GB300_ACTUAL_MAX_CONTEXT_TOKENS / crate::kv_cache::KV_BLOCK_TOKENS),
+            max_active_slots: max_batch.max(1),
         })
     }
 
@@ -3537,22 +3562,30 @@ impl Gb300ModelRunner {
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn load_full(store: &SafetensorsStore, max_batch: usize) -> Result<Self> {
-        Self::load_full_inner(store, None, None, max_batch, &mut |_| {})
+        Self::load_full_inner(store, None, None, max_batch, max_batch, &mut |_| {})
     }
 
     /// Load the full 40-layer model WITH Engram Grace-CPU tables + live startup phase callbacks.
+    ///
+    /// `max_batch` sizes the decode/verify scratch token budget (e.g. `32` for batched DSpark),
+    /// while `max_active_slots` (`1..=max_batch`) bounds the concurrent KV slots prefaulted in GDDR7.
     /// # Errors
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn load_full_with_engram<F: FnMut(&str)>(
-        store: &Arc<SafetensorsStore>,        engram_hasher: Option<Arc<EngramHasher>>,
+        store: &Arc<SafetensorsStore>,
+        engram_hasher: Option<Arc<EngramHasher>>,
         max_batch: usize,
+        max_active_slots: usize,
         mut on_phase: F,
     ) -> Result<Self> {
-        let store_ref: &SafetensorsStore = store;        Self::load_full_inner(
+        let store_ref: &SafetensorsStore = store;
+        Self::load_full_inner(
             store_ref,
-            Some(Arc::clone(store)),            engram_hasher,
+            Some(Arc::clone(store)),
+            engram_hasher,
             max_batch,
+            max_active_slots,
             &mut on_phase,
         )
     }
@@ -3566,8 +3599,10 @@ impl Gb300ModelRunner {
         owned_store: Option<Arc<SafetensorsStore>>,
         engram_hasher: Option<Arc<EngramHasher>>,
         max_batch: usize,
+        max_active_slots: usize,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        let active_slots = max_active_slots.clamp(1, max_batch.max(1));
         tune_glibc_allocator_once();
         let mut dev_count = 0i32;
         // SAFETY: stack out-pointer written by `cudaGetDeviceCount`.
@@ -3598,6 +3633,7 @@ impl Gb300ModelRunner {
                 Arc::clone(&store_arc),
                 Arc::clone(&shared_embed),
                 max_batch,
+                active_slots,
             )?;
             let mut rank0 = Self::load_full_rank_shard(
                 &store_arc,
@@ -3605,6 +3641,7 @@ impl Gb300ModelRunner {
                 engram_hasher,
                 Some(shared_embed),
                 max_batch,
+                active_slots,
                 TpConfig {
                     rank: 0,
                     world_size,
@@ -3628,6 +3665,7 @@ impl Gb300ModelRunner {
             engram_hasher,
             None,
             max_batch,
+            active_slots,
             TpConfig::single(0),
             false,
             on_phase,
@@ -3651,10 +3689,12 @@ impl Gb300ModelRunner {
         engram_hasher: Option<Arc<EngramHasher>>,
         shared_embed: Option<Arc<UvaPinnedBuf<u16>>>,
         max_batch: usize,
+        max_active_slots: usize,
         tp: TpConfig,
         engram_external_feeder: bool,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
+        let active_slots = max_active_slots.clamp(1, max_batch.max(1));
         let t0 = Instant::now();
         on_phase("Initializing SM120 Blackwell GPU");
         let device = Gb300Device::init_device(tp.device_id)?;
@@ -3860,7 +3900,7 @@ impl Gb300ModelRunner {
                         scratch.compress_kv[src].as_mut_ptr(),
                         clen * ds41::HEAD_DIM,
                         pf_comp * ds41::HEAD_DIM,
-                        count_i32(max_batch),
+                        count_i32(active_slots),
                         stream.raw(),
                     )
                 },
@@ -3873,18 +3913,18 @@ impl Gb300ModelRunner {
                         scratch.index_k[src].as_mut_ptr(),
                         clen * ds41::INDEX_HEAD_DIM,
                         pf_comp * ds41::INDEX_HEAD_DIM,
-                        count_i32(max_batch),
+                        count_i32(active_slots),
                         stream.raw(),
                     )
                 },
                 "gpu_prefault_index_k",
             )?;
         }
-        // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every slot to host RAM using
-        // a tiered per-slot GDDR7 budget matching min-index slot allocation:
+        // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every active slot to host RAM
+        // (and the entire range `[0 .. max_seq_len)` for unused verify-only slots `active_slots..max_batch`):
         // - Slots 0..4   (hot C=1..4 + 256K/1M):  full `kv_vram_max_toks` (default 262,144)
         // - Slots 4..8   (hot C=5..8 + 128K):     capped at 131,072 in GDDR7
-        // - Slots 8..32  (warm C=9..32):          capped at 32,768 in GDDR7 (~7.03 GiB worst-case @ C=32)
+        // - Slots 8..32  (warm C=9..32):          capped at 32,768 in GDDR7 (~5.47 GiB worst-case @ C=16)
         // - Slots 32..   (overflow C=33..64):     capped at 16,384 in GDDR7
         // Combined with watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
         // hot long-context turns resident without UVM page re-faults while bounding GDDR7 pressure.
@@ -3893,8 +3933,12 @@ impl Gb300ModelRunner {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
             for slot in 0..max_batch {
-                let slot_max = slot_kv_vram_max_toks(slot, kv_vram_max_toks);
-                let ov_comp = (slot_max / ratio).min(clen);
+                let ov_comp = if slot < active_slots {
+                    let slot_max = slot_kv_vram_max_toks(slot, kv_vram_max_toks);
+                    (slot_max / ratio).min(clen)
+                } else {
+                    0
+                };
                 if ov_comp < clen {
                     let tail = clen - ov_comp;
                     let comp_off = (slot * clen + ov_comp) * ds41::HEAD_DIM;
@@ -3913,6 +3957,8 @@ impl Gb300ModelRunner {
         info!(
             bound_overflow_gib = format_args!("{:.2}", size_f64(bound_overflow_bytes) / (1024.0 * 1024.0 * 1024.0)),
             gpu_prefault_toks,
+            active_slots,
+            verify_max_batch = max_batch,
             kv_vram_max_toks,
             "KV cache configured for GDDR7 residency up to kv_vram_max_toks with host overflow tail"
         );
@@ -4085,7 +4131,7 @@ impl Gb300ModelRunner {
         // Compute physical GDDR7 KV pool capacity (3,200 B/tok/GPU for compress_kv + index_k)
         // from post-load free GDDR7 + prefaulted KV pages, reserving 2 GiB for CUDA graphs/workspaces (M1).
         let kv_bytes_per_tok: usize = 3_200;
-        let prefaulted_kv_bytes = max_batch
+        let prefaulted_kv_bytes = active_slots
             .saturating_mul(gpu_prefault_toks)
             .saturating_mul(kv_bytes_per_tok);
         let free_after_vision = device.mem_info().map_or(0, |(free_b, _)| free_b);
@@ -4165,6 +4211,7 @@ impl Gb300ModelRunner {
             loaded_hbm_experts: hbm_total,
             loaded_uva_experts: uva_total,
             kv_vram_capacity_blocks,
+            max_active_slots: active_slots,
         })
     }
 
@@ -4253,8 +4300,7 @@ impl Gb300ModelRunner {
         let kv_bytes_per_tok: usize = 3_200;
         let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
         let prefaulted_kv_bytes = self
-            .scratch
-            .max_batch
+            .max_active_slots
             .saturating_mul(gpu_prefault_toks)
             .saturating_mul(kv_bytes_per_tok);
         let free_now = self.device.mem_info().map_or(0, |(free_b, _)| free_b);

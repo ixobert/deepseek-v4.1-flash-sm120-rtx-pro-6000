@@ -424,9 +424,18 @@ impl EngineHandle {
         let metrics = Arc::new(EngineMetrics::new());
         let metrics_thread = Arc::clone(&metrics);
         let max_batch = max_num_seqs.max(1);
+        // Decouple active concurrent KV slots (`max_batch`, e.g. 16) from DSpark verify scratch
+        // token capacity (`runner_max_batch`, >= 32 for Gb300Full) so C=1..16 specialist mode keeps
+        // full batched DSpark verification (up to 32 verify tokens/step) while only prefaulting
+        // & admitting `max_batch` KV slots in GDDR7.
+        let runner_max_batch = if matches!(mode, EngineMode::Gb300Full) {
+            max_batch.max(32)
+        } else {
+            max_batch
+        };
         if matches!(mode, EngineMode::Gb300Full | EngineMode::Gb300Probe) {
             ensure!(
-                max_batch <= MAX_RUNNER_TOKENS,
+                runner_max_batch <= MAX_RUNNER_TOKENS,
                 "real-engine max_num_seqs ({max_batch}) exceeds SM103 kernel bound ({MAX_RUNNER_TOKENS})"
             );
         }
@@ -450,6 +459,7 @@ impl EngineHandle {
                 let mut r = Gb300ModelRunner::load_full_with_engram(
                     &store,
                     engram_hasher.clone(),
+                    runner_max_batch,
                     max_batch,
                     &mut on_phase,
                 )?;
@@ -583,11 +593,26 @@ impl EngineHandle {
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
                 let mut cgroup_check_tick: u64 = 0;
+                let dspark_batch_max_streams =
+                    super::model::configured_dspark_batch_max_streams();
+                let decode_active_cap: usize = std::env::var("DS_DECODE_ACTIVE_CAP")
+                    .ok()
+                    .and_then(|s| s.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut decode_rr_cursor: usize = 0;
                 let pad_cid = engram_hasher_for_thread
                     .as_ref()
                     .map_or(2, |h| h.pad_compressed_id());
 
-                info!(?mode, max_batch, kv_blocks, "ds-engine continuous-batching scheduler started");
+                info!(
+                    ?mode,
+                    max_batch,
+                    runner_max_batch,
+                    dspark_batch_max_streams,
+                    decode_active_cap,
+                    kv_blocks,
+                    "ds-engine continuous-batching scheduler started"
+                );
 
                 loop {
                     if let Some(ref mut r) = runner {
@@ -1127,7 +1152,7 @@ impl EngineHandle {
                             }
 
                             if lane_state.chosen == Lane::Decode {
-                                let decode_indices: Vec<usize> = active
+                                let mut decode_indices: Vec<usize> = active
                                     .iter()
                                     .enumerate()
                                     .filter(|(_, s)| {
@@ -1136,6 +1161,16 @@ impl EngineHandle {
                                     })
                                     .map(|(i, _)| i)
                                     .collect();
+                                let total_decode_ready = decode_indices.len();
+                                if decode_active_cap > 0 && decode_indices.len() > decode_active_cap {
+                                    let rot = decode_rr_cursor % decode_indices.len();
+                                    decode_indices.rotate_left(rot);
+                                    decode_indices.truncate(decode_active_cap);
+                                    // Preserve strictly ascending order so `.rev()` retirement loops
+                                    // calling `active.swap_remove(idx)` never invalidate earlier indices.
+                                    decode_indices.sort_unstable();
+                                    decode_rr_cursor = decode_rr_cursor.wrapping_add(1);
+                                }
 
                                 // Exact distribution-preserving DSpark-5 fast path for single decoding stream
                                 // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
@@ -1162,7 +1197,11 @@ impl EngineHandle {
                                 let any_constrained = decode_indices
                                     .iter()
                                     .any(|&i| active[i].constraint.is_some());
-                                if !any_constrained && decode_indices.len() == 1 && r.has_dspark() && max_batch >= 6 {
+                                if !any_constrained
+                                    && decode_indices.len() == 1
+                                    && r.has_dspark()
+                                    && runner_max_batch >= 6
+                                {
                                     let d_idx = decode_indices[0];
                                     let seq = &active[d_idx];
                                     let max_emit =
@@ -1269,14 +1308,15 @@ impl EngineHandle {
                                 }
 
                                 // Batched multi-stream exact DSpark speculative decode across
-                                // `B in 2..=16` (`total_toks <= 32` when `max_batch >= 32`:
+                                // `B in 2..=16` (`total_toks <= 32` when `runner_max_batch >= 32`:
                                 //  B=2..5 -> k=5, B=6 -> k=4, B=7..8 -> k=3, B=9..10 -> k=2,
-                                //  B=11..16 -> k=1; falls back to `B in 2..=6` for `max_batch < 32`).
+                                //  B=11..16 -> k=1; falls back to `B in 2..=6` for `runner_max_batch < 32`).
                                 let nb = decode_indices.len();
                                 if !any_constrained
                                     && r.has_dspark()
+                                    && nb <= dspark_batch_max_streams
                                     && let Some(k_drafts) =
-                                        super::model::dspark_batch_k_drafts(nb, max_batch)
+                                        super::model::dspark_batch_k_drafts(nb, runner_max_batch)
                                 {
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
@@ -1347,8 +1387,8 @@ impl EngineHandle {
                                                             },
                                                             active: active.len(),
                                                             waiting: waiting.len(),
-                                                            decode_ready: nb,
-                                                            prefill_ready: active.len().saturating_sub(nb),
+                                                            decode_ready: total_decode_ready,
+                                                            prefill_ready: active.len().saturating_sub(total_decode_ready),
                                                             batch: nb,
                                                             pos_max: trace_pos_max,
                                                             prompt_tokens: 0,
@@ -1434,7 +1474,10 @@ impl EngineHandle {
                                     None
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
-                                } else if super::model::dspark_batch_k_drafts(nb, max_batch).is_none() {
+                                } else if nb > dspark_batch_max_streams
+                                    || super::model::dspark_batch_k_drafts(nb, runner_max_batch)
+                                        .is_none()
+                                {
                                     Some("batch_gt_dspark_max")
                                 } else if trace_dspark_synced < nb {
                                     Some("not_synced")
@@ -1458,8 +1501,8 @@ impl EngineHandle {
                                     batch_temps.push(seq.req.temperature);
                                     batch_top_ps.push(seq.req.top_p);
                                     batch_rngs.push(seq.rng_state);
-                                    // overlap_dspark_seed runs for all b in 1..=max_batch behind Layer 39 LM head!
-                                    if !r.has_dspark() || nb > max_batch {
+                                    // overlap_dspark_seed runs for all b in 1..=runner_max_batch behind Layer 39 LM head!
+                                    if !r.has_dspark() || nb > runner_max_batch {
                                         slot_dspark_synced[seq.seq_slot] = false;
                                     }
                                 }
@@ -1496,8 +1539,8 @@ impl EngineHandle {
                                             kind: "decode_batched",
                                             active: active.len(),
                                             waiting: waiting.len(),
-                                            decode_ready: nb,
-                                            prefill_ready: active.len().saturating_sub(nb),
+                                            decode_ready: total_decode_ready,
+                                            prefill_ready: active.len().saturating_sub(total_decode_ready),
                                             batch: nb,
                                             pos_max: idx_usize(batch_pos.iter().copied().max().unwrap_or(0)),
                                             prompt_tokens: 0,
@@ -2180,6 +2223,7 @@ fn record_aborted_seq(
         prompt_tokens: seq.req.prompt_tokens.len(),
         cached_tokens: seq.cached_tokens,
         output_tokens: seq.generated,
+        max_output_tokens: seq.req.max_output_tokens,
         finish_reason: "abort",
         queue_secs,
         prefill_secs,
@@ -2402,6 +2446,7 @@ fn deliver_step_and_retire(
                     prompt_tokens: done.req.prompt_tokens.len(),
                     cached_tokens: done.cached_tokens,
                     output_tokens: done.generated,
+                    max_output_tokens: done.req.max_output_tokens,
                     finish_reason: reason,
                     queue_secs,
                     prefill_secs,
@@ -2658,6 +2703,7 @@ fn emit_gb300_tokens_and_retire(
             prompt_tokens: done.req.prompt_tokens.len(),
             cached_tokens: done.cached_tokens,
             output_tokens: done.generated,
+            max_output_tokens: done.req.max_output_tokens,
             finish_reason: reason,
             queue_secs,
             prefill_secs,
