@@ -519,6 +519,7 @@ impl Gb300ModelRunner {
             }
             if let (Some(t0), Some(te)) = (t_pf0, t_after_eng) {
                 tracing::info!(
+                    start_pos,
                     k,
                     is_final,
                     engram_ms = format_args!("{:.2}", te.duration_since(t0).as_secs_f64() * 1000.0),
@@ -977,12 +978,26 @@ impl Gb300ModelRunner {
                 }
 
             let active_layers = n_layers;
-            let prof_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && k == 4096;
+            static PROF_STAGES_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let prof_stages = *PROF_STAGES_FLAG
+                .get_or_init(|| std::env::var_os("DS_PROFILE_STAGES").is_some())
+                && k >= 4096
+                && (start_pos == 0
+                    || start_pos == 49152
+                    || start_pos == 114688
+                    || start_pos == 237568);
             for lid in 0..active_layers {
-            let prof_lid = prof_stages && (lid == 0 || lid == 20);
+            let prof_lid = prof_stages && matches!(lid, 0 | 1 | 2 | 14 | 20 | 26);
             let t_pf_l0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
-            let mut attn_ar_acc_us = 0u64;
+            let mut eng_wkv_acc_us = 0u64;
+            let mut qkv_acc_us = 0u64;
+            let mut comp_acc_us = 0u64;
+            let mut qproj_acc_us = 0u64;
+            let mut idx_acc_us = 0u64;
             let mut mla_acc_us = 0u64;
+            let mut oproj_acc_us = 0u64;
+            let mut attn_ar_acc_us = 0u64;
+            let mut hc_attn_acc_us = 0u64;
             let mut shared_acc_us = 0u64;
             flight.set_layer(Some(byte_u8(lid)));
             flight.set_subop(FlightSubop::GpuExec);
@@ -1041,6 +1056,7 @@ impl Gb300ModelRunner {
 
             // Engram at layers 1 & 14 in <=strip_m strips (reusing q_or_shared!).
             if let Some(ref eng) = layer.engram {
+                let t_eng0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 wait_engram(eng.layer_hash_idx)?;
                 let mut so = 0usize;
                 while so < k {
@@ -1096,6 +1112,10 @@ impl Gb300ModelRunner {
                     // Layer 14 is the final consumer of `engram_emb_dev`; signal 25 layers early so
                     // cross-chunk GPU Engram prefetch can immediately reuse this bank on the next chunk!
                     in_bank.engram_done_ev.record(&self.stream)?;
+                }
+                if let Some(te) = t_eng0 {
+                    self.stream.sync()?;
+                    eng_wkv_acc_us += total_u64(te.elapsed().as_micros());
                 }
             }
 
@@ -1321,6 +1341,7 @@ impl Gb300ModelRunner {
                 };
 
                 // 1. Pre-attention norm + MXFP8 quant for this strip
+                let t_qkv0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1381,6 +1402,11 @@ impl Gb300ModelRunner {
                     },
                     "prefill_kv_norm_rope_scatter",
                 )?;
+                if let Some(tq) = t_qkv0 {
+                    self.stream.sync()?;
+                    qkv_acc_us += total_u64(tq.elapsed().as_micros());
+                }
+                let t_comp0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 if let Some(ref idx) = layer.indexer {
                     if let Some(ref comp) = layer.compressor {
                         check_cuda(
@@ -1501,8 +1527,13 @@ impl Gb300ModelRunner {
                         "prefill_indexer_weights_proj",
                     )?;
                 }
+                if let Some(tc) = t_comp0 {
+                    self.stream.sync()?;
+                    comp_acc_us += total_u64(tc.elapsed().as_micros());
+                }
 
                 // 3. Fused 1-pass q_norm + MXFP8 quant -> wq_b (+ prequant idx.wq_b on 8 indexer layers!)
+                let t_qp0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 if let Some(ref idx) = layer.indexer {
                     check_cuda(
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
@@ -1555,6 +1586,11 @@ impl Gb300ModelRunner {
                         },
                         "prefill_indexer_rope_q",
                     )?;
+                    if let Some(tqp) = t_qp0 {
+                        self.stream.sync()?;
+                        qproj_acc_us += total_u64(tqp.elapsed().as_micros());
+                    }
+                    let t_idx0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                     let cand_mode = match lid {
                         ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
                         layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
@@ -1565,56 +1601,100 @@ impl Gb300ModelRunner {
                         .max_seq_len
                         .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
                     let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
-                    let (score_stride, cand_block_stride, idx_batch) =
-                        prefill_indexer_compact_plan(
-                            max_pos_in_strip,
-                            sub_m,
-                            idx.ratio,
-                            self.scratch.compress_max_lens[idx.kv_src_idx],
-                            cand_mode,
-                            self.scratch.idx_score_scratch.len(),
-                            self.scratch.cand_block_scores.len(),
-                        );
-                    let mut off = 0usize;
-                    while off < sub_m {
-                        let sub = (sub_m - off).min(idx_batch);
+                    let comp_len_max = (max_pos_in_strip + 1) / idx.ratio.max(1);
+                    // TP=4 sequence-sharded Lightning Indexer: every rank holds identical `idx_q_bf16`,
+                    // `idx_w_f32`, and `index_k`, so each rank computes `1/ws` of the rows (`4x` less
+                    // FLOPs & memory BW!) and AllGathers `[sub_m, 640]` `topk_idxs` (~0.35 ms at 8K).
+                    // Since L20 (`cand_mode=1`) and L24/28/32/36 (`cand_mode=2`) share identical `sub_m`,
+                    // `max_pos_in_strip`, and `idx.ratio=1`, each rank locally produces & consumes its
+                    // own `[rank_tok_off .. rank_tok_off + rank_tok_len)` rows of `cand_blocks` with
+                    // ZERO `cand_blocks` PCIe traffic!
+                    let use_dp_indexer = self.tp.world_size > 1
+                        && sub_m >= 512
+                        && comp_len_max > 4096
+                        && (topk_row & 3) == 0;
+                    let (rank_tok_off, rank_tok_len) = if use_dp_indexer {
+                        let chunk = sub_m.div_ceil(self.tp.world_size);
+                        let r0 = (self.tp.rank * chunk).min(sub_m);
+                        let r1 = (r0 + chunk).min(sub_m);
+                        (r0, r1 - r0)
+                    } else {
+                        (0, sub_m)
+                    };
+                    if rank_tok_len > 0 {
+                        let max_pos_for_rank = start_pos + so + rank_tok_off + rank_tok_len - 1;
+                        let (score_stride, cand_block_stride, idx_batch) =
+                            prefill_indexer_compact_plan(
+                                max_pos_for_rank,
+                                rank_tok_len,
+                                idx.ratio,
+                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                cand_mode,
+                                self.scratch.idx_score_scratch.len(),
+                                self.scratch.cand_block_scores.len(),
+                            );
+                        let mut off = 0usize;
+                        while off < rank_tok_len {
+                            let sub = (rank_tok_len - off).min(idx_batch);
+                            let tok_off = rank_tok_off + off;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                )]
+                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                unsafe {
+                                    ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                        prefill.idx_q_bf16.as_ptr().add(tok_off * idx_q_row),
+                                        prefill.idx_w_f32.as_ptr().add(tok_off * ds41::INDEX_N_HEADS),
+                                        self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                        pos_strip.add(tok_off),
+                                        slot_s.add(tok_off),
+                                        self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                        self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                        cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                        topk_s.add(tok_off * topk_row),
+                                        count_i32(sub),
+                                        count_i32(ds41::SLIDING_WINDOW),
+                                        count_i32(PREFILL_WIN_RING),
+                                        count_i32(ds41::INDEX_TOPK),
+                                        count_i32(idx.ratio),
+                                        count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
+                                        count_i32(score_stride),
+                                        count_i32(max_cand_blocks),
+                                        count_i32(cand_block_stride),
+                                        count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                        count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                        cand_mode,
+                                        count_i32(ds41::INDEX_N_HEADS),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        s,
+                                    )
+                                },
+                                "prefill_indexer_score_topk_strip",
+                            )?;
+                            off += sub;
+                        }
+                    }
+                    if use_dp_indexer {
                         check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                            )]
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            // SAFETY: `topk_s` holds `[sub_m, topk_row]` i32 with rank `self.tp.rank`'s
+                            // slice populated; ring-bijection AllGather fills all peer slices identically.
                             unsafe {
-                                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
-                                    prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
-                                    prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
-                                    self.scratch.index_k[idx.kv_src_idx].as_ptr(),
-                                    pos_strip.add(off),
-                                    slot_s.add(off),
-                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
-                                    cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
-                                    topk_s.add(off * topk_row),
-                                    count_i32(sub),
-                                    count_i32(ds41::SLIDING_WINDOW),
-                                    count_i32(PREFILL_WIN_RING),
-                                    count_i32(ds41::INDEX_TOPK),
-                                    count_i32(idx.ratio),
-                                    count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
-                                    count_i32(score_stride),
-                                    count_i32(max_cand_blocks),
-                                    count_i32(cand_block_stride),
-                                    count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
-                                    count_i32(ds41::CANDIDATE_BLOCK_SIZE),
-                                    cand_mode,
-                                    count_i32(ds41::INDEX_N_HEADS),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                ffi::ds_p2p_allgather_rows_i32(
+                                    count_i32(self.tp.rank),
+                                    topk_s,
+                                    sm,
+                                    count_i32(topk_row),
                                     s,
                                 )
                             },
-                            "prefill_indexer_score_topk_strip",
+                            "prefill_indexer_p2p_allgather_topk",
                         )?;
-                        off += sub;
+                    }
+                    if let Some(ti) = t_idx0 {
+                        self.stream.sync()?;
+                        idx_acc_us += total_u64(ti.elapsed().as_micros());
                     }
                 } else {
                     check_cuda(
@@ -1652,6 +1732,10 @@ impl Gb300ModelRunner {
                             "prefill_build_window_topk_idxs",
                         )?;
                     }
+                    if let Some(tqp) = t_qp0 {
+                        self.stream.sync()?;
+                        qproj_acc_us += total_u64(tqp.elapsed().as_micros());
+                    }
                 }
 
                 // 4. Tensor Core Sparse MLA + grouped_wo_a + wo_b + (TP AllReduce) + hc_attn_mixes
@@ -1688,6 +1772,7 @@ impl Gb300ModelRunner {
                     self.stream.sync()?;
                     mla_acc_us += total_u64(tm.elapsed().as_micros());
                 }
+                let t_op0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1720,6 +1805,10 @@ impl Gb300ModelRunner {
                     },
                     "prefill_wo_b",
                 )?;
+                if let Some(top) = t_op0 {
+                    self.stream.sync()?;
+                    oproj_acc_us += total_u64(top.elapsed().as_micros());
+                }
                 if self.tp.world_size > 1 {
                     let t_ar0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                     check_cuda(
@@ -1741,6 +1830,7 @@ impl Gb300ModelRunner {
                         attn_ar_acc_us += total_u64(ta.elapsed().as_micros());
                     }
                 }
+                let t_hca0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 check_cuda(
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
@@ -1788,6 +1878,10 @@ impl Gb300ModelRunner {
                     },
                     "prefill_hc_post_attn_pre_ffn_norm",
                 )?;
+                if let Some(thc) = t_hca0 {
+                    self.stream.sync()?;
+                    hc_attn_acc_us += total_u64(thc.elapsed().as_micros());
+                }
 
                 // 6. Shared Expert (reading prequant act_fp8_aux) + hc_ffn_mixes directly on main_stream
                 let t_sh0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
@@ -2307,12 +2401,19 @@ impl Gb300ModelRunner {
                 let t_end = Instant::now();
                 if self.tp.rank == 0 {
                     tracing::info!(
+                        start_pos,
                         lid,
                         k,
                         layer_ms = format_args!("{:.2}", t_end.duration_since(t0).as_secs_f64() * 1e3),
-                        strips_ms = format_args!("{:.2}", ts.duration_since(t0).as_secs_f64() * 1e3),
+                        eng_wkv_ms = format_args!("{:.2}", eng_wkv_acc_us as f64 / 1e3),
+                        qkv_ms = format_args!("{:.2}", qkv_acc_us as f64 / 1e3),
+                        comp_ms = format_args!("{:.2}", comp_acc_us as f64 / 1e3),
+                        qproj_ms = format_args!("{:.2}", qproj_acc_us as f64 / 1e3),
+                        idx_ms = format_args!("{:.2}", idx_acc_us as f64 / 1e3),
                         mla_ms = format_args!("{:.2}", mla_acc_us as f64 / 1e3),
+                        oproj_ms = format_args!("{:.2}", oproj_acc_us as f64 / 1e3),
                         attn_ar_ms = format_args!("{:.2}", attn_ar_acc_us as f64 / 1e3),
+                        hc_attn_ms = format_args!("{:.2}", hc_attn_acc_us as f64 / 1e3),
                         shared_hc_ms = format_args!("{:.2}", shared_acc_us as f64 / 1e3),
                         gate_moe_ms = format_args!("{:.2}", tm.duration_since(ts).as_secs_f64() * 1e3),
                         ffn_ar_ms = format_args!("{:.2}", tar.duration_since(tm).as_secs_f64() * 1e3),

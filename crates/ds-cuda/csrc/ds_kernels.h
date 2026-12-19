@@ -1329,6 +1329,13 @@ int ds_p2p_allgather_logits_f32(
     int local_vocab,
     ds_stream_t stream);
 
+int ds_p2p_allgather_rows_i32(
+    int rank,
+    int32_t* buf_i32,
+    int total_rows,
+    int row_elems,
+    ds_stream_t stream);
+
 int ds_p2p_allreduce_f32_via_bf16(
     int rank,
     const float* in_f32,

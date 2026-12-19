@@ -1366,6 +1366,76 @@ __global__ void __launch_bounds__(256, 2) p2p_allgather_logits_f32_kernel(
     }
 }
 
+// =============================================================================
+// 8. Ring-Bijection In-Place Row-Slice P2P AllGather (int32_t, e.g., DP Indexer!)
+//    Each rank r has already computed rows [r * chunk_rows .. min(total_rows, (r+1)*chunk_rows))
+//    in `buf_i32[total_rows, row_elems]`; pushes via 1-to-1 ring bijection into peers' recv_buf
+//    and copies peers' slices into `buf_i32` so all ranks hold bit-exact identical rows!
+// =============================================================================
+template <bool SYNC_STEPS>
+__global__ void __launch_bounds__(256, 2) p2p_allgather_rows_i32_kernel(
+    int32_t* __restrict__ buf_i32,
+    P2pPeerTable pt,
+    int total_rows,
+    int row_elems,
+    int chunk_rows) {
+    const int tid = threadIdx.x;
+    const int bid = blockIdx.x;
+    const int n_ctas = gridDim.x;
+    const int rank = pt.rank;
+    const int ws = pt.world_size;
+
+    __shared__ uint32_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __syncthreads();
+    const uint32_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1u);
+
+    const int row4 = row_elems >> 2;
+    const int my_r0 = min(total_rows, rank * chunk_rows);
+    const int my_r1 = min(total_rows, my_r0 + chunk_rows);
+    const int my_n4 = (my_r1 - my_r0) * row4;
+    uint4* buf4 = reinterpret_cast<uint4*>(buf_i32);
+    const uint4* my_src4 = buf4 + static_cast<size_t>(my_r0) * row4;
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+    const int stride = n_ctas * 256;
+
+#pragma unroll
+    for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+        if (step >= ws) break;
+        const int p = (rank + step) % ws;
+        uint4* dst4 = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(pt.recv_buf[p]) + bank_off_bytes + sender_off_bytes);
+        for (int i = bid * 256 + tid; i < my_n4; i += stride) {
+            p2p_st128_wt(dst4 + i, p2p_ld128_nc(my_src4 + i));
+        }
+        if constexpr (SYNC_STEPS) {
+            __syncthreads();
+            p2p_barrier_phase(pt, step - 1, bank, epoch, n_ctas, step == ws - 1);
+        }
+    }
+    if constexpr (!SYNC_STEPS) {
+        __syncthreads();
+        p2p_barrier_phase(pt, 0, bank, epoch, n_ctas, true);
+    }
+
+#pragma unroll
+    for (int src = 0; src < P2P_MAX_RANKS; ++src) {
+        if (src >= ws || src == rank) continue;
+        const int sr0 = min(total_rows, src * chunk_rows);
+        const int sr1 = min(total_rows, sr0 + chunk_rows);
+        const int sn4 = (sr1 - sr0) * row4;
+        const uint4* psrc = reinterpret_cast<const uint4*>(
+            static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+            + static_cast<size_t>(src) * P2P_SLOT_BYTES);
+        uint4* pdst = buf4 + static_cast<size_t>(sr0) * row4;
+        for (int i = bid * 256 + tid; i < sn4; i += stride) {
+            pdst[i] = psrc[i];
+        }
+    }
+}
+
 extern "C" {
 
 int ds_p2p_init(const int* device_ids, int world_size) {
@@ -1778,6 +1848,54 @@ int ds_p2p_allgather_logits_f32(
             full_logits_out + static_cast<size_t>(row_off) * full_vocab,
             pt, chunk_m, local_vocab);
         row_off += chunk_m;
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_allgather_rows_i32(
+    int rank,
+    int32_t* buf_i32,
+    int total_rows,
+    int row_elems,
+    ds_stream_t stream) {
+    if (total_rows <= 0 || row_elems <= 0) return 0;
+    if ((row_elems & 3) != 0 || buf_i32 == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (!g_p2p.initialized || rank < 0 || rank >= g_p2p.world_size) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (g_p2p.world_size == 1) {
+        return 0;
+    }
+    const int ws = g_p2p.world_size;
+    const int chunk_rows = (total_rows + ws - 1) / ws;
+    const size_t max_slice_bytes =
+        static_cast<size_t>(chunk_rows) * static_cast<size_t>(row_elems) * sizeof(int32_t);
+    if (max_slice_bytes > P2P_SLOT_BYTES) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    P2pPeerTable pt{};
+    for (int i = 0; i < ws; ++i) {
+        pt.recv_buf[i] = g_p2p.recv_buf[i];
+        pt.arrived[i]  = g_p2p.arrived[i];
+    }
+    pt.local_done  = g_p2p.local_done[rank];
+    pt.local_epoch = g_p2p.local_epoch[rank];
+    pt.rank = rank;
+    pt.world_size = ws;
+
+    auto st = static_cast<cudaStream_t>(stream);
+    const int max_n4 = chunk_rows * (row_elems >> 2);
+    if (max_slice_bytes >= g_p2p_sync_step_min_bytes) {
+        int ctas = max(1, min(P2P_SYNC_CTAS, (max_n4 + 255) / 256));
+        p2p_allgather_rows_i32_kernel<true><<<ctas, 256, 0, st>>>(
+            buf_i32, pt, total_rows, row_elems, chunk_rows);
+    } else {
+        int ctas = max(1, min(P2P_MAX_CTAS, (max_n4 + 255) / 256));
+        p2p_allgather_rows_i32_kernel<false><<<ctas, 256, 0, st>>>(
+            buf_i32, pt, total_rows, row_elems, chunk_rows);
     }
     return static_cast<int>(cudaGetLastError());
 }
