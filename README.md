@@ -123,7 +123,7 @@ python3 scripts/bench_1m_determinism.py --url http://127.0.0.1:8000 --segments 2
 | **36 GiB Sharded GDDR7 Hot-Engram** (`ds_engram_gpu.cu`, `engram_gpu.rs`) | `9 GiB/GPU × 4` column-sharded 4-way CLOCK cache (`146.4M` rows, `95.8%` hit rate, `0` bypasses) with pure-integer bit-exact `FP8 E4M3FN + UE8M0 → BF16` (`0/65,536` mismatches), direct P2P writes, and `>=4` parallel cold-miss reads. |
 | **Watermark-Gated 1M KV & Prefix Cache** (`model/mod.rs`, `prefix_cache.rs`) | `1.87M`-tok KV pool (`116,904` blocks), min-index `BTreeSet` slots (`0..12` = 262K, overflow = 64K), CUDA 13.4 `cudaMemDiscardBatchAsync` gated by a `3.0 GiB` free-GDDR7 watermark (250 ms throttle), and pinned-bounce PCIe Gen5 DMA prefix cache. |
 | **OOM & Uncapped-`max_tokens` Hardening** (`scheduler.rs`, `ds-weights`) | Caps upfront decode KV reservation to `8K` tokens with peer-safe dynamic growth, reclaims `slot_win_blocks` on retirement, and enforces `M_MMAP_THRESHOLD=128 KiB` + `malloc_trim(0)` (`0 B` swap). |
-| **GPU-0 Vision & Multimodal Cache** (`vision.rs`, `prefix_cache.rs`) | Native DeepSeek-V4.1 ViT + 3×3 Aligner (`~1.36 GiB`) on coolest physical GPU (`DS_GPU_ORDER=1,2,0,3`) with MoE `bias_vl`, Engram image masking, bidirectional vision attention, and `2,048`-entry pageable content-hashed cache (`VmLck=0`). |
+| **GPU-0 Vision & Multimodal Cache** (`vision.rs`, `prefix_cache.rs`) | Native DeepSeek-V4.1 bidirectional ViT + 3×3 Aligner (`~1.36 GiB`) on coolest physical GPU (`DS_GPU_ORDER=1,2,0,3`), strictly causal LLM image attention, MoE `bias_vl`, Engram image masking, and `2,048`-entry pageable content-hashed cache (`VmLck=0`). |
 
 ---
 

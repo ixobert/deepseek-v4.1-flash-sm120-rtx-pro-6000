@@ -824,10 +824,6 @@ pub struct PrefillInputBank {
     pub d_pos_ids: UvaPinnedBuf<i32>,
     /// [`max_m`]
     pub d_seq_slots: UvaPinnedBuf<i32>,
-    /// [`max_m`] per-token in-image bidirectional left visibility count (0 outside image spans).
-    pub d_left_vis: UvaPinnedBuf<i32>,
-    /// [`max_m`] per-token in-image bidirectional right visibility count (0 outside image spans).
-    pub d_right_vis: UvaPinnedBuf<i32>,
     /// [`max_m` * 6144] x 2 (pinned UVA fallback; `None` when GPU Engram cache is active -> saves 1.50 GiB pinned RAM)
     pub engram_emb_uva: Option<[UvaPinnedBuf<u16>; 2]>,
     /// [`max_m` * 6144] x 2 (local 1.8 TB/s GDDR7 target for Sharded Hot-Engram Cache)
@@ -852,8 +848,6 @@ impl PrefillInputBank {
             d_token_ids: UvaPinnedBuf::alloc(max_m)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_m)?,
             d_seq_slots: UvaPinnedBuf::alloc(max_m)?,
-            d_left_vis: UvaPinnedBuf::alloc(max_m)?,
-            d_right_vis: UvaPinnedBuf::alloc(max_m)?,
             engram_emb_uva,
             engram_emb_dev: None,
             done_ev: CudaEvent::new()?,
@@ -961,10 +955,8 @@ pub struct PrefillScratch {
     pub moe_group_ws: DeviceBuf<i32>,
     /// `[1024, 512]`     (1.0 MiB rolling ring!)
     pub prefill_win_kv: DeviceBuf<u16>,
-    /// `[max_m, SLIDING_WINDOW + VISION_MAX_IMAGE_TOKENS + INDEX_TOPK]`
+    /// `[8192, 640]`   (20.0 MiB)
     pub d_active_topk_idxs: DeviceBuf<i32>,
-    /// `[strip_m, SLIDING_WINDOW + INDEX_TOPK]` temporary indexer output widened into `d_active_topk_idxs` on image chunks.
-    pub d_idx_topk_tmp: DeviceBuf<i32>,
     /// `[8192, 2048]` i32 (64.0 MiB, live L20..L36). Also aliases `dspark_main_hidden`
     /// (`[512, 3, 5120]` `BF16` = 15.0 MiB) at layers 37..39 after L36 finishes!
     pub cand_blocks: DeviceBuf<i32>,
@@ -1080,8 +1072,7 @@ impl PrefillScratch {
             + group_ws_elems * 4
             + PREFILL_WIN_RING * ds41::HEAD_DIM * 2
             + strip_m * (ds41::HEAD_DIM * 10 + ds41::INDEX_HEAD_DIM * 4 + ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM * 2 + ds41::INDEX_N_HEADS * 4)
-            + max_m * (ds41::SLIDING_WINDOW + ds41::VISION_MAX_IMAGE_TOKENS + ds41::INDEX_TOPK) * 4
-            + strip_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4
+            + max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK) * 4
             + cand_elems * 4;
 
         // Pre-check free HBM before allocating large M (> 4096) so we strictly preserve
@@ -1144,10 +1135,7 @@ impl PrefillScratch {
         let moe_indices = DeviceBuf::alloc(max_m * ds41::NUM_EXPERTS_PER_TOK)?;
         let moe_group_ws = DeviceBuf::alloc(group_ws_elems)?;
         let prefill_win_kv = DeviceBuf::alloc(PREFILL_WIN_RING * ds41::HEAD_DIM)?;
-        let d_active_topk_idxs = DeviceBuf::alloc(
-            max_m * (ds41::SLIDING_WINDOW + ds41::VISION_MAX_IMAGE_TOKENS + ds41::INDEX_TOPK),
-        )?;
-        let d_idx_topk_tmp = DeviceBuf::alloc(strip_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
+        let d_active_topk_idxs = DeviceBuf::alloc(max_m * (ds41::SLIDING_WINDOW + ds41::INDEX_TOPK))?;
         let cand_blocks = DeviceBuf::alloc(cand_elems)?;
 
         // Adaptive multi-bank HBM cold-expert Copy-Engine staging ring:
@@ -1228,7 +1216,6 @@ impl PrefillScratch {
             moe_group_ws,
             prefill_win_kv,
             d_active_topk_idxs,
-            d_idx_topk_tmp,
             cand_blocks,
             cold_stage_slab,
             cold_stage_banks,

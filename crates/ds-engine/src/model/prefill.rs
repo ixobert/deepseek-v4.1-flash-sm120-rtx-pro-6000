@@ -514,7 +514,7 @@ impl Gb300ModelRunner {
         let engram_table_ptrs = self.engram_table_ptrs;
         let engram_hasher = self.engram_hasher.as_deref();
         let can_engram = engram_table_ptrs.is_some() && engram_hasher.is_some();
-        let (in_bank_idx, engram_dst_ptrs, engram_prefetched, next_prefetch_plan, chunk_max_img_span) = {
+        let (in_bank_idx, engram_dst_ptrs, engram_prefetched, next_prefetch_plan) = {
             let prefill = self
                 .prefill_scratch
                 .as_mut()
@@ -550,7 +550,7 @@ impl Gb300ModelRunner {
                     }
                 }
             };
-            let max_img_span = {
+            {
                 let bank = &mut prefill.input_banks[idx];
                 if bank.in_flight {
                     bank.done_ev.sync()?;
@@ -573,38 +573,6 @@ impl Gb300ModelRunner {
                     pos_sl[i] = count_i32(start_pos + i);
                     slot_sl[i] = seq_slot;
                 }
-                let left_sl = bank.d_left_vis.as_mut_slice();
-                let right_sl = bank.d_right_vis.as_mut_slice();
-                left_sl[..k].fill(0);
-                right_sl[..k].fill(0);
-                let mut max_img_span = 0usize;
-                if !bank.in_flight_images.is_empty() {
-                    let max_vis = ds41::VISION_MAX_IMAGE_TOKENS;
-                    let chunk_end_pos = start_pos + k;
-                    for im in &bank.in_flight_images {
-                        let span_start = im.start;
-                        let span_len = im.data.span_len;
-                        if span_len == 0 {
-                            continue;
-                        }
-                        let span_end_incl = span_start + span_len - 1;
-                        let lo = span_start.max(start_pos);
-                        let hi = (span_end_incl + 1).min(chunk_end_pos);
-                        if lo < hi {
-                            max_img_span = max_img_span.max(span_len.min(max_vis));
-                            let mat_left_start = start_pos.saturating_sub(ds41::SLIDING_WINDOW);
-                            for pos in lo..hi {
-                                let i = pos - start_pos;
-                                let mat_left = pos.saturating_sub(mat_left_start);
-                                let left = (pos - span_start).min(max_vis - 1).min(mat_left);
-                                let mat_right = (chunk_end_pos - 1).saturating_sub(pos);
-                                let right = (span_end_incl - pos).min(max_vis - 1).min(mat_right);
-                                left_sl[i] = count_i32(left);
-                                right_sl[i] = count_i32(right);
-                            }
-                        }
-                    }
-                }
                 if let Some(eng) = pregathered_engram
                     && let Some(ref mut uva) = bank.engram_emb_uva
                 {
@@ -612,8 +580,7 @@ impl Gb300ModelRunner {
                     uva[0].as_mut_slice()[..elems].copy_from_slice(&eng[0][..elems]);
                     uva[1].as_mut_slice()[..elems].copy_from_slice(&eng[1][..elems]);
                 }
-                max_img_span
-            };
+            }
             let ptrs = if let Some(ref mut uva) = prefill.input_banks[idx].engram_emb_uva {
                 [
                     uva[0].as_mut_slice().as_mut_ptr(),
@@ -647,7 +614,7 @@ impl Gb300ModelRunner {
             } else {
                 None
             };
-            (idx, ptrs, hit, next_plan, max_img_span)
+            (idx, ptrs, hit, next_plan)
         };
         std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
         let engram_elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
@@ -699,21 +666,7 @@ impl Gb300ModelRunner {
         let pm_b = prefill.next_pre_mix.as_ptr().cast_mut();
         let max_b = self.scratch.max_batch;
         let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
-        let chunk_has_img = chunk_max_img_span > 0;
-        let swa_width = if chunk_has_img {
-            // Strictly > SLIDING_WINDOW (128) and multiple of 16 so MLA always uses general
-            // bidirectional topk_idxs (never the causal-only window shortcut) and fits inside
-            // `d_active_topk_idxs` (`SLIDING_WINDOW + VISION_MAX_IMAGE_TOKENS`).
-            (ds41::SLIDING_WINDOW + chunk_max_img_span)
-                .next_multiple_of(16)
-                .clamp(
-                    ds41::SLIDING_WINDOW + 16,
-                    ds41::SLIDING_WINDOW + ds41::VISION_MAX_IMAGE_TOKENS,
-                )
-        } else {
-            ds41::SLIDING_WINDOW
-        };
-        let topk_row = swa_width + ds41::INDEX_TOPK;
+        let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
         let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
         let eng_row = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
 
@@ -1103,10 +1056,9 @@ impl Gb300ModelRunner {
                 break;
             }
 
-            // STEP B: Causal <=512-token strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert!
-            // On image chunks (`chunk_has_img`), run a lightweight Pass B1 first to materialize all
-            // chunk KV entries into `prefill_win_kv` (8448 slots) + `compress_kv`/`index_k`, so
-            // tokens inside an image span can attend bidirectionally across strip boundaries.
+            // STEP B: Causal <=strip_m strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert.
+            // DeepSeek-V4.1 LLM attention is strictly causal across both text and image tokens
+            // (matching official `inference/model.py` and vLLM `deepseek_v4_1`; only the ViT is bidirectional).
             let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
                 let clen = self.scratch.compress_max_lens[src];
                 (
@@ -1117,194 +1069,11 @@ impl Gb300ModelRunner {
                             .add(seq_slot_u * clen * ds41::HEAD_DIM)
                     },
                     count_i32(clen),
-                    count_i32(swa_width + ds41::INDEX_TOPK),
+                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
                 )
             } else {
-                (std::ptr::null(), 0, count_i32(swa_width))
+                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
             };
-
-            // Only need the Pass B1 KV pre-materialization when an image chunk spans >1 strip
-            // (when `k <= strip_m`, Pass B2 already writes all chunk KV in strip 0 before attention).
-            let need_bidi_prepass = chunk_has_img && k > strip_m;
-            if need_bidi_prepass {
-                let mut kv_so = 0usize;
-                while kv_so < k {
-                    let sub_m = (k - kv_so).min(strip_m);
-                    let sm = count_i32(sub_m);
-                    // SAFETY: offsets stay within this chunk's live `[0..k)` activation slabs.
-                    let h_a_s = unsafe { h_a.add(kv_so * hc_u * d_u) };
-                    // SAFETY: offsets stay within this chunk's live `[0..k)` mix slabs.
-                    let pm_a_s = unsafe { pm_a.add(kv_so * hc_u) };
-                    // SAFETY: offsets stay within this chunk's live `[0..k)` norm slab.
-                    let h_norm_s = unsafe { prefill.h_norm.as_ptr().cast_mut().add(kv_so * d_u) };
-                    // SAFETY: offsets stay within this chunk's live `[0..k)` position slab.
-                    let pos_strip = unsafe { in_bank.d_pos_ids.as_ptr().add(kv_so) };
-                    // SAFETY: offsets stay within this chunk's live `[0..k)` slot slab.
-                    let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(kv_so) };
-
-                    check_cuda(
-                        // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                        unsafe {
-                            ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
-                                h_a_s,
-                                pm_a_s,
-                                layer.attn_norm.as_ptr(),
-                                h_norm_s,
-                                sm,
-                                d,
-                                hc,
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_bidi_b1_pre_attn_norm",
-                    )?;
-                    check_cuda(
-                        // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
-                                layer.wq_a_kv.weight.as_ptr(),
-                                layer.wq_a_kv.scale_swizzled.as_ptr(),
-                                prefill.qr.as_ptr().cast_mut(),
-                                sm,
-                                count_i32(layer.wq_a_kv.n),
-                                count_i32(layer.wq_a_kv.k),
-                                s,
-                            )
-                        },
-                        "prefill_bidi_b1_wq_a_kv",
-                    )?;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the KV slice offset inside `prefill.qr`"
-                        )]
-                        // SAFETY: `prefill.qr` holds `[sm, Q_LORA_RANK + HEAD_DIM]` and `prefill_win_kv` holds `PREFILL_WIN_RING` slots.
-                        unsafe {
-                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
-                                prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
-                                qr_kv_stride,
-                                layer.kv_norm.as_ptr(),
-                                rope_ptr,
-                                pos_strip,
-                                prefill.d_zero_slots.as_ptr(),
-                                prefill.prefill_win_kv.as_ptr().cast_mut(),
-                                count_i32(PREFILL_WIN_RING),
-                                sm,
-                                count_i32(ds41::HEAD_DIM),
-                                count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_bidi_b1_kv_scatter",
-                    )?;
-                    if let (Some(idx), Some(comp)) = (&layer.indexer, &layer.compressor) {
-                        check_cuda(
-                            // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                            unsafe {
-                                ffi::ds_cublaslt_bf16_gemm_f32(
-                                    h_norm_s,
-                                    comp.wkv.as_ptr(),
-                                    prefill.comp_kv_f32.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::HEAD_DIM),
-                                    d,
-                                    s,
-                                )
-                            },
-                            "prefill_bidi_b1_comp_wkv",
-                        )?;
-                        let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
-                            check_cuda(
-                                // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                                unsafe {
-                                    ffi::ds_cublaslt_bf16_gemm_f32(
-                                        h_norm_s,
-                                        wg.as_ptr(),
-                                        prefill.comp_sc_f32.as_ptr().cast_mut(),
-                                        sm,
-                                        count_i32(ds41::HEAD_DIM),
-                                        d,
-                                        s,
-                                    )
-                                },
-                                "prefill_bidi_b1_comp_wgate",
-                            )?;
-                            (
-                                prefill.comp_sc_f32.as_ptr(),
-                                self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
-                                self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
-                            )
-                        } else {
-                            (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
-                        };
-                        check_cuda(
-                            // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                            unsafe {
-                                ffi::ds_compressor_pool_norm_bf16(
-                                    prefill.comp_kv_f32.as_ptr(),
-                                    sc_ptr,
-                                    comp.norm.as_ptr(),
-                                    kv_st_ptr,
-                                    sc_st_ptr,
-                                    pos_strip,
-                                    slot_s,
-                                    prefill.comp_latent.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(comp.ratio),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "prefill_bidi_b1_comp_pool_norm",
-                        )?;
-                        let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
-                        let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
-                        check_cuda(
-                            // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                            unsafe {
-                                ffi::ds_cublaslt_bf16_gemm_f32(
-                                    prefill.comp_latent.as_ptr(),
-                                    wk.as_ptr(),
-                                    prefill.idx_k_raw_f32.as_ptr().cast_mut(),
-                                    sm,
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::HEAD_DIM),
-                                    s,
-                                )
-                            },
-                            "prefill_bidi_b1_idx_wk",
-                        )?;
-                        check_cuda(
-                            // SAFETY: live device ranges sized for `sm`, launched on `self.stream`.
-                            unsafe {
-                                ffi::ds_indexer_append_k_and_rope_latent_bf16(
-                                    prefill.idx_k_raw_f32.as_ptr(),
-                                    kn.as_ptr(),
-                                    prefill.comp_latent.as_ptr(),
-                                    rope_ptr,
-                                    pos_strip,
-                                    slot_s,
-                                    self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
-                                    sm,
-                                    count_i32(comp.ratio),
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
-                            },
-                            "prefill_bidi_b1_idx_append_k",
-                        )?;
-                    }
-                    kv_so += sub_m;
-                }
-            }
 
             let mut aux_d2h_pending = false;
             let mut so = 0usize;
@@ -1333,10 +1102,6 @@ impl Gb300ModelRunner {
                     unsafe { prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let pos_strip = unsafe { in_bank.d_pos_ids.as_ptr().add(so) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let left_strip = unsafe { in_bank.d_left_vis.as_ptr().add(so) };
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let right_strip = unsafe { in_bank.d_right_vis.as_ptr().add(so) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(so) };
                 let topk_s =
@@ -1384,37 +1149,33 @@ impl Gb300ModelRunner {
                     },
                     "prefill_wq_a_kv",
                 )?;
-                if !need_bidi_prepass {
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
-                                prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
-                                qr_kv_stride,
-                                layer.kv_norm.as_ptr(),
-                                rope_ptr,
-                                pos_strip,
-                                prefill.d_zero_slots.as_ptr(),
-                                prefill.prefill_win_kv.as_ptr().cast_mut(),
-                                count_i32(PREFILL_WIN_RING),
-                                sm,
-                                count_i32(ds41::HEAD_DIM),
-                                count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_kv_norm_rope_scatter",
-                    )?;
-                }
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                            prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                            qr_kv_stride,
+                            layer.kv_norm.as_ptr(),
+                            rope_ptr,
+                            pos_strip,
+                            prefill.d_zero_slots.as_ptr(),
+                            prefill.prefill_win_kv.as_ptr().cast_mut(),
+                            count_i32(PREFILL_WIN_RING),
+                            sm,
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "prefill_kv_norm_rope_scatter",
+                )?;
                 if let Some(ref idx) = layer.indexer {
-                    if !need_bidi_prepass
-                        && let Some(ref comp) = layer.compressor
-                    {
+                    if let Some(ref comp) = layer.compressor {
                         check_cuda(
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
@@ -1607,12 +1368,6 @@ impl Gb300ModelRunner {
                             self.scratch.idx_score_scratch.len(),
                             self.scratch.cand_block_scores.len(),
                         );
-                    let idx_dst_base = if chunk_has_img {
-                        prefill.d_idx_topk_tmp.as_ptr().cast_mut()
-                    } else {
-                        topk_s
-                    };
-                    let idx_dst_stride = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
                     let mut off = 0usize;
                     while off < sub_m {
                         let sub = (sub_m - off).min(idx_batch);
@@ -1632,7 +1387,7 @@ impl Gb300ModelRunner {
                                     self.scratch.idx_score_scratch.as_ptr().cast_mut(),
                                     self.scratch.cand_block_scores.as_ptr().cast_mut(),
                                     cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
-                                    idx_dst_base.add(off * idx_dst_stride),
+                                    topk_s.add(off * topk_row),
                                     count_i32(sub),
                                     count_i32(ds41::SLIDING_WINDOW),
                                     count_i32(PREFILL_WIN_RING),
@@ -1653,27 +1408,6 @@ impl Gb300ModelRunner {
                             "prefill_indexer_score_topk_strip",
                         )?;
                         off += sub;
-                    }
-                    if chunk_has_img {
-                        check_cuda(
-                            // SAFETY: `d_idx_topk_tmp` holds `[sm, 128+512]` and `topk_s` holds `[sm, swa_width+512]`.
-                            unsafe {
-                                ffi::ds_widen_topk_idxs_bidi_ring(
-                                    pos_strip,
-                                    left_strip,
-                                    right_strip,
-                                    prefill.d_idx_topk_tmp.as_ptr(),
-                                    topk_s,
-                                    sm,
-                                    count_i32(ds41::SLIDING_WINDOW),
-                                    count_i32(swa_width),
-                                    count_i32(PREFILL_WIN_RING),
-                                    count_i32(ds41::INDEX_TOPK),
-                                    s,
-                                )
-                            },
-                            "prefill_widen_topk_idxs_bidi",
-                        )?;
                     }
                 } else {
                     check_cuda(
@@ -1696,40 +1430,20 @@ impl Gb300ModelRunner {
                         "prefill_q_norm_wq_b",
                     )?;
                     if layer.compress_ratio == 0 {
-                        if chunk_has_img {
-                            check_cuda(
-                                // SAFETY: `topk_s` has stride `topk_row >= swa_width`, sized for `[sm, swa_width]`.
-                                unsafe {
-                                    ffi::ds_build_window_topk_idxs_bidi_ring(
-                                        pos_strip,
-                                        left_strip,
-                                        right_strip,
-                                        topk_s,
-                                        sm,
-                                        count_i32(ds41::SLIDING_WINDOW),
-                                        count_i32(swa_width),
-                                        count_i32(PREFILL_WIN_RING),
-                                        s,
-                                    )
-                                },
-                                "prefill_build_window_topk_idxs_bidi",
-                            )?;
-                        } else {
-                            check_cuda(
-                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                                unsafe {
-                                    ffi::ds_build_window_topk_idxs_ring(
-                                        pos_strip,
-                                        topk_s,
-                                        sm,
-                                        count_i32(ds41::SLIDING_WINDOW),
-                                        count_i32(PREFILL_WIN_RING),
-                                        s,
-                                    )
-                                },
-                                "prefill_build_window_topk_idxs",
-                            )?;
-                        }
+                        check_cuda(
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_build_window_topk_idxs_ring(
+                                    pos_strip,
+                                    topk_s,
+                                    sm,
+                                    count_i32(ds41::SLIDING_WINDOW),
+                                    count_i32(PREFILL_WIN_RING),
+                                    s,
+                                )
+                            },
+                            "prefill_build_window_topk_idxs",
+                        )?;
                     }
                 }
 

@@ -578,32 +578,6 @@ pub mod ffi {
             ring_cap: i32,
             stream: DsStream,
         ) -> i32;
-        /// Bidirectional in-image sliding-window top-k build for SWA-only prefill layers.
-        pub fn ds_build_window_topk_idxs_bidi_ring(
-            pos_ids: *const i32,
-            left_vis: *const i32,
-            right_vis: *const i32,
-            topk_idxs: *mut i32,
-            n_tokens: i32,
-            window_size: i32,
-            out_width: i32,
-            ring_cap: i32,
-            stream: DsStream,
-        ) -> i32;
-        /// Widens indexer top-k rows with bidirectional in-image SWA visibility while keeping compressed top-k slots.
-        pub fn ds_widen_topk_idxs_bidi_ring(
-            pos_ids: *const i32,
-            left_vis: *const i32,
-            right_vis: *const i32,
-            src_topk_idxs: *const i32,
-            dst_topk_idxs: *mut i32,
-            n_tokens: i32,
-            window_size: i32,
-            out_swa_width: i32,
-            ring_cap: i32,
-            index_topk: i32,
-            stream: DsStream,
-        ) -> i32;
         /// Scores the index keys against the query over the ring and selects the `index_topk` compressed latents.
         pub fn ds_indexer_score_topk_ring_bf16(
             q_idx_bf16: *const u16,

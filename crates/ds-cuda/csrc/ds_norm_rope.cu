@@ -2358,66 +2358,6 @@ __global__ void build_window_topk_idxs_kernel(
     topk_idxs[static_cast<size_t>(tok) * window_size + t] = (t <= pos) ? ((pos - t) % ring_cap) : -1;
 }
 
-// Bidirectional image-span sliding-window indices for SWA-only prefill layers:
-// Matches DeepSeek-V4.1 `_compute_swa_indices_and_lens_kernel`:
-//   left_add  = max(left_vis[tok] - (window_size - 1), 0)
-//   swa_start = max(pos - (window_size - 1) - left_add, 0)
-//   swa_len   = pos + right_vis[tok] - swa_start + 1
-__global__ void build_window_topk_idxs_bidi_ring_kernel(
-    const int32_t* __restrict__ pos_ids,
-    const int32_t* __restrict__ left_vis,
-    const int32_t* __restrict__ right_vis,
-    int32_t* __restrict__ topk_idxs,
-    int window_size,
-    int out_width,
-    int ring_cap) {
-    int tok = blockIdx.x;
-    int pos = pos_ids[tok];
-    int left = left_vis[tok];
-    int right = right_vis[tok];
-    int left_add = max(left - (window_size - 1), 0);
-    int swa_start = max(pos - (window_size - 1) - left_add, 0);
-    int swa_len = pos + right - swa_start + 1;
-    int32_t* out_row = topk_idxs + static_cast<size_t>(tok) * out_width;
-    for (int t = threadIdx.x; t < out_width; t += blockDim.x) {
-        out_row[t] = (t < swa_len) ? ((swa_start + t) % ring_cap) : -1;
-    }
-}
-
-// Widen indexer top-k rows [n_tokens, window_size + index_topk] into
-// [n_tokens, out_swa_width + index_topk] with bidirectional in-image SWA visibility
-// while preserving the exact `index_topk` compressed slots produced by the indexer.
-__global__ void widen_topk_idxs_bidi_ring_kernel(
-    const int32_t* __restrict__ pos_ids,
-    const int32_t* __restrict__ left_vis,
-    const int32_t* __restrict__ right_vis,
-    const int32_t* __restrict__ src_topk_idxs,
-    int32_t* __restrict__ dst_topk_idxs,
-    int window_size,
-    int out_swa_width,
-    int ring_cap,
-    int index_topk) {
-    int tok = blockIdx.x;
-    int pos = pos_ids[tok];
-    int left = left_vis[tok];
-    int right = right_vis[tok];
-    int left_add = max(left - (window_size - 1), 0);
-    int swa_start = max(pos - (window_size - 1) - left_add, 0);
-    int swa_len = pos + right - swa_start + 1;
-
-    int src_stride = window_size + index_topk;
-    int dst_stride = out_swa_width + index_topk;
-    const int32_t* src_row = src_topk_idxs + static_cast<size_t>(tok) * src_stride;
-    int32_t* dst_row = dst_topk_idxs + static_cast<size_t>(tok) * dst_stride;
-
-    for (int t = threadIdx.x; t < out_swa_width; t += blockDim.x) {
-        dst_row[t] = (t < swa_len) ? ((swa_start + t) % ring_cap) : -1;
-    }
-    for (int j = threadIdx.x; j < index_topk; j += blockDim.x) {
-        dst_row[out_swa_width + j] = src_row[window_size + j];
-    }
-}
-
 // Extract h.mean(dim=2) from [B, hc_mult, dim] into out_main_hidden[tok, target_slot, dim] for DSpark!
 __global__ void extract_hc_mean_bf16_kernel(
     const uint16_t* __restrict__ x_hc,
@@ -5608,41 +5548,6 @@ int ds_build_window_topk_idxs_ring(
     if (n_tokens <= 0) return 0;
     build_window_topk_idxs_kernel<<<n_tokens, window_size, 0, static_cast<cudaStream_t>(stream)>>>(
         pos_ids, topk_idxs, window_size, ring_cap);
-    return static_cast<int>(cudaGetLastError());
-}
-
-int ds_build_window_topk_idxs_bidi_ring(
-    const int32_t* pos_ids,
-    const int32_t* left_vis,
-    const int32_t* right_vis,
-    int32_t* topk_idxs,
-    int n_tokens,
-    int window_size,
-    int out_width,
-    int ring_cap,
-    ds_stream_t stream) {
-    if (n_tokens <= 0) return 0;
-    build_window_topk_idxs_bidi_ring_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        pos_ids, left_vis, right_vis, topk_idxs, window_size, out_width, ring_cap);
-    return static_cast<int>(cudaGetLastError());
-}
-
-int ds_widen_topk_idxs_bidi_ring(
-    const int32_t* pos_ids,
-    const int32_t* left_vis,
-    const int32_t* right_vis,
-    const int32_t* src_topk_idxs,
-    int32_t* dst_topk_idxs,
-    int n_tokens,
-    int window_size,
-    int out_swa_width,
-    int ring_cap,
-    int index_topk,
-    ds_stream_t stream) {
-    if (n_tokens <= 0) return 0;
-    widen_topk_idxs_bidi_ring_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        pos_ids, left_vis, right_vis, src_topk_idxs, dst_topk_idxs,
-        window_size, out_swa_width, ring_cap, index_topk);
     return static_cast<int>(cudaGetLastError());
 }
 

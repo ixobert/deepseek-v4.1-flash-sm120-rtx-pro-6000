@@ -347,30 +347,6 @@ int ds_build_window_topk_idxs_ring(
     int ring_cap,
     ds_stream_t stream);
 
-int ds_build_window_topk_idxs_bidi_ring(
-    const int32_t* pos_ids,
-    const int32_t* left_vis,
-    const int32_t* right_vis,
-    int32_t* topk_idxs,
-    int n_tokens,
-    int window_size,
-    int out_width,
-    int ring_cap,
-    ds_stream_t stream);
-
-int ds_widen_topk_idxs_bidi_ring(
-    const int32_t* pos_ids,
-    const int32_t* left_vis,
-    const int32_t* right_vis,
-    const int32_t* src_topk_idxs,
-    int32_t* dst_topk_idxs,
-    int n_tokens,
-    int window_size,
-    int out_swa_width,
-    int ring_cap,
-    int index_topk,
-    ds_stream_t stream);
-
 int ds_indexer_score_topk_ring_bf16(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
