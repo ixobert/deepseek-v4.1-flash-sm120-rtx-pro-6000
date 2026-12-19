@@ -5,8 +5,9 @@ pub(crate) type DsparkDecodeReturn = Result<(Vec<u32>, [i64; 3], usize, [u64; 3]
 /// Batched twin of [`DsparkDecodeReturn`], one entry per decoded row.
 pub(crate) type DsparkBatchDecodeReturn = Result<Vec<(Vec<u32>, [i64; 3], usize, [u64; 3])>>;
 
-use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_usize, idx_usize, ptr_usize,
-    ptr_usize_mut, total_u64,
+use crate::nums::{
+    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_usize, idx_usize, ptr_usize,
+    ptr_usize_mut, total_u64, wide_f64,
 };
 
 use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32, Arc, tp4};
@@ -62,6 +63,37 @@ impl PrefillGpuEngramSync {
         );
         Ok(())
     }
+}
+
+/// RAII guard that wakes all TP ranks waiting on [`PrefillGpuEngramSync`] if the background
+/// GPU Engram thread exits via `Err` or unwinds on panic before signalling both layers ready.
+struct PrefillGpuEngramSyncGuard<'a> {
+    sync: &'a PrefillGpuEngramSync,
+    armed: bool,
+}
+
+impl Drop for PrefillGpuEngramSyncGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if self.armed {
+            self.sync.signal_failed();
+        }
+    }
+}
+
+/// Opt-in BF16 wire reduction for prefill FFN AllReduce (`DS_PREFILL_FFN_AR_BF16=1`); defaults
+/// to exact FP32 wire (`false`) to preserve strict lossless prediction parity across 40 layers.
+#[inline]
+fn prefill_ffn_ar_bf16() -> bool {
+    static PREFILL_FFN_AR_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREFILL_FFN_AR_BF16.get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some())
+}
+
+/// Optional per-stage prefill timing profiler (`DS_PROFILE_STAGES=1`).
+#[inline]
+fn prefill_profile_stages() -> bool {
+    static PROF_STAGES_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PROF_STAGES_FLAG.get_or_init(|| std::env::var_os("DS_PROFILE_STAGES").is_some())
 }
 
 /// One sequence's final short-suffix (`1..=128` tokens) item for packed multi-sequence prefill.
@@ -416,15 +448,21 @@ impl Gb300ModelRunner {
             } else {
                 None
             };
+            let had_bg_gpu_engram = bg_gpu_engram.is_some();
             let mut bg_gpu_coord_ret: Option<super::engram_gpu::GpuEngramCoordinator> = None;
+            let mut bg_gpu_panicked = false;
             let bg_gpu_prefetched_ok = std::sync::atomic::AtomicBool::new(false);
 
-            let out = std::thread::scope(|scope| {
+            let mut out = std::thread::scope(|scope| {
                 let bg_handle = bg_gpu_engram.map(|(mut coord, cur_plan, next_plan, ptrs, fds, hasher)| {
                     let ok_ref = &bg_gpu_prefetched_ok;
                     scope.spawn(move || {
                         let mut cur_ok = true;
                         if let Some((b_idx, cur_sync)) = cur_plan {
+                            let mut sync_guard = PrefillGpuEngramSyncGuard {
+                                sync: &cur_sync,
+                                armed: true,
+                            };
                             let res = (|| -> Result<()> {
                                 coord.sync_prefill_bank_all_ranks(b_idx)?;
                                 let mut chists = Vec::with_capacity(k);
@@ -448,6 +486,11 @@ impl Gb300ModelRunner {
                                         )
                                     };
                                     let w_pread = fds.map(|f| f[eng_idx]);
+                                    let stream_kind = if eng_idx == 1 {
+                                        super::engram_gpu::EngramStreamKind::PrefillBackground
+                                    } else {
+                                        super::engram_gpu::EngramStreamKind::HighPriority
+                                    };
                                     coord.populate_prefill_layer(
                                         b_idx,
                                         eng_idx,
@@ -457,16 +500,18 @@ impl Gb300ModelRunner {
                                         w_bytes,
                                         s_bytes,
                                         w_pread,
-                                        eng_idx == 1,
+                                        stream_kind,
                                     )?;
                                     cur_sync.signal_ready(eng_idx);
                                 }
                                 Ok(())
                             })();
-                            if res.is_err() {
+                            if res.is_ok() {
+                                sync_guard.armed = false;
+                            } else {
                                 cur_ok = false;
-                                cur_sync.signal_failed();
                             }
+                            drop(sync_guard);
                         }
                         if cur_ok && let Some((nb_idx, nt, init_nh, _)) = next_plan {
                             let ok = (|| -> Result<()> {
@@ -502,7 +547,7 @@ impl Gb300ModelRunner {
                                         w_bytes,
                                         s_bytes,
                                         w_pread,
-                                        true,
+                                        super::engram_gpu::EngramStreamKind::PrefillBackground,
                                     )?;
                                 }
                                 Ok(())
@@ -516,8 +561,8 @@ impl Gb300ModelRunner {
                     })
                 });
 
-                if let Some(ref followers) = self.tp_followers {
-                    if let Err(e) = followers.send_all(|| tp4::TpCmd::ForwardRealPrefillLarge {
+                if let Some(ref followers) = self.tp_followers
+                    && let Err(e) = followers.send_all(|| tp4::TpCmd::ForwardRealPrefillLarge {
                         seq_slot,
                         start_pos,
                         tokens: tokens.to_vec(),
@@ -533,14 +578,15 @@ impl Gb300ModelRunner {
                         gpu_engram_bank,
                         gpu_engram_sync: gpu_engram_sync.clone(),
                         encoded_images: encoded_images.map(<[crate::vision::EncodedImage]>::to_vec),
-                    }) {
-                        if let Some(h) = bg_handle
-                            && let Ok(c) = h.join()
-                        {
-                            bg_gpu_coord_ret = Some(c);
+                    })
+                {
+                    if let Some(h) = bg_handle {
+                        match h.join() {
+                            Ok(c) => bg_gpu_coord_ret = Some(c),
+                            Err(_) => bg_gpu_panicked = true,
                         }
-                        return Err(e);
                     }
+                    return Err(e);
                 }
                 let res = self.forward_real_prefill_large_impl(
                     seq_slot,
@@ -565,15 +611,28 @@ impl Gb300ModelRunner {
                 } else {
                     res
                 };
-                if let Some(h) = bg_handle
-                    && let Ok(c) = h.join()
-                {
-                    bg_gpu_coord_ret = Some(c);
+                if let Some(h) = bg_handle {
+                    match h.join() {
+                        Ok(c) => bg_gpu_coord_ret = Some(c),
+                        Err(_) => bg_gpu_panicked = true,
+                    }
                 }
                 step_out
             });
             if let Some(coord) = bg_gpu_coord_ret {
                 self.engram_gpu_coordinator = Some(coord);
+            } else if had_bg_gpu_engram || bg_gpu_panicked {
+                // Coordinator was moved into the background thread and never returned (panic);
+                // disable GPU Engram across all ranks so no later chunk reads stale `engram_emb_dev`.
+                tracing::error!(
+                    "background GPU Engram thread terminated without returning coordinator; disabling GPU Engram across all ranks"
+                );
+                let _ = self.disable_engram_gpu_world();
+                if out.is_ok() {
+                    out = Err(anyhow::anyhow!(
+                        "background GPU Engram thread panicked; disabled GPU Engram across all ranks"
+                    ));
+                }
             }
             if out.is_ok()
                 && bg_gpu_prefetched_ok.load(std::sync::atomic::Ordering::Acquire)
@@ -1052,24 +1111,18 @@ impl Gb300ModelRunner {
                 }
 
             let active_layers = n_layers;
-            static PROF_STAGES_FLAG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let prof_stages = *PROF_STAGES_FLAG
-                .get_or_init(|| std::env::var_os("DS_PROFILE_STAGES").is_some())
+            let prof_stages = prefill_profile_stages()
                 && k >= 4096
                 && (start_pos == 0
-                    || start_pos == 49152
-                    || start_pos == 114688
-                    || start_pos == 237568);
-            static DISABLE_MICROBATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            let mb_enabled = !*DISABLE_MICROBATCH
-                .get_or_init(|| std::env::var_os("DS_DISABLE_PREFILL_MICROBATCH").is_some());
+                    || start_pos == 49_152
+                    || start_pos == 114_688
+                    || start_pos == 237_568);
             // 2-Way Micro-Batch Compute || PCIe Gen5 P2P AllReduce Overlap:
             // Splits `k >= 2048` into two disjoint halves A (`[0..m_a)`) and B (`[m_a..k)`),
             // running compute on Normal-priority `prefill_compute_stream` while High-priority
-            // `self.stream` executes 32-CTA ring-bijection P2P AllReduces (exact FP32 FFN AR +
+            // `self.stream` executes 16-CTA ring-bijection P2P AllReduces (exact FP32 FFN AR +
             // BF16 Attn AR + DP Indexer AllGather) concurrently across all 4 GPUs in lockstep!
-            let use_microbatch = mb_enabled
-                && self.tp.world_size > 1
+            let use_microbatch = self.tp.world_size > 1
                 && k >= 2048
                 && k <= strip_m
                 && self.layers.iter().all(|l| l.uva_expert_slab.is_none());
@@ -1084,7 +1137,8 @@ impl Gb300ModelRunner {
                 // Verify each half's `h_hc` slice (`m_half * 4 * 5120 * 2B`) holds MoE MXFP8 scratch.
                 debug_assert!(
                     d_u * 2 + ds41::NUM_EXPERTS_PER_TOK * ds41::MOE_INTERMEDIATE_SIZE * 2
-                        <= hc_u * d_u * 2
+                        <= hc_u * d_u * 2,
+                    "micro-batch half h_hc slab must hold MoE MXFP8 activations + routed outputs"
                 );
                 let halves: [(usize, usize); 2] = [(0, m_a), (m_a, m_b)];
                 let cs = &self.prefill_compute_stream;
@@ -1093,11 +1147,9 @@ impl Gb300ModelRunner {
                 let ps_raw = ps_st.raw();
                 let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
                 let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
-                static PREFILL_FFN_AR_BF16_MB: std::sync::OnceLock<bool> =
-                    std::sync::OnceLock::new();
-                let use_bf16_wire = *PREFILL_FFN_AR_BF16_MB
-                    .get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some());
+                let use_bf16_wire = prefill_ffn_ar_bf16();
 
+                let mb_res: Result<()> = (|| -> Result<()> {
                 // Fork `prefill_compute_stream` after any prior work queued on `self.stream`.
                 self.ev_mb_sync.record(ps_st)?;
                 self.ev_mb_sync.wait_on(cs)?;
@@ -1282,6 +1334,10 @@ impl Gb300ModelRunner {
                     };
                     let (so, sub_m) = halves[half_idx];
                     let sm = count_i32(sub_m);
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "computing disjoint half-slab device pointers within `PrefillScratch`"
+                    )]
                     // SAFETY: all offsets lie strictly within `[0..k)` of `PrefillScratch`.
                     let (h_a_s, h_norm_s, sub_out_s, pm_a_s, pos_strip, slot_s, topk_s, cand_s) =
                         unsafe {
@@ -1540,8 +1596,13 @@ impl Gb300ModelRunner {
                             .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
                         let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
                         let comp_len_max = (max_pos_in_strip + 1) / idx.ratio.max(1);
+                        debug_assert!(
+                            cand_mode == 0 || idx.ratio == 1,
+                            "DP-indexer cand_blocks sharding requires idx.ratio == 1 across L20 (cand_mode=1) and L24..36 (cand_mode=2), got ratio={} at layer {lid}",
+                            idx.ratio
+                        );
                         let use_dp_indexer =
-                            sub_m >= 512 && comp_len_max > 4096 && (topk_row & 3) == 0;
+                            sub_m >= 512 && comp_len_max > 4096 && topk_row.is_multiple_of(4);
                         let (rank_tok_off, rank_tok_len) = if use_dp_indexer {
                             let chunk = sub_m.div_ceil(self.tp.world_size);
                             let r0 = (self.tp.rank * chunk).min(sub_m);
@@ -1824,6 +1885,10 @@ impl Gb300ModelRunner {
                     let layer = &self.layers[lid];
                     let (so, sub_m) = halves[half_idx];
                     let sm = count_i32(sub_m);
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "computing disjoint half-slab device pointers for FFN + MoE scratch"
+                    )]
                     // SAFETY: disjoint half `[so..so+sub_m)` across all full-chunk buffers.
                     let (
                         h_a_s,
@@ -1836,8 +1901,8 @@ impl Gb300ModelRunner {
                         comb_s,
                         moe_a_s,
                         moe_act_s,
-                        moe_w_s,
-                        moe_i_s,
+                        moe_weights_s,
+                        moe_indices_s,
                     ) = unsafe {
                         let ha = h_a.add(so * hc_u * d_u);
                         (
@@ -1979,8 +2044,8 @@ impl Gb300ModelRunner {
                                     layer.gate_bias.as_ptr(),
                                     bias_vl.as_ptr(),
                                     in_bank.d_token_ids.as_ptr().add(so),
-                                    moe_w_s,
-                                    moe_i_s,
+                                    moe_weights_s,
+                                    moe_indices_s,
                                     sm,
                                     count_i32(ds41::N_ROUTED_EXPERTS),
                                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -1993,8 +2058,8 @@ impl Gb300ModelRunner {
                                 ffi::ds_moe_gate_topk(
                                     prefill.gate_logits.as_ptr(),
                                     layer.gate_bias.as_ptr(),
-                                    moe_w_s,
-                                    moe_i_s,
+                                    moe_weights_s,
+                                    moe_indices_s,
                                     sm,
                                     count_i32(ds41::N_ROUTED_EXPERTS),
                                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -2015,8 +2080,8 @@ impl Gb300ModelRunner {
                                 h_norm_s,
                                 layer.expert_ptr_table.as_ptr(),
                                 layer.expert_hbm_mask.as_ptr(),
-                                moe_i_s,
-                                moe_w_s,
+                                moe_indices_s,
+                                moe_weights_s,
                                 moe_a_s,
                                 moe_act_s,
                                 sub_out_f32_s,
@@ -2048,6 +2113,10 @@ impl Gb300ModelRunner {
                         unsafe { prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u) };
                     self.ev_mb_ffn_ready[half_idx].wait_on(ps_st)?;
                     check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "two mutually exclusive FFI branches select exact FP32 or opt-in BF16 wire AllReduce"
+                        )]
                         // SAFETY: exact FP32 AllReduce (default) on High-priority `ps_st`.
                         unsafe {
                             if use_bf16_wire {
@@ -2334,6 +2403,17 @@ impl Gb300ModelRunner {
                 // Rejoin `prefill_compute_stream` back onto `self.stream` for post-loop LM head / DSpark / done_ev.
                 self.ev_mb_sync.record(cs)?;
                 self.ev_mb_sync.wait_on(ps_st)?;
+                Ok(())
+                })();
+                if let Err(err) = mb_res {
+                    // Drain all three participating streams before propagating the error so no
+                    // async kernel on `prefill_compute_stream` or `aux_stream` can race with
+                    // subsequent requests or scratch reuse on `self.stream`.
+                    let _ = self.prefill_compute_stream.sync();
+                    let _ = self.aux_stream.sync();
+                    let _ = self.stream.sync();
+                    return Err(err);
+                }
             } else {
             for lid in 0..active_layers {
             let prof_lid = prof_stages && matches!(lid, 0 | 1 | 2 | 14 | 20 | 26);
@@ -2956,6 +3036,11 @@ impl Gb300ModelRunner {
                         .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
                     let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
                     let comp_len_max = (max_pos_in_strip + 1) / idx.ratio.max(1);
+                    debug_assert!(
+                        cand_mode == 0 || idx.ratio == 1,
+                        "DP-indexer cand_blocks sharding requires idx.ratio == 1 across L20 (cand_mode=1) and L24..36 (cand_mode=2), got ratio={} at layer {lid}",
+                        idx.ratio
+                    );
                     // TP=4 sequence-sharded Lightning Indexer: every rank holds identical `idx_q_bf16`,
                     // `idx_w_f32`, and `index_k`, so each rank computes `1/ws` of the rows (`4x` less
                     // FLOPs & memory BW!) and AllGathers `[sub_m, 640]` `topk_idxs` (~0.35 ms at 8K).
@@ -2966,7 +3051,7 @@ impl Gb300ModelRunner {
                     let use_dp_indexer = self.tp.world_size > 1
                         && sub_m >= 512
                         && comp_len_max > 4096
-                        && (topk_row & 3) == 0;
+                        && topk_row.is_multiple_of(4);
                     let (rank_tok_off, rank_tok_len) = if use_dp_indexer {
                         let chunk = sub_m.div_ceil(self.tp.world_size);
                         let r0 = (self.tp.rank * chunk).min(sub_m);
@@ -3666,10 +3751,12 @@ impl Gb300ModelRunner {
             // `DS_PREFILL_FFN_AR_BF16=1`.
             let t_after_moe = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
             if self.tp.world_size > 1 {
-                static PREFILL_FFN_AR_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let use_bf16_wire = *PREFILL_FFN_AR_BF16
-                    .get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some());
+                let use_bf16_wire = prefill_ffn_ar_bf16();
                 check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "two mutually exclusive FFI branches select exact FP32 or opt-in BF16 wire AllReduce"
+                    )]
                     // SAFETY: `prefill.sub_out_f32` holds `[k, HIDDEN_SIZE]` FP32 local FFN sum.
                     unsafe {
                         if use_bf16_wire {
@@ -3760,16 +3847,16 @@ impl Gb300ModelRunner {
                         lid,
                         k,
                         layer_ms = format_args!("{:.2}", t_end.duration_since(t0).as_secs_f64() * 1e3),
-                        eng_wkv_ms = format_args!("{:.2}", eng_wkv_acc_us as f64 / 1e3),
-                        qkv_ms = format_args!("{:.2}", qkv_acc_us as f64 / 1e3),
-                        comp_ms = format_args!("{:.2}", comp_acc_us as f64 / 1e3),
-                        qproj_ms = format_args!("{:.2}", qproj_acc_us as f64 / 1e3),
-                        idx_ms = format_args!("{:.2}", idx_acc_us as f64 / 1e3),
-                        mla_ms = format_args!("{:.2}", mla_acc_us as f64 / 1e3),
-                        oproj_ms = format_args!("{:.2}", oproj_acc_us as f64 / 1e3),
-                        attn_ar_ms = format_args!("{:.2}", attn_ar_acc_us as f64 / 1e3),
-                        hc_attn_ms = format_args!("{:.2}", hc_attn_acc_us as f64 / 1e3),
-                        shared_hc_ms = format_args!("{:.2}", shared_acc_us as f64 / 1e3),
+                        eng_wkv_ms = format_args!("{:.2}", wide_f64(eng_wkv_acc_us) / 1e3),
+                        qkv_ms = format_args!("{:.2}", wide_f64(qkv_acc_us) / 1e3),
+                        comp_ms = format_args!("{:.2}", wide_f64(comp_acc_us) / 1e3),
+                        qproj_ms = format_args!("{:.2}", wide_f64(qproj_acc_us) / 1e3),
+                        idx_ms = format_args!("{:.2}", wide_f64(idx_acc_us) / 1e3),
+                        mla_ms = format_args!("{:.2}", wide_f64(mla_acc_us) / 1e3),
+                        oproj_ms = format_args!("{:.2}", wide_f64(oproj_acc_us) / 1e3),
+                        attn_ar_ms = format_args!("{:.2}", wide_f64(attn_ar_acc_us) / 1e3),
+                        hc_attn_ms = format_args!("{:.2}", wide_f64(hc_attn_acc_us) / 1e3),
+                        shared_hc_ms = format_args!("{:.2}", wide_f64(shared_acc_us) / 1e3),
                         gate_moe_ms = format_args!("{:.2}", tm.duration_since(ts).as_secs_f64() * 1e3),
                         ffn_ar_ms = format_args!("{:.2}", tar.duration_since(tm).as_secs_f64() * 1e3),
                         post_hc_ms = format_args!("{:.2}", t_end.duration_since(tar).as_secs_f64() * 1e3),
@@ -4701,7 +4788,7 @@ impl Gb300ModelRunner {
                             w_bytes,
                             s_bytes,
                             w_pread,
-                            false,
+                            super::engram_gpu::EngramStreamKind::HighPriority,
                         )?;
                     }
                     gpu_engram_bank = Some(bank_idx);
@@ -5665,10 +5752,12 @@ impl Gb300ModelRunner {
             )?;
 
             if self.tp.world_size > 1 {
-                static PREFILL_FFN_AR_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let use_bf16_wire = *PREFILL_FFN_AR_BF16
-                    .get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some());
+                let use_bf16_wire = prefill_ffn_ar_bf16();
                 check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "two mutually exclusive FFI branches select exact FP32 or opt-in BF16 wire AllReduce"
+                    )]
                     // SAFETY: exact FP32 FFN AllReduce (matches single-seq prefill contract).
                     unsafe {
                         if use_bf16_wire {
@@ -5934,5 +6023,68 @@ impl Gb300ModelRunner {
         self.logit_mask_rows = 0;
         Ok(())
     }
+}
 
+#[cfg(test)]
+mod prefill_sync_tests {
+    use super::{PrefillGpuEngramSync, PrefillGpuEngramSyncGuard};
+
+    #[test]
+    fn guard_drop_signals_failed_for_both_layers() {
+        let sync = PrefillGpuEngramSync::new();
+        {
+            let _guard = PrefillGpuEngramSyncGuard {
+                sync: &sync,
+                armed: true,
+            };
+            // Drop without disarming (models early Err return or unwinding panic).
+        }
+        assert!(
+            sync.wait(0).is_err(),
+            "layer 0 wait must wake with Err after armed guard drops"
+        );
+        assert!(
+            sync.wait(1).is_err(),
+            "layer 1 wait must wake with Err after armed guard drops"
+        );
+    }
+
+    #[test]
+    fn guard_drop_after_partial_ready_still_signals_failed() {
+        let sync = PrefillGpuEngramSync::new();
+        {
+            let _guard = PrefillGpuEngramSyncGuard {
+                sync: &sync,
+                armed: true,
+            };
+            sync.signal_ready(0);
+            // Fails before layer 1 completes.
+        }
+        assert!(
+            sync.wait(1).is_err(),
+            "layer 1 wait must wake with Err when guard drops after layer 0"
+        );
+    }
+
+    #[test]
+    fn disarmed_guard_preserves_ready_ok() {
+        let sync = PrefillGpuEngramSync::new();
+        {
+            let mut guard = PrefillGpuEngramSyncGuard {
+                sync: &sync,
+                armed: true,
+            };
+            sync.signal_ready(0);
+            sync.signal_ready(1);
+            guard.armed = false;
+        }
+        assert!(
+            sync.wait(0).is_ok(),
+            "layer 0 wait must succeed when guard was disarmed"
+        );
+        assert!(
+            sync.wait(1).is_ok(),
+            "layer 1 wait must succeed when guard was disarmed"
+        );
+    }
 }

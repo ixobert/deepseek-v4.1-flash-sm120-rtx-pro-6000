@@ -326,6 +326,31 @@ pub struct GpuEngramShardHandle {
     pub stage_raw_scales: usize,
 }
 
+/// Selects which per-shard CUDA stream/event pair executes a GPU Engram lookup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "each shard owns exactly two CUDA streams (high-priority decode/eng0 and normal-priority background prefill)"
+)]
+pub enum EngramStreamKind {
+    /// High-priority stream (`engram_stream`) for latency-sensitive decode and Chunk-0 Layer-1 Engram.
+    HighPriority,
+    /// Normal-priority stream (`prefill_engram_stream`) for overlapped background prefill Engram so
+    /// large gathers do not preempt active Layer 0..13 compute.
+    PrefillBackground,
+}
+
+impl GpuEngramShardHandle {
+    /// Return the `(stream, done_ev)` raw CUDA handles selected by `stream_kind`.
+    #[inline]
+    pub const fn stream_and_event(self, stream_kind: EngramStreamKind) -> (usize, usize) {
+        match stream_kind {
+            EngramStreamKind::HighPriority => (self.stream, self.done_ev),
+            EngramStreamKind::PrefillBackground => (self.prefill_stream, self.prefill_done_ev),
+        }
+    }
+}
+
 /// Non-owning target device buffer addresses on one rank (decode + 2 prefill ping-pong banks).
 #[derive(Clone, Copy, Debug)]
 pub struct RankEngramDevTargets {
@@ -770,7 +795,7 @@ impl GpuEngramCoordinator {
             s_bytes,
             w_pread,
             dsts,
-            false,
+            EngramStreamKind::HighPriority,
         )
     }
 
@@ -792,7 +817,7 @@ impl GpuEngramCoordinator {
         w_bytes: &[u8],
         s_bytes: &[u8],
         w_pread: Option<(i32, usize)>,
-        use_bg_stream: bool,
+        stream_kind: EngramStreamKind,
     ) -> Result<()> {
         let mut dsts = [std::ptr::null_mut::<u16>(); 4];
         for (r, tgt) in self.targets.iter().enumerate() {
@@ -811,7 +836,7 @@ impl GpuEngramCoordinator {
             s_bytes,
             w_pread,
             dsts,
-            use_bg_stream,
+            stream_kind,
         )
     }
 
@@ -829,7 +854,7 @@ impl GpuEngramCoordinator {
         s_bytes: &[u8],
         w_pread: Option<(i32, usize)>,
         dsts: [*mut u16; 4],
-        use_prefill_stream: bool,
+        stream_kind: EngramStreamKind,
     ) -> Result<()> {
         let n_tokens = token_ids.len();
         ensure!(
@@ -959,11 +984,8 @@ impl GpuEngramCoordinator {
                         unsafe { ffi::ds_cuda_set_device(sh.device_id) },
                         "engram_gpu_set_device",
                     )?;
-                    let stream: ffi::DsStream = addr_ptr_mut(if use_prefill_stream {
-                        sh.prefill_stream
-                    } else {
-                        sh.stream
-                    });
+                    let (stream_addr, ev_addr) = sh.stream_and_event(stream_kind);
+                    let stream: ffi::DsStream = addr_ptr_mut(stream_addr);
                     let cw: *mut u8 = addr_ptr_mut(sh.cache_weights[eng_idx]);
                     let cs: *mut u8 = addr_ptr_mut(sh.cache_scales[eng_idx]);
                     if cnt.n_misses > 0 {
@@ -1042,11 +1064,7 @@ impl GpuEngramCoordinator {
                             "ds_engram_bypass_dequant_bf16",
                         )?;
                     }
-                    let ev: ffi::DsEvent = addr_ptr_mut(if use_prefill_stream {
-                        sh.prefill_done_ev
-                    } else {
-                        sh.done_ev
-                    });
+                    let ev: ffi::DsEvent = addr_ptr_mut(ev_addr);
                     // SAFETY: `ev` and `stream` belong to `sh.device_id`.
                     check_cuda(
                         unsafe { ffi::ds_cuda_event_record(ev, stream) },
@@ -1067,11 +1085,8 @@ impl GpuEngramCoordinator {
             // have completed so future hits can never observe stale GDDR7 weights.
             for (k, sh) in self.shards.iter().enumerate() {
                 if launched[k] {
-                    let stream: ffi::DsStream = addr_ptr_mut(if use_prefill_stream {
-                        sh.prefill_stream
-                    } else {
-                        sh.stream
-                    });
+                    let (stream_addr, _) = sh.stream_and_event(stream_kind);
+                    let stream: ffi::DsStream = addr_ptr_mut(stream_addr);
                     // SAFETY: `stream` is a live non-blocking stream owned by shard `k`.
                     unsafe {
                         let _ = ffi::ds_cuda_stream_sync(stream);
@@ -1091,11 +1106,8 @@ impl GpuEngramCoordinator {
             if !launched[r] {
                 continue;
             }
-            let ev: ffi::DsEvent = addr_ptr_mut(if use_prefill_stream {
-                sh.prefill_done_ev
-            } else {
-                sh.done_ev
-            });
+            let (_, ev_addr) = sh.stream_and_event(stream_kind);
+            let ev: ffi::DsEvent = addr_ptr_mut(ev_addr);
             // SAFETY: `ev` was just recorded above.
             if let Err(err) = check_cuda(
                 unsafe { ffi::ds_cuda_event_sync(ev) },
@@ -1345,6 +1357,36 @@ mod tests {
         assert_eq!(
             mismatches, 0,
             "GPU Engram dequant had {mismatches} bit mismatches out of 65,536 pairs ({first_diff})"
+        );
+    }
+
+    #[test]
+    fn shard_handle_stream_and_event_selection() {
+        let h = GpuEngramShardHandle {
+            device_id: 0,
+            num_sets: 64,
+            max_ops: 64,
+            cache_weights: [0, 0],
+            cache_scales: [0, 0],
+            stream: 0x1000,
+            prefill_stream: 0x2000,
+            done_ev: 0x3000,
+            prefill_done_ev: 0x4000,
+            stage_cache_slots: 0,
+            stage_out_rows: 0,
+            stage_miss_slots_or_bypass_rows: 0,
+            stage_raw_weights: 0,
+            stage_raw_scales: 0,
+        };
+        assert_eq!(
+            h.stream_and_event(EngramStreamKind::HighPriority),
+            (0x1000, 0x3000),
+            "HighPriority must select primary stream and done_ev"
+        );
+        assert_eq!(
+            h.stream_and_event(EngramStreamKind::PrefillBackground),
+            (0x2000, 0x4000),
+            "PrefillBackground must select prefill_stream and prefill_done_ev"
         );
     }
 }

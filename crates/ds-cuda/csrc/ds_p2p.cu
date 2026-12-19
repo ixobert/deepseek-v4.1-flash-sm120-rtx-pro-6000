@@ -29,7 +29,6 @@ static constexpr int P2P_BANKS = 2;
 static constexpr int P2P_MAX_PHASES = 8;
 static constexpr int P2P_MAX_CTAS = 48;
 static constexpr int P2P_SYNC_CTAS = 16;
-static int g_p2p_sync_ctas = P2P_SYNC_CTAS;
 // 336 MiB per GPU (2 banks x 4 peers x 42 MiB):
 // supports up to 84 MiB (88.08 MB) per Two-Shot chunk -> single chunk for k=4096 exact FP32 FFN (83.9 MB),
 // and 2 equal chunks (instead of 3) for k=8192 exact FP32 FFN (167.8 MB)!
@@ -1607,10 +1606,6 @@ int ds_p2p_init(const int* device_ids, int world_size) {
         size_t v = static_cast<size_t>(strtoull(env, nullptr, 10));
         g_p2p_sync_step_min_bytes = v;
     }
-    if (const char* env = getenv("DS_P2P_SYNC_CTAS")) {
-        int v = atoi(env);
-        if (v >= 4 && v <= P2P_MAX_CTAS) g_p2p_sync_ctas = v;
-    }
 
     g_p2p.world_size = world_size;
     g_p2p.initialized = true;
@@ -1670,7 +1665,7 @@ int ds_p2p_allreduce_bf16(
             int n8 = chunk >> 3;
             int slice8 = (n8 + g_p2p.world_size - 1) / g_p2p.world_size;
             if (chunk_bytes >= g_p2p_sync_step_min_bytes) {
-                int ctas = max(1, min(g_p2p_sync_ctas, (slice8 + 255) / 256));
+                int ctas = max(1, min(P2P_SYNC_CTAS, (slice8 + 255) / 256));
                 p2p_allreduce_twoshot_bf16_kernel<true><<<ctas, 256, 0, st>>>(
                     in_bf16 + off, res_ptr, out_bf16 + off, pt, chunk);
             } else {
@@ -1734,7 +1729,7 @@ int ds_p2p_allreduce_f32(
             int n4 = chunk >> 2;
             int slice4 = (n4 + g_p2p.world_size - 1) / g_p2p.world_size;
             if (chunk_bytes >= g_p2p_sync_step_min_bytes) {
-                int ctas = max(1, min(g_p2p_sync_ctas, (slice4 + 255) / 256));
+                int ctas = max(1, min(P2P_SYNC_CTAS, (slice4 + 255) / 256));
                 p2p_allreduce_twoshot_f32_kernel<true><<<ctas, 256, 0, st>>>(
                     in_f32 + off, out_f32 + off, pt, chunk);
             } else {

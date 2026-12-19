@@ -1628,7 +1628,7 @@ pub mod ffi {
             local_vocab: i32,
             stream: DsStream,
         ) -> i32;
-        /// Ring-bijection in-place P2P AllGather of rank-sharded contiguous `int32_t` row slices
+        /// Ring-bijection in-place P2P `AllGather` of rank-sharded contiguous `int32_t` row slices
         /// (`[total_rows, row_elems]`, `row_elems % 4 == 0`), e.g. TP=4 sequence-sharded Lightning Indexer.
         pub fn ds_p2p_allgather_rows_i32(
             rank: i32,

@@ -4385,6 +4385,17 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Disable GDDR7 GPU Engram across rank 0 and all TP followers, falling back to pinned UVA.
+    pub(super) fn disable_engram_gpu_world(&mut self) -> Result<()> {
+        self.engram_gpu_coordinator = None;
+        self.set_engram_gpu_active_local(false)?;
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::SetEngramGpuActive(false))?;
+            followers.wait_all()?;
+        }
+        Ok(())
+    }
+
     /// Finalize the 1-GPU or 4-GPU `GpuEngramCoordinator` after all ranks finish loading.
     /// Validates cross-rank `num_sets`, `max_ops`, and `decode_dev`/`prefill_dev` parity (HIGH-3);
     /// if any rank disagrees or failed allocation, cleanly falls back to pinned UVA across all ranks.
@@ -4440,12 +4451,7 @@ impl Gb300ModelRunner {
             }
         }
         if !all_ok {
-            self.engram_gpu_coordinator = None;
-            self.set_engram_gpu_active_local(false)?;
-            if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::SetEngramGpuActive(false))?;
-                followers.wait_all()?;
-            }
+            self.disable_engram_gpu_world()?;
             return Ok(());
         }
 
