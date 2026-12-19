@@ -5248,39 +5248,6 @@ int ds_bf16_to_f32(
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void add_bf16_to_f32_inplace_vec8_kernel(
-    const uint16_t* __restrict__ src_bf16,
-    float* __restrict__ dst_f32,
-    int n_vec8) {
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_vec8) return;
-    uint4 sv = __ldg(reinterpret_cast<const uint4*>(src_bf16) + idx);
-    const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
-    float2 f0 = __bfloat1622float2(b2[0]);
-    float2 f1 = __bfloat1622float2(b2[1]);
-    float2 f2 = __bfloat1622float2(b2[2]);
-    float2 f3 = __bfloat1622float2(b2[3]);
-    float4* d4 = reinterpret_cast<float4*>(dst_f32);
-    float4 lo = d4[idx * 2];
-    float4 hi = d4[idx * 2 + 1];
-    d4[idx * 2] = make_float4(lo.x + f0.x, lo.y + f0.y, lo.z + f1.x, lo.w + f1.y);
-    d4[idx * 2 + 1] = make_float4(hi.x + f2.x, hi.y + f2.y, hi.z + f3.x, hi.w + f3.y);
-}
-
-int ds_add_bf16_to_f32_inplace(
-    const uint16_t* src_bf16,
-    float* dst_f32,
-    int n_elems,
-    ds_stream_t stream) {
-    if (n_elems <= 0) return 0;
-    int n_vec8 = n_elems >> 3;
-    if (n_vec8 > 0) {
-        add_bf16_to_f32_inplace_vec8_kernel<<<(n_vec8 + 255) / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            src_bf16, dst_f32, n_vec8);
-    }
-    return static_cast<int>(cudaGetLastError());
-}
-
 int ds_hc_post_add_moe_partials_batch_bf16(
     const uint16_t* sub_out,
     const float* moe_w2_partial_f32,

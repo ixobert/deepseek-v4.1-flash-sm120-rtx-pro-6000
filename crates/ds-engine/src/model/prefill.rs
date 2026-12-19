@@ -1956,6 +1956,12 @@ impl Gb300ModelRunner {
                         },
                         "prefill_mb_shared_w2",
                     )?;
+                    check_cuda(
+                        // SAFETY: pre-seeds disjoint `sub_out_f32_s` on `aux_stream` BEFORE `moe_w2` waits `ev_join_ffn`!
+                        // Eliminates `cudaMemsetAsync(0)` + `add_bf16_to_f32` (23.5 GB/chunk dead GDDR7 traffic)!
+                        unsafe { ffi::ds_bf16_to_f32(sub_out_s, sub_out_f32_s, sm * d, aux) },
+                        "prefill_mb_shared_to_f32_aux",
+                    )?;
                     self.ev_join_ffn.record(&self.aux_stream)?;
                     // Router TopK + Routed MXFP4 MoE on `cs` concurrently with shared FFN on `aux_stream`!
                     check_cuda(
@@ -1999,7 +2005,8 @@ impl Gb300ModelRunner {
                         },
                         "prefill_mb_moe_gate_topk",
                     )?;
-                    // Routed MXFP4 MoE for this half using ONLY this half's dead `h_a[so..so+sub_m)`!
+                    // Routed MXFP4 MoE for this half: quant + hist + scatter + W13 run concurrently with
+                    // `aux_stream` shared FFN + `bf16_to_f32`, then `cs` waits `ev_join_ffn` right before W2!
                     check_cuda(
                         // SAFETY: `h_a_s` is dead after `hc_post_attn` and holds `40960 B/tok > 24496 B/tok`
                         // needed by `a_fp8 + act_fp8`; strictly disjoint from the other half's `h_a`!
@@ -2016,7 +2023,8 @@ impl Gb300ModelRunner {
                                 prefill.moe_group_ws.as_ptr().cast_mut(),
                                 prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                                 std::ptr::null_mut(),
-                                1, // Zero `sub_out_f32_s`; shared_w2 BF16 is merged right after join!
+                                self.ev_join_ffn.raw(),
+                                0, // `sub_out_f32_s` is pre-seeded by `aux_stream` before W2 waits `ev_join_ffn`!
                                 sm,
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 count_i32(layer.n_routed_experts),
@@ -2027,14 +2035,6 @@ impl Gb300ModelRunner {
                             )
                         },
                         "prefill_mb_moe_hbm",
-                    )?;
-                    self.ev_join_ffn.wait_on(cs)?;
-                    check_cuda(
-                        // SAFETY: merges disjoint `sub_out_s` (shared_w2 BF16) into `sub_out_f32_s` in exact FP32!
-                        unsafe {
-                            ffi::ds_add_bf16_to_f32_inplace(sub_out_s, sub_out_f32_s, sm * d, cs_raw)
-                        },
-                        "prefill_mb_shared_add_f32",
                     )?;
                     self.ev_mb_ffn_ready[half_idx].record(cs)?;
                     Ok(())
@@ -3487,6 +3487,7 @@ impl Gb300ModelRunner {
                         } else {
                             std::ptr::null_mut()
                         },
+                        std::ptr::null_mut(),
                         0, // sub_out_f32 already holds shared_w2 output in FP32!
                         m,
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
@@ -5648,6 +5649,7 @@ impl Gb300ModelRunner {
                         prefill.sub_out_f32.as_ptr().cast_mut(),
                         prefill.moe_group_ws.as_ptr().cast_mut(),
                         prefill.d_cold_meta_uva.as_ptr().cast_mut(),
+                        std::ptr::null_mut(),
                         std::ptr::null_mut(),
                         0,
                         m,

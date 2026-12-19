@@ -213,12 +213,6 @@ int ds_bf16_to_f32(
     int n_elems,
     ds_stream_t stream);
 
-int ds_add_bf16_to_f32_inplace(
-    const uint16_t* src_bf16,
-    float* dst_f32,
-    int n_elems,
-    ds_stream_t stream);
-
 int ds_hc_post_add_moe_partials_batch_bf16(
     const uint16_t* sub_out,
     const float* moe_w2_partial_f32,
@@ -890,6 +884,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     int32_t* group_ws,                   // [65536] i32 workspace on GPU
     int32_t* cold_meta_uva,              // [1 + 3*384] ATS-pinned cold metadata
     ds_event_t routes_ready_ev,          // recorded after routing, before HBM MoE
+    ds_event_t sub_out_ready_ev,         // optional event waited on right before W2 touches sub_out_f32
     int zero_sub_out,                    // 1 to zero sub_out_f32, 0 if pre-seeded with shared expert
     int m,
     int topk,

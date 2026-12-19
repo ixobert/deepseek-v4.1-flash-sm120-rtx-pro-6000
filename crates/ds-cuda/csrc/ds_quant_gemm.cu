@@ -5889,6 +5889,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     int32_t* group_ws,
     int32_t* cold_meta_uva,
     ds_event_t routes_ready_ev,
+    ds_event_t sub_out_ready_ev,
     int zero_sub_out,
     int m,
     int topk,
@@ -5936,6 +5937,10 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
         a_fp8, a_sf, experts, nullptr, empty_se, moe_weights, group_ws,
         act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
+    if (sub_out_ready_ev != nullptr) {
+        cudaError_t w_err = cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(sub_out_ready_ev), 0);
+        if (w_err != cudaSuccess) return static_cast<int>(w_err);
+    }
     if (zero_sub_out != 0) {
         cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
     }
@@ -5977,6 +5982,10 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
             a_fp8, a_sf, experts, nullptr, empty_se, moe_weights, group_ws,
             act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
+        if (sub_out_ready_ev != nullptr) {
+            cudaError_t w_err = cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(sub_out_ready_ev), 0);
+            if (w_err != cudaSuccess) return static_cast<int>(w_err);
+        }
         if (zero_sub_out != 0) {
             cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
         }
@@ -6012,6 +6021,10 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
             a_f16, experts, nullptr, empty_se, moe_weights, group_ws,
             act_f16, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
+        if (sub_out_ready_ev != nullptr) {
+            cudaError_t w_err = cudaStreamWaitEvent(st, static_cast<cudaEvent_t>(sub_out_ready_ev), 0);
+            if (w_err != cudaSuccess) return static_cast<int>(w_err);
+        }
         if (zero_sub_out != 0) {
             cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
         }
