@@ -2037,9 +2037,12 @@ pub struct Gb300ModelRunner {
     pub tp: TpConfig,
     /// Bound SM120 device handle the runner owns.
     pub device: Gb300Device,
-    /// Main `HBM3e`/`UVa` compute stream.
+    /// Main `HBM3e`/`UVa` compute stream (High priority; also serves as `p2p_stream` during 2-way micro-batched prefill).
     pub stream: CudaStream,
-    /// Auxiliary stream for overlapped work (idle warmup, prefetch).
+    /// Normal-priority compute stream for 2-way micro-batched prefill so High-priority PCIe P2P
+    /// AllReduce kernels on `self.stream` overlap with zero SM-queueing stall.
+    pub prefill_compute_stream: CudaStream,
+    /// Auxiliary stream for overlapped work (idle warmup, prefetch, WindowBlock D2H).
     pub aux_stream: CudaStream,
     /// Low-priority DMA Copy-Engine stream for zero-stall 2-phase async HBM<->UVA hot-swap promotion.
     pub swap_stream: CudaStream,
@@ -2068,6 +2071,20 @@ pub struct Gb300ModelRunner {
     pub ev_fork_shared: CudaEvent,
     /// Event signalled once the routed-FFN branch re-joined `stream`.
     pub ev_join_ffn: CudaEvent,
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` attention output is ready for P2P AllReduce.
+    pub ev_mb_attn_ready: [CudaEvent; 2],
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` attention P2P AllReduce completes.
+    pub ev_mb_attn_done: [CudaEvent; 2],
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` FFN output is ready for FP32 P2P AllReduce.
+    pub ev_mb_ffn_ready: [CudaEvent; 2],
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` FFN FP32 P2P AllReduce completes.
+    pub ev_mb_ffn_done: [CudaEvent; 2],
+    /// Cross-stream event handoff from compute to P2P stream for DP Indexer AllGather.
+    pub ev_mb_idx_ready: CudaEvent,
+    /// Cross-stream event handoff from P2P stream back to compute after DP Indexer AllGather.
+    pub ev_mb_idx_done: CudaEvent,
+    /// Entry/exit fork-join event between `self.stream` and `prefill_compute_stream`.
+    pub ev_mb_sync: CudaEvent,
     /// Per-step pinned Grace arena for metadata, KV tables and request formatting.
     pub step_arena: PinnedArena,
     /// Embedding table in portable pinned host memory (shared across TP ranks via `Arc`).
@@ -3418,6 +3435,7 @@ impl Gb300ModelRunner {
         // SAFETY: initializes per-device cuBLASLt context on the device just bound above.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
+        let prefill_compute_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(16 * 1024 * 1024)?;
@@ -3508,7 +3526,15 @@ impl Gb300ModelRunner {
             ev_fork_ffn: CudaEvent::new()?,
             ev_fork_shared: CudaEvent::new()?,
             ev_join_ffn: CudaEvent::new()?,
+            ev_mb_attn_ready: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_attn_done: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_ffn_ready: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_ffn_done: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_idx_ready: CudaEvent::new()?,
+            ev_mb_idx_done: CudaEvent::new()?,
+            ev_mb_sync: CudaEvent::new()?,
             stream,
+            prefill_compute_stream,
             step_arena,
             embed_weight: None,
             final_norm,
@@ -3723,6 +3749,7 @@ impl Gb300ModelRunner {
         // SAFETY: `ds_cublaslt_init` initializes per-device cuBLASLt handle/workspace for `tp.device_id`.
         check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init")?;
         let stream = device.create_stream_with_priority(StreamPriority::High)?;
+        let prefill_compute_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let aux_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(64 * 1024 * 1024)?;
@@ -4179,7 +4206,15 @@ impl Gb300ModelRunner {
             ev_fork_ffn: CudaEvent::new()?,
             ev_fork_shared: CudaEvent::new()?,
             ev_join_ffn: CudaEvent::new()?,
+            ev_mb_attn_ready: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_attn_done: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_ffn_ready: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_ffn_done: [CudaEvent::new()?, CudaEvent::new()?],
+            ev_mb_idx_ready: CudaEvent::new()?,
+            ev_mb_idx_done: CudaEvent::new()?,
+            ev_mb_sync: CudaEvent::new()?,
             stream,
+            prefill_compute_stream,
             step_arena,
             embed_weight,
             final_norm,

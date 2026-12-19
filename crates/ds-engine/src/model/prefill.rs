@@ -1060,6 +1060,1235 @@ impl Gb300ModelRunner {
                     || start_pos == 49152
                     || start_pos == 114688
                     || start_pos == 237568);
+            static DISABLE_MICROBATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let mb_enabled = !*DISABLE_MICROBATCH
+                .get_or_init(|| std::env::var_os("DS_DISABLE_PREFILL_MICROBATCH").is_some());
+            // 2-Way Micro-Batch Compute || PCIe Gen5 P2P AllReduce Overlap:
+            // Splits `k >= 2048` into two disjoint halves A (`[0..m_a)`) and B (`[m_a..k)`),
+            // running compute on Normal-priority `prefill_compute_stream` while High-priority
+            // `self.stream` executes 32-CTA ring-bijection P2P AllReduces (exact FP32 FFN AR +
+            // BF16 Attn AR + DP Indexer AllGather) concurrently across all 4 GPUs in lockstep!
+            let use_microbatch = mb_enabled
+                && self.tp.world_size > 1
+                && k >= 2048
+                && k <= strip_m
+                && self.layers.iter().all(|l| l.uva_expert_slab.is_none());
+
+            if use_microbatch {
+                let m_a = (k / 2) & !1usize;
+                let m_b = k - m_a;
+                debug_assert!(
+                    m_a >= 1024 && m_b >= 1024 && m_b >= dspark_tail_m,
+                    "micro-batch halves must hold DSpark tail"
+                );
+                // Verify each half's `h_hc` slice (`m_half * 4 * 5120 * 2B`) holds MoE MXFP8 scratch.
+                debug_assert!(
+                    d_u * 2 + ds41::NUM_EXPERTS_PER_TOK * ds41::MOE_INTERMEDIATE_SIZE * 2
+                        <= hc_u * d_u * 2
+                );
+                let halves: [(usize, usize); 2] = [(0, m_a), (m_a, m_b)];
+                let cs = &self.prefill_compute_stream;
+                let cs_raw = cs.raw();
+                let ps_st = &self.stream;
+                let ps_raw = ps_st.raw();
+                let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
+                let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
+                static PREFILL_FFN_AR_BF16_MB: std::sync::OnceLock<bool> =
+                    std::sync::OnceLock::new();
+                let use_bf16_wire = *PREFILL_FFN_AR_BF16_MB
+                    .get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some());
+
+                // Fork `prefill_compute_stream` after any prior work queued on `self.stream`.
+                self.ev_mb_sync.record(ps_st)?;
+                self.ev_mb_sync.wait_on(cs)?;
+
+                // Layer-0 prelude (all k tokens) on `cs`.
+                check_cuda(
+                    // SAFETY: disjoint device ranges owned by `PrefillScratch`, queued on `cs`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            pm_a.cast(),
+                            prefill.d_init_pre.as_ptr().cast(),
+                            k * hc_u * 4,
+                            cs_raw,
+                        )
+                    },
+                    "prefill_mb_init_pre_mix",
+                )?;
+                if let Some(ref embed) = self.embed_weight {
+                    check_cuda(
+                        // SAFETY: live device/UVA buffers sized for `k`, queued on `cs`.
+                        unsafe {
+                            ffi::ds_embed_expand_hc_bf16(
+                                in_bank.d_token_ids.as_ptr(),
+                                embed.as_ptr(),
+                                h_a,
+                                m,
+                                d,
+                                hc,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_embed_expand_hc",
+                    )?;
+                }
+                if let Some(imgs) = encoded_images {
+                    // SAFETY: `h_a` is live for the full chunk on `cs`.
+                    unsafe {
+                        crate::vision::inject_images_into_chunk(imgs, start_pos, k, h_a, cs)?;
+                    }
+                }
+
+                let win_slot_ptr_for = |lid: usize| -> *mut u16 {
+                    let off = (lid * max_b + seq_slot_u) * win_ring_elems;
+                    // SAFETY: fixed offset within `scratch.window_kv`.
+                    unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(off) }
+                };
+
+                let win_kv_prepare = |lid: usize| -> Result<()> {
+                    let win_slot_ptr = win_slot_ptr_for(lid);
+                    check_cuda(
+                        // SAFETY: valid device slabs queued on `cs`.
+                        unsafe {
+                            ffi::ds_prefill_window_kv_prepare_bf16(
+                                win_slot_ptr,
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(start_pos),
+                                count_i32(ds41::SLIDING_WINDOW),
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(PREFILL_WIN_RING),
+                                count_i32(ds41::HEAD_DIM),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_win_kv_prepare",
+                    )
+                };
+
+                let extract_dspark_tail = |lid: usize| -> Result<()> {
+                    debug_assert!(
+                        self.layers[lid].indexer.is_none(),
+                        "L37..L39 must not read cand_blocks"
+                    );
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "offset into `h_a` and kernel launch on `cs`"
+                        )]
+                        // SAFETY: `dspark_tail_off >= m_a`, `h_a[B]` just written by `Post_HC(B, lid-1)`.
+                        unsafe {
+                            ffi::ds_extract_hc_mean_bf16(
+                                h_a.add(dspark_tail_off * hc_u * d_u),
+                                prefill.dspark_main_hidden_ptr(),
+                                count_i32(lid - 37),
+                                3,
+                                count_i32(dspark_tail_m),
+                                d,
+                                hc,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_dspark_extract_hc_mean",
+                    )
+                };
+
+                let run_engram_half = |lid: usize, half_idx: usize| -> Result<()> {
+                    let layer = &self.layers[lid];
+                    if let Some(ref eng) = layer.engram {
+                        if half_idx == 0 {
+                            if let Some(gsync) = gpu_engram_sync {
+                                // Flush both compute and P2P pushbuffers so GPUs finish Layer 0/1..13 while waiting!
+                                let _ = cs.is_idle();
+                                let _ = ps_st.is_idle();
+                                gsync.wait(eng.layer_hash_idx)?;
+                            }
+                            wait_engram(eng.layer_hash_idx)?;
+                        }
+                        let (so, sub_m) = halves[half_idx];
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "engram offset and GEMM launch on `cs`"
+                            )]
+                            // SAFETY: live device buffers sized for `k`, queued on `cs`.
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    in_bank
+                                        .engram_emb_ptr(eng.layer_hash_idx, self.engram_gpu_active)
+                                        .add(so * eng_row),
+                                    eng.wkv.weight.as_ptr(),
+                                    eng.wkv.scale_swizzled.as_ptr(),
+                                    prefill.q_or_shared.as_ptr().cast_mut(),
+                                    count_i32(sub_m),
+                                    count_i32(eng.wkv.n),
+                                    count_i32(eng.wkv.k),
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_engram_wkv",
+                        )?;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "offset into `h_a`/`d_token_ids` and kernel launch on `cs`"
+                            )]
+                            // SAFETY: disjoint half `[so..so+sub_m)` of `h_a`, queued on `cs`.
+                            unsafe {
+                                ffi::ds_engram_gate_masked_bf16(
+                                    h_a.add(so * hc_u * d_u),
+                                    prefill.q_or_shared.as_ptr(),
+                                    eng.q_weight.as_ptr(),
+                                    eng.k_weight.as_ptr(),
+                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    ds41::IMAGE_TOKEN_ID,
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_engram_gate",
+                        )?;
+                        if half_idx == 1 && eng.layer_hash_idx == 1 {
+                            // Both halves finished Layer-14 Engram reads -> release bank for next chunk!
+                            in_bank.engram_done_ev.record(cs)?;
+                        }
+                    }
+                    Ok(())
+                };
+
+                let run_attn_compute_half = |lid: usize, half_idx: usize| -> Result<()> {
+                    let layer = &self.layers[lid];
+                    let rope_ptr = if layer.compress_ratio == 0 {
+                        self.rope_cos_sin_sw.as_ptr()
+                    } else {
+                        self.rope_cos_sin.as_ptr()
+                    };
+                    let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
+                        let clen = self.scratch.compress_max_lens[src];
+                        (
+                            // SAFETY: fixed offset within `compress_kv[src]`.
+                            unsafe {
+                                self.scratch.compress_kv[src]
+                                    .as_ptr()
+                                    .add(seq_slot_u * clen * ds41::HEAD_DIM)
+                            },
+                            count_i32(clen),
+                            count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                        )
+                    } else {
+                        (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
+                    };
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    // SAFETY: all offsets lie strictly within `[0..k)` of `PrefillScratch`.
+                    let (h_a_s, h_norm_s, sub_out_s, pm_a_s, pos_strip, slot_s, topk_s, cand_s) =
+                        unsafe {
+                            (
+                                h_a.add(so * hc_u * d_u),
+                                prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                                prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
+                                pm_a.add(so * hc_u),
+                                in_bank.d_pos_ids.as_ptr().add(so),
+                                in_bank.d_seq_slots.as_ptr().add(so),
+                                prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row),
+                                prefill
+                                    .cand_blocks
+                                    .as_ptr()
+                                    .cast_mut()
+                                    .add(so * ds41::CANDIDATE_TOPK_BLOCKS),
+                            )
+                        };
+
+                    check_cuda(
+                        // SAFETY: disjoint half `[so..so+sub_m)`, queued on `cs`.
+                        unsafe {
+                            ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                h_a_s,
+                                pm_a_s,
+                                layer.attn_norm.as_ptr(),
+                                h_norm_s,
+                                sm,
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_pre_attn_norm",
+                    )?;
+                    check_cuda(
+                        // SAFETY: single-stream cuBLASLt ownership on `cs`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                layer.wq_a_kv.weight.as_ptr(),
+                                layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                prefill.qr.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.wq_a_kv.n),
+                                count_i32(layer.wq_a_kv.k),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_wq_a_kv",
+                    )?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "offset into `qr` and KV scatter launch on `cs`"
+                        )]
+                        // SAFETY: `PREFILL_WIN_RING = 8448 >= 128 + 8192`, zero collision between A & B.
+                        unsafe {
+                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                                prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                                qr_kv_stride,
+                                layer.kv_norm.as_ptr(),
+                                rope_ptr,
+                                pos_strip,
+                                prefill.d_zero_slots.as_ptr(),
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(PREFILL_WIN_RING),
+                                sm,
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                ds41::RMS_NORM_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_kv_scatter",
+                    )?;
+
+                    if let Some(ref idx) = layer.indexer {
+                        if let Some(ref comp) = layer.compressor {
+                            check_cuda(
+                                // SAFETY: live scratch buffers on `cs`.
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        h_norm_s,
+                                        comp.wkv.as_ptr(),
+                                        prefill.comp_kv_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        d,
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_comp_wkv",
+                            )?;
+                            let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
+                                check_cuda(
+                                    // SAFETY: live scratch buffers on `cs`.
+                                    unsafe {
+                                        ffi::ds_cublaslt_bf16_gemm_f32(
+                                            h_norm_s,
+                                            wg.as_ptr(),
+                                            prefill.comp_sc_f32.as_ptr().cast_mut(),
+                                            sm,
+                                            count_i32(ds41::HEAD_DIM),
+                                            d,
+                                            cs_raw,
+                                        )
+                                    },
+                                    "prefill_mb_comp_wgate",
+                                )?;
+                                (
+                                    prefill.comp_sc_f32.as_ptr(),
+                                    self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                                    self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                                )
+                            } else {
+                                (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
+                            };
+                            check_cuda(
+                                // SAFETY: Half A always precedes Half B on `cs` -> causal state exact!
+                                unsafe {
+                                    ffi::ds_compressor_pool_norm_bf16(
+                                        prefill.comp_kv_f32.as_ptr(),
+                                        sc_ptr,
+                                        comp.norm.as_ptr(),
+                                        kv_st_ptr,
+                                        sc_st_ptr,
+                                        pos_strip,
+                                        slot_s,
+                                        prefill.comp_latent.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(comp.ratio),
+                                        ds41::RMS_NORM_EPS,
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_compressor_pool_norm",
+                            )?;
+                            let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
+                            let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
+                            check_cuda(
+                                // SAFETY: live scratch buffers on `cs`.
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        prefill.comp_latent.as_ptr(),
+                                        wk.as_ptr(),
+                                        prefill.idx_k_raw_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        count_i32(ds41::HEAD_DIM),
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_indexer_wk",
+                            )?;
+                            check_cuda(
+                                // SAFETY: live UVM KV slabs on `cs`.
+                                unsafe {
+                                    ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                        prefill.idx_k_raw_f32.as_ptr(),
+                                        kn.as_ptr(),
+                                        prefill.comp_latent.as_ptr(),
+                                        rope_ptr,
+                                        pos_strip,
+                                        slot_s,
+                                        self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
+                                        self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
+                                        count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                        sm,
+                                        count_i32(comp.ratio),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::INDEX_HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        ds41::RMS_NORM_EPS,
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_indexer_append_k",
+                            )?;
+                        }
+                        check_cuda(
+                            // SAFETY: live scratch buffers on `cs`.
+                            unsafe {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    h_norm_s,
+                                    idx.weights_proj.as_ptr(),
+                                    prefill.idx_w_f32.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::INDEX_N_HEADS),
+                                    d,
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_indexer_weights_proj",
+                        )?;
+                        check_cuda(
+                            // SAFETY: live scratch buffers on `cs`.
+                            unsafe {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    layer.wq_b.weight.as_ptr(),
+                                    layer.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.q_or_shared.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_q_norm_wq_b_idx",
+                        )?;
+                        check_cuda(
+                            // SAFETY: live scratch buffers on `cs`.
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                    idx.wq_b.weight.as_ptr(),
+                                    idx.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(idx.wq_b.n),
+                                    count_i32(idx.wq_b.k),
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_indexer_wq_b",
+                        )?;
+                        check_cuda(
+                            // SAFETY: live scratch buffers on `cs`.
+                            unsafe {
+                                ffi::ds_rope_bf16(
+                                    prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                    rope_ptr,
+                                    pos_strip,
+                                    sm,
+                                    count_i32(ds41::INDEX_N_HEADS),
+                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    0,
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_indexer_rope_q",
+                        )?;
+                        let cand_mode = match lid {
+                            ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                            layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                            _ => 0,
+                        };
+                        let max_cand_blocks = self
+                            .scratch
+                            .max_seq_len
+                            .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+                        let max_pos_in_strip = start_pos + so + sub_m.saturating_sub(1);
+                        let comp_len_max = (max_pos_in_strip + 1) / idx.ratio.max(1);
+                        let use_dp_indexer =
+                            sub_m >= 512 && comp_len_max > 4096 && (topk_row & 3) == 0;
+                        let (rank_tok_off, rank_tok_len) = if use_dp_indexer {
+                            let chunk = sub_m.div_ceil(self.tp.world_size);
+                            let r0 = (self.tp.rank * chunk).min(sub_m);
+                            let r1 = (r0 + chunk).min(sub_m);
+                            (r0, r1 - r0)
+                        } else {
+                            (0, sub_m)
+                        };
+                        if rank_tok_len > 0 {
+                            let max_pos_for_rank =
+                                start_pos + so + rank_tok_off + rank_tok_len - 1;
+                            let (score_stride, cand_block_stride, idx_batch) =
+                                prefill_indexer_compact_plan(
+                                    max_pos_for_rank,
+                                    rank_tok_len,
+                                    idx.ratio,
+                                    self.scratch.compress_max_lens[idx.kv_src_idx],
+                                    cand_mode,
+                                    self.scratch.idx_score_scratch.len(),
+                                    self.scratch.cand_block_scores.len(),
+                                );
+                            let mut off = 0usize;
+                            while off < rank_tok_len {
+                                let sub = (rank_tok_len - off).min(idx_batch);
+                                let tok_off = rank_tok_off + off;
+                                check_cuda(
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "indexer slice offsets and launch on `cs`"
+                                    )]
+                                    // SAFETY: live device buffers sized for `sub_m`, queued on `cs`.
+                                    unsafe {
+                                        ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                            prefill.idx_q_bf16.as_ptr().add(tok_off * idx_q_row),
+                                            prefill
+                                                .idx_w_f32
+                                                .as_ptr()
+                                                .add(tok_off * ds41::INDEX_N_HEADS),
+                                            self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                            pos_strip.add(tok_off),
+                                            slot_s.add(tok_off),
+                                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                            cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                            topk_s.add(tok_off * topk_row),
+                                            count_i32(sub),
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(PREFILL_WIN_RING),
+                                            count_i32(ds41::INDEX_TOPK),
+                                            count_i32(idx.ratio),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                            ),
+                                            count_i32(score_stride),
+                                            count_i32(max_cand_blocks),
+                                            count_i32(cand_block_stride),
+                                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                            cand_mode,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            cs_raw,
+                                        )
+                                    },
+                                    "prefill_mb_indexer_score_topk",
+                                )?;
+                                off += sub;
+                            }
+                        }
+                        if use_dp_indexer {
+                            // Strictly serialize all P2P ops on `ps_st` in identical lockstep order!
+                            self.ev_mb_idx_ready.record(cs)?;
+                            self.ev_mb_idx_ready.wait_on(ps_st)?;
+                            check_cuda(
+                                // SAFETY: `topk_s` holds rank's slice; ring-bijection AG runs on `ps_st`.
+                                unsafe {
+                                    ffi::ds_p2p_allgather_rows_i32(
+                                        count_i32(self.tp.rank),
+                                        topk_s,
+                                        sm,
+                                        count_i32(topk_row),
+                                        ps_raw,
+                                    )
+                                },
+                                "prefill_mb_indexer_p2p_allgather_topk",
+                            )?;
+                            self.ev_mb_idx_done.record(ps_st)?;
+                            self.ev_mb_idx_done.wait_on(cs)?;
+                        }
+                    } else {
+                        check_cuda(
+                            // SAFETY: live scratch buffers on `cs`.
+                            unsafe {
+                                ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                    prefill.qr.as_ptr(),
+                                    qr_kv_stride,
+                                    layer.q_norm.as_ptr(),
+                                    layer.wq_b.weight.as_ptr(),
+                                    layer.wq_b.scale_swizzled.as_ptr(),
+                                    prefill.q_or_shared.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(layer.wq_b.n),
+                                    count_i32(layer.wq_b.k),
+                                    ds41::RMS_NORM_EPS,
+                                    cs_raw,
+                                )
+                            },
+                            "prefill_mb_q_norm_wq_b",
+                        )?;
+                        if layer.compress_ratio == 0 {
+                            check_cuda(
+                                // SAFETY: live scratch buffers on `cs`.
+                                unsafe {
+                                    ffi::ds_build_window_topk_idxs_ring(
+                                        pos_strip,
+                                        topk_s,
+                                        sm,
+                                        count_i32(ds41::SLIDING_WINDOW),
+                                        count_i32(PREFILL_WIN_RING),
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_build_window_topk_idxs",
+                            )?;
+                        }
+                    }
+
+                    check_cuda(
+                        // SAFETY: live scratch & KV slabs on `cs`.
+                        unsafe {
+                            ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                                prefill.q_or_shared.as_ptr(),
+                                prefill.prefill_win_kv.as_ptr(),
+                                comp_ptr,
+                                prefill.d_zero_slots.as_ptr(),
+                                layer.attn_sink.as_ptr(),
+                                topk_s,
+                                rope_ptr,
+                                pos_strip,
+                                sm,
+                                count_i32(local_heads),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                count_i32(local_o_groups),
+                                count_i32(PREFILL_WIN_RING),
+                                max_comp,
+                                topk,
+                                size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_sparse_mla",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live scratch buffers on `cs`.
+                        unsafe {
+                            ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                                layer.wo_a.weight.as_ptr(),
+                                layer.wo_a.scale_swizzled.as_ptr(),
+                                prefill.o_lora.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(local_o_groups),
+                                count_i32(ds41::O_LORA_RANK),
+                                count_i32(local_heads * ds41::HEAD_DIM / local_o_groups),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_grouped_wo_a",
+                    )?;
+                    check_cuda(
+                        // SAFETY: writes disjoint `sub_out[so..so+sub_m)` on `cs`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                prefill.o_lora.as_ptr(),
+                                layer.wo_b.weight.as_ptr(),
+                                layer.wo_b.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.wo_b.n),
+                                count_i32(layer.wo_b.k),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_wo_b",
+                    )?;
+                    self.ev_mb_attn_ready[half_idx].record(cs)?;
+                    Ok(())
+                };
+
+                let launch_attn_ar_half = |half_idx: usize| -> Result<()> {
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    // SAFETY: disjoint half `[so..so+sub_m)` of `sub_out`.
+                    let sub_out_s = unsafe { prefill.sub_out.as_ptr().cast_mut().add(so * d_u) };
+                    self.ev_mb_attn_ready[half_idx].wait_on(ps_st)?;
+                    check_cuda(
+                        // SAFETY: `sub_out_s` holds `[sub_m, HIDDEN_SIZE]` BF16 partial attention output.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                count_i32(self.tp.rank),
+                                sub_out_s,
+                                std::ptr::null(),
+                                sub_out_s,
+                                sm * d,
+                                ps_raw,
+                            )
+                        },
+                        "prefill_mb_tp_allreduce_attn",
+                    )?;
+                    self.ev_mb_attn_done[half_idx].record(ps_st)?;
+                    Ok(())
+                };
+
+                let run_ffn_compute_half = |lid: usize, half_idx: usize| -> Result<()> {
+                    let layer = &self.layers[lid];
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    // SAFETY: disjoint half `[so..so+sub_m)` across all full-chunk buffers.
+                    let (
+                        h_a_s,
+                        h_b_strip,
+                        h_norm_s,
+                        sub_out_s,
+                        sub_out_f32_s,
+                        pm_a_s,
+                        pm_b_strip,
+                        post_s,
+                        comb_s,
+                        moe_a_s,
+                        moe_act_s,
+                        moe_w_s,
+                        moe_i_s,
+                    ) = unsafe {
+                        let ha = h_a.add(so * hc_u * d_u);
+                        (
+                            ha,
+                            h_b.add(so * hc_u * d_u),
+                            prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                            prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
+                            prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u),
+                            pm_a.add(so * hc_u),
+                            pm_b.add(so * hc_u),
+                            prefill.post_mix.as_ptr().cast_mut().add(so * hc_u),
+                            prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u),
+                            ha,
+                            ha.add(sub_m * d_u),
+                            prefill
+                                .moe_weights
+                                .as_ptr()
+                                .cast_mut()
+                                .add(so * ds41::NUM_EXPERTS_PER_TOK),
+                            prefill
+                                .moe_indices
+                                .as_ptr()
+                                .cast_mut()
+                                .add(so * ds41::NUM_EXPERTS_PER_TOK),
+                        )
+                    };
+
+                    self.ev_mb_attn_done[half_idx].wait_on(cs)?;
+                    check_cuda(
+                        // SAFETY: disjoint half `[so..so+sub_m)`, queued on `cs`.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_a_s,
+                                layer.hc_attn_fn.as_ptr(),
+                                layer.hc_attn_scale.as_ptr(),
+                                layer.hc_attn_base.as_ptr(),
+                                pm_b_strip,
+                                post_s,
+                                comb_s,
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_attn_mixes",
+                    )?;
+                    check_cuda(
+                        // SAFETY: consumes `sub_out_s` & `h_a_s`, writes `h_b_strip` & `h_norm_s` + aux FP8.
+                        unsafe {
+                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                sub_out_s,
+                                std::ptr::null_mut(),
+                                h_a_s,
+                                post_s,
+                                comb_s,
+                                h_b_strip,
+                                pm_b_strip,
+                                layer.ffn_norm.as_ptr(),
+                                h_norm_s,
+                                sm,
+                                0,
+                                0,
+                                4,
+                                ds41::RMS_NORM_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_post_attn_pre_ffn_norm",
+                    )?;
+                    // Shared expert -> `sub_out_s` -> `sub_out_f32_s`
+                    check_cuda(
+                        // SAFETY: reads prequant aux FP8 written immediately above on `cs`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                layer.shared_w13.weight.as_ptr(),
+                                layer.shared_w13.scale_swizzled.as_ptr(),
+                                prefill.ffn_gate.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.shared_w13.n),
+                                count_i32(layer.shared_w13.k),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_shared_w13",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live scratch on `cs`.
+                        unsafe {
+                            ffi::ds_swiglu_stacked_mxfp8_aux(
+                                prefill.ffn_gate.as_ptr(),
+                                sm,
+                                count_i32(layer.shared_w2.k),
+                                ds41::SWIGLU_LIMIT,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_shared_swiglu",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `sub_out_s` is free after `hc_post_attn`, disjoint from other half!
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                layer.shared_w2.weight.as_ptr(),
+                                layer.shared_w2.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.shared_w2.n),
+                                count_i32(layer.shared_w2.k),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_shared_w2",
+                    )?;
+                    check_cuda(
+                        // SAFETY: converts disjoint `sub_out_s` -> `sub_out_f32_s` on `cs`.
+                        unsafe { ffi::ds_bf16_to_f32(sub_out_s, sub_out_f32_s, sm * d, cs_raw) },
+                        "prefill_mb_shared_to_f32",
+                    )?;
+                    check_cuda(
+                        // SAFETY: disjoint half `[so..so+sub_m)`, queued on `cs`.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_b_strip,
+                                layer.hc_ffn_fn.as_ptr(),
+                                layer.hc_ffn_scale.as_ptr(),
+                                layer.hc_ffn_base.as_ptr(),
+                                pm_a_s,
+                                post_s,
+                                comb_s,
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_ffn_mixes",
+                    )?;
+                    // Router gate + TopK for this half
+                    check_cuda(
+                        // SAFETY: live scratch on `cs`.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                h_norm_s,
+                                layer.gate_weight.as_ptr(),
+                                prefill.gate_logits.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(ds41::N_ROUTED_EXPERTS),
+                                d,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_moe_gate_proj",
+                    )?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "offset into `d_token_ids` and router topk launch on `cs`"
+                        )]
+                        // SAFETY: live scratch on `cs`.
+                        unsafe {
+                            if !in_bank.in_flight_images.is_empty()
+                                && let Some(ref bias_vl) = layer.gate_bias_vl
+                            {
+                                ffi::ds_moe_gate_topk_vl(
+                                    prefill.gate_logits.as_ptr(),
+                                    layer.gate_bias.as_ptr(),
+                                    bias_vl.as_ptr(),
+                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    moe_w_s,
+                                    moe_i_s,
+                                    sm,
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    ds41::ROUTED_SCALING_FACTOR,
+                                    ds41::IMAGE_TOKEN_ID,
+                                    1,
+                                    cs_raw,
+                                )
+                            } else {
+                                ffi::ds_moe_gate_topk(
+                                    prefill.gate_logits.as_ptr(),
+                                    layer.gate_bias.as_ptr(),
+                                    moe_w_s,
+                                    moe_i_s,
+                                    sm,
+                                    count_i32(ds41::N_ROUTED_EXPERTS),
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    ds41::ROUTED_SCALING_FACTOR,
+                                    cs_raw,
+                                )
+                            }
+                        },
+                        "prefill_mb_moe_gate_topk",
+                    )?;
+                    // Routed MXFP4 MoE for this half using ONLY this half's dead `h_a[so..so+sub_m)`!
+                    check_cuda(
+                        // SAFETY: `h_a_s` is dead after `hc_post_attn` and holds `40960 B/tok > 24496 B/tok`
+                        // needed by `a_fp8 + act_fp8`; strictly disjoint from the other half's `h_a`!
+                        unsafe {
+                            ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                                h_norm_s,
+                                layer.expert_ptr_table.as_ptr(),
+                                layer.expert_hbm_mask.as_ptr(),
+                                moe_i_s,
+                                moe_w_s,
+                                moe_a_s,
+                                moe_act_s,
+                                sub_out_f32_s,
+                                prefill.moe_group_ws.as_ptr().cast_mut(),
+                                prefill.d_cold_meta_uva.as_ptr().cast_mut(),
+                                std::ptr::null_mut(),
+                                0, // `sub_out_f32_s` already holds shared_w2 in FP32!
+                                sm,
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                count_i32(layer.n_routed_experts),
+                                d,
+                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                ds41::SWIGLU_LIMIT,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_moe_hbm",
+                    )?;
+                    self.ev_mb_ffn_ready[half_idx].record(cs)?;
+                    Ok(())
+                };
+
+                let launch_ffn_ar_half = |half_idx: usize| -> Result<()> {
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    // SAFETY: disjoint half `[so..so+sub_m)` of `sub_out_f32`.
+                    let sub_out_f32_s =
+                        unsafe { prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u) };
+                    self.ev_mb_ffn_ready[half_idx].wait_on(ps_st)?;
+                    check_cuda(
+                        // SAFETY: exact FP32 AllReduce (default) on High-priority `ps_st`.
+                        unsafe {
+                            if use_bf16_wire {
+                                ffi::ds_p2p_allreduce_f32_via_bf16(
+                                    count_i32(self.tp.rank),
+                                    sub_out_f32_s,
+                                    sub_out_f32_s,
+                                    sm * d,
+                                    ps_raw,
+                                )
+                            } else {
+                                ffi::ds_p2p_allreduce_f32(
+                                    count_i32(self.tp.rank),
+                                    sub_out_f32_s,
+                                    sub_out_f32_s,
+                                    sm * d,
+                                    ps_raw,
+                                )
+                            }
+                        },
+                        "prefill_mb_tp_allreduce_ffn",
+                    )?;
+                    self.ev_mb_ffn_done[half_idx].record(ps_st)?;
+                    Ok(())
+                };
+
+                let run_post_hc_half = |half_idx: usize| -> Result<()> {
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    self.ev_mb_ffn_done[half_idx].wait_on(cs)?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "half offsets into HC buffers and post-HC launch on `cs`"
+                        )]
+                        // SAFETY: disjoint half `[so..so+sub_m)` after `FFN_AR(half)` completed.
+                        unsafe {
+                            ffi::ds_hc_post_add_f32_bf16(
+                                std::ptr::null(),
+                                prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u),
+                                h_b.add(so * hc_u * d_u),
+                                prefill.post_mix.as_ptr().add(so * hc_u),
+                                prefill.comb_mix.as_ptr().add(so * hc_u * hc_u),
+                                h_a.add(so * hc_u * d_u),
+                                sm,
+                                d,
+                                hc,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_post_ffn_add_f32",
+                    )
+                };
+
+                let launch_win_kv_aux = |lid: usize| -> Result<()> {
+                    let win_slot_ptr = win_slot_ptr_for(lid);
+                    self.ev_fork_attn.record(cs)?;
+                    self.ev_fork_attn.wait_on(&self.aux_stream)?;
+                    if !win_bounce_win_ptr.is_null() {
+                        let chunk_end = start_pos + k;
+                        for (bounce_slot, &b_idx) in block_ids.iter().enumerate() {
+                            let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
+                            if b_end > start_pos && b_end <= chunk_end {
+                                let ring_blk_off =
+                                    ((b_idx * PREFIX_WIN_BLOCK) % PREFILL_WIN_RING) * ds41::HEAD_DIM;
+                                let dst_off = bounce_slot * win_blk_elems + lid * blk_elems;
+                                check_cuda(
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "ring/bounce offsets and async D2H on `aux_stream`"
+                                    )]
+                                    // SAFETY: `PREFILL_WIN_RING >= 128 + 8192` keeps all `k` tokens intact!
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_d2h(
+                                            win_bounce_win_ptr.add(dst_off).cast(),
+                                            prefill.prefill_win_kv.as_ptr().add(ring_blk_off).cast(),
+                                            blk_elems * 2,
+                                            aux,
+                                        )
+                                    },
+                                    "prefill_mb_blk_save_win_kv",
+                                )?;
+                            }
+                        }
+                    }
+                    check_cuda(
+                        // SAFETY: live KV ring buffers on `aux_stream`.
+                        unsafe {
+                            ffi::ds_prefill_window_kv_commit_bf16(
+                                prefill.prefill_win_kv.as_ptr(),
+                                win_slot_ptr,
+                                count_i32(start_pos),
+                                m,
+                                count_i32(PREFILL_WIN_RING),
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(ds41::HEAD_DIM),
+                                aux,
+                            )
+                        },
+                        "prefill_mb_win_kv_commit_aux",
+                    )?;
+                    self.ev_join_kv.record(&self.aux_stream)?;
+                    Ok(())
+                };
+
+                let run_last_kv_only_half = |lid: usize, half_idx: usize| -> Result<()> {
+                    let layer = &self.layers[lid];
+                    let rope_ptr = if layer.compress_ratio == 0 {
+                        self.rope_cos_sin_sw.as_ptr()
+                    } else {
+                        self.rope_cos_sin.as_ptr()
+                    };
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "half offsets for last-layer KV-only fast path on `cs`"
+                        )]
+                        // SAFETY: live scratch buffers on `cs`.
+                        unsafe {
+                            ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                                h_a.add(so * hc_u * d_u),
+                                pm_a.add(so * hc_u),
+                                layer.attn_norm.as_ptr(),
+                                prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                                sm,
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_last_pre_attn_norm",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live scratch buffers on `cs`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                layer.wq_a_kv.weight.as_ptr(),
+                                layer.wq_a_kv.scale_swizzled.as_ptr(),
+                                prefill.qr.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.wq_a_kv.n),
+                                count_i32(layer.wq_a_kv.k),
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_last_wq_a_kv",
+                    )?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "offset into `qr`/`d_pos_ids` for last-layer KV scatter on `cs`"
+                        )]
+                        // SAFETY: live scratch buffers on `cs`.
+                        unsafe {
+                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                                prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                                qr_kv_stride,
+                                layer.kv_norm.as_ptr(),
+                                rope_ptr,
+                                in_bank.d_pos_ids.as_ptr().add(so),
+                                prefill.d_zero_slots.as_ptr(),
+                                prefill.prefill_win_kv.as_ptr().cast_mut(),
+                                count_i32(PREFILL_WIN_RING),
+                                sm,
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                ds41::RMS_NORM_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_last_kv_scatter",
+                    )
+                };
+
+                // Prelude: prepare Layer 0 window KV + compute Half A attention on `cs`.
+                win_kv_prepare(0)?;
+                run_attn_compute_half(0, 0)?;
+
+                for lid in 0..active_layers {
+                    let is_last = lid + 1 == n_layers;
+                    flight.set_layer(Some(byte_u8(lid)));
+                    flight.set_subop(FlightSubop::GpuExec);
+
+                    // Step 1: Attn_AR(A, lid) on `ps_st` || Post_HC(B, lid-1) + Engram(B, lid) + Attn(B, lid) on `cs`
+                    launch_attn_ar_half(0)?;
+                    if lid > 0 {
+                        run_post_hc_half(1)?;
+                    }
+                    if need_dspark_seed && (37..=39).contains(&lid) {
+                        extract_dspark_tail(lid)?;
+                    }
+                    run_engram_half(lid, 1)?;
+                    run_attn_compute_half(lid, 1)?;
+
+                    // Both halves finished writing `prefill_win_kv[lid]` -> D2H + commit on `aux_stream`!
+                    launch_win_kv_aux(lid)?;
+
+                    // Step 2: Attn_AR(B, lid) on `ps_st` || FFN_Compute(A, lid) on `cs`
+                    launch_attn_ar_half(1)?;
+                    run_ffn_compute_half(lid, 0)?;
+
+                    // Step 3: FFN_AR(A, lid) on `ps_st` || FFN_Compute(B, lid) on `cs`
+                    launch_ffn_ar_half(0)?;
+                    run_ffn_compute_half(lid, 1)?;
+
+                    // Step 4: FFN_AR(B, lid) on `ps_st` || Post_HC(A, lid) + NextLayer Attn(A) on `cs`
+                    launch_ffn_ar_half(1)?;
+                    if is_last {
+                        self.ev_join_kv.wait_on(cs)?;
+                        self.ev_mb_ffn_done[1].wait_on(cs)?;
+                        if is_final {
+                            let last = k - 1;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "final-token offsets for Layer-39 final norm on `cs`"
+                                )]
+                                // SAFETY: `last = k - 1` lies in Half B, `FFN_AR(B, 39)` just completed.
+                                unsafe {
+                                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                        std::ptr::null(),
+                                        prefill.sub_out_f32.as_ptr().cast_mut().add(last * d_u),
+                                        h_b.add(last * hc_u * d_u),
+                                        prefill.post_mix.as_ptr().add(last * hc_u),
+                                        prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
+                                        h_a.add(last * hc_u * d_u),
+                                        pm_a.add(last * hc_u),
+                                        self.final_norm.as_ptr(),
+                                        prefill.h_norm.as_ptr().cast_mut(),
+                                        1,
+                                        1,
+                                        0,
+                                        0,
+                                        ds41::RMS_NORM_EPS,
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_hc_post_ffn_final_norm_last",
+                            )?;
+                        }
+                        break;
+                    }
+
+                    let next_lid = lid + 1;
+                    let next_is_last = next_lid + 1 == n_layers;
+                    run_post_hc_half(0)?;
+                    self.ev_join_kv.wait_on(cs)?;
+                    win_kv_prepare(next_lid)?;
+
+                    if next_is_last && !is_final && self.layers[next_lid].compressor.is_none() {
+                        // Overlap Layer 39 KV-only Half A behind `FFN_AR(B, 38)`!
+                        run_last_kv_only_half(next_lid, 0)?;
+                        run_post_hc_half(1)?;
+                        if need_dspark_seed {
+                            extract_dspark_tail(next_lid)?;
+                        }
+                        run_last_kv_only_half(next_lid, 1)?;
+                        launch_win_kv_aux(next_lid)?;
+                        self.ev_join_kv.wait_on(cs)?;
+                        break;
+                    }
+
+                    run_engram_half(next_lid, 0)?;
+                    run_attn_compute_half(next_lid, 0)?;
+                }
+
+                // Rejoin `prefill_compute_stream` back onto `self.stream` for post-loop LM head / DSpark / done_ev.
+                self.ev_mb_sync.record(cs)?;
+                self.ev_mb_sync.wait_on(ps_st)?;
+            } else {
             for lid in 0..active_layers {
             let prof_lid = prof_stages && matches!(lid, 0 | 1 | 2 | 14 | 20 | 26);
             let t_pf_l0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
@@ -2500,6 +3729,7 @@ impl Gb300ModelRunner {
                         "PROFILE_PREFILL_LAYER"
                     );
                 }
+            }
             }
             }
             Ok(())
