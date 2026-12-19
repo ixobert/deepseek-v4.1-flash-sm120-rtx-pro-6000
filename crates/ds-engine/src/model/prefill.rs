@@ -11,6 +11,59 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
 
 use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32, Arc, tp4};
 
+/// Lock-free per-layer readiness barrier for Chunk-0 overlapped GPU Engram population.
+/// Rank 0's background thread populates `eng_idx = 0` while all 4 GPUs execute Layer 0,
+/// and `eng_idx = 1` while all 4 GPUs execute Layers 1..13, eliminating synchronous
+/// pre-Layer-0 Engram blocking!
+#[derive(Debug)]
+pub(super) struct PrefillGpuEngramSync {
+    ready: [std::sync::atomic::AtomicBool; 2],
+    failed: std::sync::atomic::AtomicBool,
+}
+
+impl PrefillGpuEngramSync {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self {
+            ready: [
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+            ],
+            failed: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub(super) fn signal_ready(&self, eng_idx: usize) {
+        self.ready[eng_idx].store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn signal_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.ready[0].store(true, Ordering::Release);
+        self.ready[1].store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(super) fn wait(&self, eng_idx: usize) -> Result<()> {
+        let mut spins = 0u32;
+        while !self.ready[eng_idx].load(Ordering::Acquire) {
+            if spins < 256 {
+                std::hint::spin_loop();
+                spins += 1;
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        ensure!(
+            !self.failed.load(Ordering::Acquire),
+            "background GPU Engram population failed for layer {eng_idx}"
+        );
+        Ok(())
+    }
+}
+
 /// One sequence's final short-suffix (`1..=128` tokens) item for packed multi-sequence prefill.
 #[derive(Debug, Clone, Copy)]
 pub struct PackedPrefillItem<'a> {
@@ -254,6 +307,8 @@ impl Gb300ModelRunner {
             let k = tokens.len();
 
             let mut gpu_engram_bank: Option<usize> = None;
+            let mut gpu_engram_sync: Option<Arc<PrefillGpuEngramSync>> = None;
+            let mut gpu_cur_plan: Option<(usize, Arc<PrefillGpuEngramSync>)> = None;
             let mut gpu_next_plan: Option<(usize, &[u32], [i64; 3], u64)> = None;
             let pregathered: Option<Arc<[Vec<u16>; 2]>> =
                 if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
@@ -275,59 +330,26 @@ impl Gb300ModelRunner {
                             });
                             (ps.max_m, hit)
                         };
-                        let (bank_idx, end_hist) = if let Some(pref) = pref_hit {
+                        let mut end_hist = init_hist;
+                        for &tid in &tokens[k.saturating_sub(3)..] {
+                            let cid = hasher.compress_id(tid);
+                            end_hist = [end_hist[1], end_hist[2], cid];
+                        }
+                        let bank_idx = if let Some(pref) = pref_hit {
                             // Cross-chunk GPU Engram prefetch HIT: bank is already populated on all 4 GPUs!
-                            let mut ch = init_hist;
-                            for &tid in &tokens[k.saturating_sub(3)..] {
-                                let cid = hasher.compress_id(tid);
-                                ch = [ch[1], ch[2], cid];
-                            }
-                            (pref.bank_idx, ch)
+                            pref.bank_idx
                         } else {
-                            let mut hists = Vec::with_capacity(k);
-                            let mut cur_h = init_hist;
-                            for &tid in tokens {
-                                hists.push(cur_h);
-                                let cid = hasher.compress_id(tid);
-                                cur_h = [cur_h[1], cur_h[2], cid];
-                            }
+                            // Chunk-0 / single-chunk miss: overlap `eng_idx=0` behind Layer 0 and
+                            // `eng_idx=1` behind Layers 1..13 on the background coordinator thread!
                             let b_idx = self
                                 .prefill_scratch
                                 .as_ref()
                                 .expect("prefill_scratch checked Some")
                                 .input_bank_idx;
-                            let coord = self
-                                .engram_gpu_coordinator
-                                .as_mut()
-                                .expect("checked Some above");
-                            // Ensure all ranks have finished Layer-14 reads of `b_idx` from any prior chunk.
-                            coord.sync_prefill_bank_all_ranks(b_idx)?;
-                            for eng_idx in 0..2 {
-                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-                                #[expect(
-                                    clippy::multiple_unsafe_ops_per_block,
-                                    reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
-                                )]
-                                // SAFETY: `self.store` owns the immutable mmap backing these views.
-                                let (w_bytes, s_bytes) = unsafe {
-                                    (
-                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                                    )
-                                };
-                                let w_pread = self.engram_table_fds.map(|f| f[eng_idx]);
-                                coord.populate_prefill_layer(
-                                    b_idx,
-                                    eng_idx,
-                                    tokens,
-                                    &hists,
-                                    hasher,
-                                    w_bytes,
-                                    s_bytes,
-                                    w_pread,
-                                )?;
-                            }
-                            (b_idx, cur_h)
+                            let sync = Arc::new(PrefillGpuEngramSync::new());
+                            gpu_engram_sync = Some(Arc::clone(&sync));
+                            gpu_cur_plan = Some((b_idx, sync));
+                            b_idx
                         };
                         if !self.in_warmup && !self.is_probe_mode && !is_final
                             && let Some(nt) = next_tokens
@@ -385,12 +407,12 @@ impl Gb300ModelRunner {
             let rng_snap = *rng_state;
             let in_warmup = self.in_warmup;
             let engram_fds = self.engram_table_fds;
-            let bg_gpu_engram = if let (Some(plan), Some(ptrs), Some(hasher)) =
-                (gpu_next_plan, self.engram_table_ptrs, self.engram_hasher.clone())
+            let bg_gpu_engram = if (gpu_cur_plan.is_some() || gpu_next_plan.is_some())
+                && let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.clone())
             {
                 self.engram_gpu_coordinator
                     .take()
-                    .map(|coord| (coord, plan, ptrs, engram_fds, hasher))
+                    .map(|coord| (coord, gpu_cur_plan, gpu_next_plan, ptrs, engram_fds, hasher))
             } else {
                 None
             };
@@ -398,49 +420,97 @@ impl Gb300ModelRunner {
             let bg_gpu_prefetched_ok = std::sync::atomic::AtomicBool::new(false);
 
             let out = std::thread::scope(|scope| {
-                let bg_handle = bg_gpu_engram.map(|(mut coord, (nb_idx, nt, init_nh, _), ptrs, fds, hasher)| {
+                let bg_handle = bg_gpu_engram.map(|(mut coord, cur_plan, next_plan, ptrs, fds, hasher)| {
                     let ok_ref = &bg_gpu_prefetched_ok;
                     scope.spawn(move || {
-                        let ok = (|| -> Result<()> {
-                            coord.sync_prefill_bank_all_ranks(nb_idx)?;
-                            let nk = nt.len();
-                            let mut nhists = Vec::with_capacity(nk);
-                            let mut ch = init_nh;
-                            for &tid in nt {
-                                nhists.push(ch);
-                                let cid = hasher.compress_id(tid);
-                                ch = [ch[1], ch[2], cid];
+                        let mut cur_ok = true;
+                        if let Some((b_idx, cur_sync)) = cur_plan {
+                            let res = (|| -> Result<()> {
+                                coord.sync_prefill_bank_all_ranks(b_idx)?;
+                                let mut chists = Vec::with_capacity(k);
+                                let mut ch = init_hist;
+                                for &tid in tokens {
+                                    chists.push(ch);
+                                    let cid = hasher.compress_id(tid);
+                                    ch = [ch[1], ch[2], cid];
+                                }
+                                for eng_idx in 0..2 {
+                                    let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                                    )]
+                                    // SAFETY: `self.store` owns the immutable mmap backing these views.
+                                    let (w_bytes, s_bytes) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                            std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                        )
+                                    };
+                                    let w_pread = fds.map(|f| f[eng_idx]);
+                                    coord.populate_prefill_layer(
+                                        b_idx,
+                                        eng_idx,
+                                        tokens,
+                                        &chists,
+                                        &hasher,
+                                        w_bytes,
+                                        s_bytes,
+                                        w_pread,
+                                        eng_idx == 1,
+                                    )?;
+                                    cur_sync.signal_ready(eng_idx);
+                                }
+                                Ok(())
+                            })();
+                            if res.is_err() {
+                                cur_ok = false;
+                                cur_sync.signal_failed();
                             }
-                            for eng_idx in 0..2 {
-                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-                                #[expect(
-                                    clippy::multiple_unsafe_ops_per_block,
-                                    reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
-                                )]
-                                // SAFETY: `self.store` owns the immutable mmap backing these views.
-                                let (w_bytes, s_bytes) = unsafe {
-                                    (
-                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                                    )
-                                };
-                                let w_pread = fds.map(|f| f[eng_idx]);
-                                coord.populate_prefill_layer(
-                                    nb_idx,
-                                    eng_idx,
-                                    nt,
-                                    &nhists,
-                                    &hasher,
-                                    w_bytes,
-                                    s_bytes,
-                                    w_pread,
-                                )?;
+                        }
+                        if cur_ok && let Some((nb_idx, nt, init_nh, _)) = next_plan {
+                            let ok = (|| -> Result<()> {
+                                coord.sync_prefill_bank_all_ranks(nb_idx)?;
+                                let nk = nt.len();
+                                let mut nhists = Vec::with_capacity(nk);
+                                let mut ch = init_nh;
+                                for &tid in nt {
+                                    nhists.push(ch);
+                                    let cid = hasher.compress_id(tid);
+                                    ch = [ch[1], ch[2], cid];
+                                }
+                                for eng_idx in 0..2 {
+                                    let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                                    )]
+                                    // SAFETY: `self.store` owns the immutable mmap backing these views.
+                                    let (w_bytes, s_bytes) = unsafe {
+                                        (
+                                            std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                            std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                        )
+                                    };
+                                    let w_pread = fds.map(|f| f[eng_idx]);
+                                    coord.populate_prefill_layer(
+                                        nb_idx,
+                                        eng_idx,
+                                        nt,
+                                        &nhists,
+                                        &hasher,
+                                        w_bytes,
+                                        s_bytes,
+                                        w_pread,
+                                        true,
+                                    )?;
+                                }
+                                Ok(())
+                            })()
+                            .is_ok();
+                            if ok {
+                                ok_ref.store(true, std::sync::atomic::Ordering::Release);
                             }
-                            Ok(())
-                        })()
-                        .is_ok();
-                        if ok {
-                            ok_ref.store(true, std::sync::atomic::Ordering::Release);
                         }
                         coord
                     })
@@ -461,6 +531,7 @@ impl Gb300ModelRunner {
                         in_warmup,
                         pregathered_engram: pregathered.clone(),
                         gpu_engram_bank,
+                        gpu_engram_sync: gpu_engram_sync.clone(),
                         encoded_images: encoded_images.map(<[crate::vision::EncodedImage]>::to_vec),
                     }) {
                         if let Some(h) = bg_handle
@@ -486,6 +557,7 @@ impl Gb300ModelRunner {
                     rng_state,
                     pregathered.as_deref(),
                     gpu_engram_bank,
+                    gpu_engram_sync.as_deref(),
                 );
                 let step_out = if let Some(ref followers) = self.tp_followers {
                     let f_res = followers.wait_all();
@@ -545,6 +617,7 @@ impl Gb300ModelRunner {
                 rng_state,
                 None,
                 None,
+                None,
             )
         }
     }
@@ -577,6 +650,7 @@ impl Gb300ModelRunner {
         rng_state: &mut u64,
         pregathered_engram: Option<&[Vec<u16>; 2]>,
         gpu_engram_bank: Option<usize>,
+        gpu_engram_sync: Option<&PrefillGpuEngramSync>,
     ) -> Result<(u32, [i64; 3])> {
         let k = tokens.len();
         ensure!(
@@ -1057,6 +1131,11 @@ impl Gb300ModelRunner {
             // Engram at layers 1 & 14 in <=strip_m strips (reusing q_or_shared!).
             if let Some(ref eng) = layer.engram {
                 let t_eng0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
+                if let Some(gsync) = gpu_engram_sync {
+                    // Flush Layer-0/1..13 pushbuffer immediately so GPU executes while waiting for Engram.
+                    let _ = self.stream.is_idle();
+                    gsync.wait(eng.layer_hash_idx)?;
+                }
                 wait_engram(eng.layer_hash_idx)?;
                 let mut so = 0usize;
                 while so < k {
@@ -3345,6 +3424,7 @@ impl Gb300ModelRunner {
                             w_bytes,
                             s_bytes,
                             w_pread,
+                            false,
                         )?;
                     }
                     gpu_engram_bank = Some(bank_idx);

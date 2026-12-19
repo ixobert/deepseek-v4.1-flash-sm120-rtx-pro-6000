@@ -173,10 +173,15 @@ pub struct GpuEngramShard {
     pub cache_weights: [DeviceBuf<u8>; 2],
     /// `[2]` GDDR7 scale slabs (`num_sets * 4 * 8` bytes per layer).
     pub cache_scales: [DeviceBuf<u8>; 2],
-    /// Dedicated non-blocking stream (independent of `self.stream` so CUDA graphs never contend).
+    /// Dedicated high-priority non-blocking stream for decode Engram lookups.
     pub stream: CudaStream,
+    /// Dedicated normal-priority non-blocking stream for background prefill Engram lookups
+    /// so overlapped large prefill gathers never preempt active Layer 0..13 compute.
+    pub prefill_stream: CudaStream,
     /// Completion event recorded after `insert + gather + bypass` on `self.stream`.
     pub done_ev: CudaEvent,
+    /// Completion event recorded after `insert + gather + bypass` on `self.prefill_stream`.
+    pub prefill_done_ev: CudaEvent,
     /// Pinned gather cache slot indices (`[max_ops]`).
     pub stage_cache_slots: UvaPinnedBuf<u32>,
     /// Pinned gather linear output row indices `tok * 24 + col` (`[max_ops]`).
@@ -233,7 +238,9 @@ impl GpuEngramShard {
         let cache_weights = [DeviceBuf::alloc(w_bytes)?, DeviceBuf::alloc(w_bytes)?];
         let cache_scales = [DeviceBuf::alloc(s_bytes)?, DeviceBuf::alloc(s_bytes)?];
         let stream = CudaStream::new_with_priority(StreamPriority::High)?;
+        let prefill_stream = CudaStream::new_with_priority(StreamPriority::Normal)?;
         let done_ev = CudaEvent::new()?;
+        let prefill_done_ev = CudaEvent::new()?;
 
         let stage_cache_slots = UvaPinnedBuf::alloc(max_ops)?;
         let stage_out_rows = UvaPinnedBuf::alloc(max_ops)?;
@@ -248,7 +255,9 @@ impl GpuEngramShard {
             cache_weights,
             cache_scales,
             stream,
+            prefill_stream,
             done_ev,
+            prefill_done_ev,
             stage_cache_slots,
             stage_out_rows,
             stage_miss_slots_or_bypass_rows,
@@ -272,7 +281,9 @@ impl GpuEngramShard {
                 ptr_usize(self.cache_scales[1].as_ptr()),
             ],
             stream: ptr_usize(self.stream.raw()),
+            prefill_stream: ptr_usize(self.prefill_stream.raw()),
             done_ev: ptr_usize(self.done_ev.raw()),
+            prefill_done_ev: ptr_usize(self.prefill_done_ev.raw()),
             stage_cache_slots: ptr_usize(self.stage_cache_slots.as_ptr()),
             stage_out_rows: ptr_usize(self.stage_out_rows.as_ptr()),
             stage_miss_slots_or_bypass_rows: ptr_usize(self.stage_miss_slots_or_bypass_rows.as_ptr()),
@@ -295,10 +306,14 @@ pub struct GpuEngramShardHandle {
     pub cache_weights: [usize; 2],
     /// `[2]` GDDR7 `cache_scales` device pointers.
     pub cache_scales: [usize; 2],
-    /// Raw `cudaStream_t` (`engram_stream`).
+    /// Raw `cudaStream_t` (`engram_stream`, high-priority for decode).
     pub stream: usize,
+    /// Raw `cudaStream_t` (`prefill_engram_stream`, normal-priority for prefill).
+    pub prefill_stream: usize,
     /// Raw `cudaEvent_t` (`done_ev`).
     pub done_ev: usize,
+    /// Raw `cudaEvent_t` (`prefill_done_ev`).
+    pub prefill_done_ev: usize,
     /// Pinned `stage_cache_slots` pointer.
     pub stage_cache_slots: usize,
     /// Pinned `stage_out_rows` pointer.
@@ -755,6 +770,7 @@ impl GpuEngramCoordinator {
             s_bytes,
             w_pread,
             dsts,
+            false,
         )
     }
 
@@ -776,6 +792,7 @@ impl GpuEngramCoordinator {
         w_bytes: &[u8],
         s_bytes: &[u8],
         w_pread: Option<(i32, usize)>,
+        use_bg_stream: bool,
     ) -> Result<()> {
         let mut dsts = [std::ptr::null_mut::<u16>(); 4];
         for (r, tgt) in self.targets.iter().enumerate() {
@@ -794,6 +811,7 @@ impl GpuEngramCoordinator {
             s_bytes,
             w_pread,
             dsts,
+            use_bg_stream,
         )
     }
 
@@ -811,6 +829,7 @@ impl GpuEngramCoordinator {
         s_bytes: &[u8],
         w_pread: Option<(i32, usize)>,
         dsts: [*mut u16; 4],
+        use_prefill_stream: bool,
     ) -> Result<()> {
         let n_tokens = token_ids.len();
         ensure!(
@@ -940,7 +959,11 @@ impl GpuEngramCoordinator {
                         unsafe { ffi::ds_cuda_set_device(sh.device_id) },
                         "engram_gpu_set_device",
                     )?;
-                    let stream: ffi::DsStream = addr_ptr_mut(sh.stream);
+                    let stream: ffi::DsStream = addr_ptr_mut(if use_prefill_stream {
+                        sh.prefill_stream
+                    } else {
+                        sh.stream
+                    });
                     let cw: *mut u8 = addr_ptr_mut(sh.cache_weights[eng_idx]);
                     let cs: *mut u8 = addr_ptr_mut(sh.cache_scales[eng_idx]);
                     if cnt.n_misses > 0 {
@@ -1019,7 +1042,11 @@ impl GpuEngramCoordinator {
                             "ds_engram_bypass_dequant_bf16",
                         )?;
                     }
-                    let ev: ffi::DsEvent = addr_ptr_mut(sh.done_ev);
+                    let ev: ffi::DsEvent = addr_ptr_mut(if use_prefill_stream {
+                        sh.prefill_done_ev
+                    } else {
+                        sh.done_ev
+                    });
                     // SAFETY: `ev` and `stream` belong to `sh.device_id`.
                     check_cuda(
                         unsafe { ffi::ds_cuda_event_record(ev, stream) },
@@ -1040,7 +1067,11 @@ impl GpuEngramCoordinator {
             // have completed so future hits can never observe stale GDDR7 weights.
             for (k, sh) in self.shards.iter().enumerate() {
                 if launched[k] {
-                    let stream: ffi::DsStream = addr_ptr_mut(sh.stream);
+                    let stream: ffi::DsStream = addr_ptr_mut(if use_prefill_stream {
+                        sh.prefill_stream
+                    } else {
+                        sh.stream
+                    });
                     // SAFETY: `stream` is a live non-blocking stream owned by shard `k`.
                     unsafe {
                         let _ = ffi::ds_cuda_stream_sync(stream);
@@ -1060,7 +1091,11 @@ impl GpuEngramCoordinator {
             if !launched[r] {
                 continue;
             }
-            let ev: ffi::DsEvent = addr_ptr_mut(sh.done_ev);
+            let ev: ffi::DsEvent = addr_ptr_mut(if use_prefill_stream {
+                sh.prefill_done_ev
+            } else {
+                sh.done_ev
+            });
             // SAFETY: `ev` was just recorded above.
             if let Err(err) = check_cuda(
                 unsafe { ffi::ds_cuda_event_sync(ev) },

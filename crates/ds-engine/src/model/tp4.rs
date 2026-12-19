@@ -77,6 +77,7 @@ pub(super) enum TpCmd {
         in_warmup: bool,
         pregathered_engram: Option<Arc<[Vec<u16>; 2]>>,
         gpu_engram_bank: Option<usize>,
+        gpu_engram_sync: Option<Arc<super::prefill::PrefillGpuEngramSync>>,
         encoded_images: Option<Vec<crate::vision::EncodedImage>>,
     },
     ForwardRealPrefillPackedBatch {
@@ -324,6 +325,7 @@ impl TpFollowers {
                                 in_warmup,
                                 pregathered_engram,
                                 gpu_engram_bank,
+                                gpu_engram_sync,
                                 encoded_images,
                             } => {
                                 runner.in_warmup = in_warmup;
@@ -343,6 +345,7 @@ impl TpFollowers {
                                         &mut rng_state,
                                         pregathered_engram.as_deref(),
                                         gpu_engram_bank,
+                                        gpu_engram_sync.as_deref(),
                                     )
                                     .map(|_| ());
                                 runner.in_warmup = false;
