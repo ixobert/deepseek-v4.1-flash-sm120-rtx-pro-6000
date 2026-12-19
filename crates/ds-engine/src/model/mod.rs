@@ -2083,6 +2083,9 @@ pub struct Gb300ModelRunner {
     pub graphs: HashMap<usize, CudaGraphExec>,
     /// Whole-step captured CUDA Graph per batch size (full real-KV + Engram + Indexer path!).
     pub real_graphs: HashMap<usize, CudaGraphExec>,
+    /// Whole-step captured CUDA Graph per batch size with fused Layer-39 P2P logits AllGather
+    /// (skips dead argmax + extra `TpCmd::AllGatherLogits` round-trip on `T > 0` decode & batched DSpark verify!).
+    pub real_allgather_graphs: HashMap<usize, CudaGraphExec>,
     /// Intermediate-prefill CUDA Graph per chunk size (skips dead Layer 39 post-KV + LM head + argmax).
     pub real_prefill_graphs: HashMap<usize, CudaGraphExec>,
     /// Counter for throttling hot-swap scans during intermediate prefill chunks.
@@ -3503,6 +3506,7 @@ impl Gb300ModelRunner {
             prefill_scratch: None,
             graphs: HashMap::new(),
             real_graphs: HashMap::new(),
+            real_allgather_graphs: HashMap::new(),
             real_prefill_graphs: HashMap::new(),
             prefill_swap_tick: 0,
             store: None,
@@ -4162,6 +4166,7 @@ impl Gb300ModelRunner {
             prefill_scratch,
             graphs: HashMap::new(),
             real_graphs: HashMap::new(),
+            real_allgather_graphs: HashMap::new(),
             real_prefill_graphs: HashMap::new(),
             prefill_swap_tick: 0,
             store: owned_store,

@@ -1167,7 +1167,51 @@ int ds_dspark_reject_sample_k_reuse_f32(
     uint32_t* out_tokens,        // [k_drafts + 1]
     uint32_t* out_count,         // [1] in 1..=(k_drafts + 1)
     int k_drafts,                // 1..=5
-    int draft_meta_base,         // slot base in g_mb_ws->meta[12..31]
+    int draft_meta_base,         // slot base in g_mb_ws->meta[64..96]
+    int vocab,
+    ds_stream_t stream);
+
+int ds_compact_rows_bf16(
+    const uint16_t* src,         // [nb * src_stride_rows, row_elems]
+    uint16_t* dst,               // [keep_rows * nb, row_elems] (step-major: dst[(j*nb+s)*row_elems])
+    int nb,
+    int src_stride_rows,
+    int keep_rows,
+    int row_elems,
+    ds_stream_t stream);
+
+int ds_dspark_markov_add_sample_batch_save_meta_f32(
+    float* logits_step,          // [nb, vocab] contiguous rows for one step_j, updated in-place
+    const uint16_t* m_embed,     // [vocab, rank] BF16
+    const uint16_t* m_head,      // [vocab, rank] BF16
+    const uint32_t* prev_toks,   // [nb]
+    const float* temps,          // [nb]
+    const float* top_ps,         // [nb]
+    const float* rng_u,          // [nb]
+    uint32_t* out_toks,          // [nb]
+    int nb,                      // 1..=16
+    int vocab,
+    int rank,
+    int save_meta_base,          // saves ws->meta[0..nb] into ws->meta[save_meta_base..+nb]
+    ds_stream_t stream);
+
+int ds_dspark_stash_draft_meta_transpose(
+    int dst_base,                // stream-major base: dst_base + s * ks + j
+    int src_base,                // step-major base: src_base + j * nb + s
+    int nb,
+    int ks,
+    ds_stream_t stream);
+
+int ds_dspark_reject_sample_batch_reuse_f32(
+    const float* target_logits,  // [nb * (k_drafts + 1), vocab]
+    const float* draft_logits,   // [nb * k_drafts, vocab]
+    const uint32_t* draft_ids,   // [nb * k_drafts]
+    const float* params,         // [nb * 8]: per-stream (temp, top_p, u_acc[0..5], u_tail)
+    uint32_t* out_tokens,        // [nb * 6]
+    uint32_t* out_count,         // [nb]
+    int nb,                      // 1..=16
+    int k_drafts,                // 1..=5
+    int draft_meta_base,         // slot base in g_mb_ws->meta (64)
     int vocab,
     ds_stream_t stream);
 

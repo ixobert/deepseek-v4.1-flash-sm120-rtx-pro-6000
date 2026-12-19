@@ -2750,65 +2750,70 @@ impl Gb300ModelRunner {
             }
             after_hists.push(seq_after);
         }
-        let zero_temps = vec![0.0f32; total_toks];
-        let one_top_ps = vec![1.0f32; total_toks];
-        let mut dummy_rng = 0u64;
-        let target_preds = self.forward_real_step(
-            &verify_tids,
-            &verify_pos,
-            &verify_slots,
-            &hists,
-            &zero_temps,
-            &one_top_ps,
-            &mut dummy_rng,
-        )?;
-
-        // Batch all stochastic rejection-sampling launches with ONE single CPU-GPU sync (was nb syncs!).
         let any_stochastic = items.iter().any(|it| it.temperature > 1e-4);
+        let all_stochastic = any_stochastic && items.iter().all(|it| it.temperature > 1e-4);
+        let target_preds = if all_stochastic && self.tp.world_size > 1 {
+            // Fused Layer-39 AllGather inside `real_allgather_graphs[&total_toks]`!
+            // Eliminates dead argmax + extra `TpCmd::AllGatherLogits` round-trip!
+            self.forward_real_step_allgather_only(&verify_tids, &verify_pos, &verify_slots, &hists)?;
+            Vec::new()
+        } else {
+            let zero_temps = vec![0.0f32; total_toks];
+            let one_top_ps = vec![1.0f32; total_toks];
+            let mut dummy_rng = 0u64;
+            self.forward_real_step(
+                &verify_tids,
+                &verify_pos,
+                &verify_slots,
+                &hists,
+                &zero_temps,
+                &one_top_ps,
+                &mut dummy_rng,
+            )?
+        };
+
+        // Batch ALL stochastic rejection sampling in ONE 9-kernel zero-FP64 GPU wave (was 10*nb launches!).
         if any_stochastic {
-            if self.tp.world_size > 1 {
+            if self.tp.world_size > 1 && !all_stochastic {
                 self.gather_full_logits(total_toks)?;
             }
             let dsp = self.dspark.as_mut().context("dspark not loaded")?;
             let p = dsp.d_reject_params.as_mut_slice();
             for (s_idx, it) in items.iter_mut().enumerate() {
+                let base = s_idx * 8;
                 if it.temperature > 1e-4 {
-                    let base = s_idx * 8;
                     p[base] = it.temperature;
                     p[base + 1] = it.top_p;
                     for i in 0..5 {
                         p[base + 2 + i] = next_uniform_f32(&mut it.rng_state);
                     }
                     p[base + 7] = next_uniform_f32(&mut it.rng_state);
+                } else {
+                    p[base] = 0.0;
+                    p[base + 1] = 1.0;
                 }
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
-            for (s_idx, it) in items.iter().enumerate() {
-                if it.temperature > 1e-4 {
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_dspark_reject_sample_k_reuse_f32(
-                                self.scratch.logits.as_ptr().add(s_idx * stride * vocab),
-                                dsp.draft_logits_batch.as_ptr().add(s_idx * k_drafts * vocab),
-                                dsp.d_batch_draft_ids.as_ptr().add(s_idx * k_drafts),
-                                dsp.d_reject_params.as_ptr().add(s_idx * 8),
-                                dsp.d_reject_tokens.as_mut_ptr().add(s_idx * 6),
-                                dsp.d_reject_count.as_mut_ptr().add(s_idx),
-                                count_i32(k_drafts),
-                                count_i32(12 + s_idx * k_drafts),
-                                count_i32(vocab),
-                                self.stream.raw(),
-                            )
-                        },
-                        "ds_dspark_reject_sample_k_reuse_f32",
-                    )?;
-                }
-            }
+            check_cuda(
+                // SAFETY: batched multi-stream rejection sampling across all `nb <= 16` streams
+                // reusing stashed draft meta in `ws->meta[64 .. 64 + nb * k_drafts]`.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                        self.scratch.logits.as_ptr(),
+                        dsp.draft_logits_batch.as_ptr(),
+                        dsp.d_batch_draft_ids.as_ptr(),
+                        dsp.d_reject_params.as_ptr(),
+                        dsp.d_reject_tokens.as_mut_ptr(),
+                        dsp.d_reject_count.as_mut_ptr(),
+                        count_i32(nb),
+                        count_i32(k_drafts),
+                        64,
+                        count_i32(vocab),
+                        self.stream.raw(),
+                    )
+                },
+                "ds_dspark_reject_sample_batch_reuse_f32",
+            )?;
             self.stream.sync()?;
         }
 

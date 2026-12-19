@@ -434,6 +434,72 @@ impl Gb300ModelRunner {
         top_ps: &[f32],
         rng_states: &mut [u64],
     ) -> Result<Vec<u32>> {
+        let use_allgather = self.tp.world_size > 1
+            && self.logit_mask_rows == 0
+            && !temperatures.is_empty()
+            && temperatures.iter().all(|&t| t > 1e-4);
+        self.forward_real_step_impl(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperatures,
+            top_ps,
+            rng_states,
+            use_allgather,
+        )
+    }
+
+    /// Runs a full 40-layer decode/verify step with Layer-39 P2P logits AllGather fused inside
+    /// `real_allgather_graphs[&b]` (leaves full `[b, VOCAB_SIZE]` logits in `scratch.logits` without
+    /// sampling or running a dead argmax + extra `TpCmd::AllGatherLogits` round-trip).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors forward_real_step_per_seq_rng inputs for batched stochastic DSpark verify"
+    )]
+    pub(super) fn forward_real_step_allgather_only(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+    ) -> Result<()> {
+        let b = token_ids.len();
+        let zero_temps = vec![0.0f32; b];
+        let one_top_ps = vec![1.0f32; b];
+        let mut dummy_rng = vec![0u64; b];
+        let _ = self.forward_real_step_impl(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            &zero_temps,
+            &one_top_ps,
+            &mut dummy_rng,
+            true,
+        )?;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the per-row decode step needs the row shape, positions, KV table and stream in one call site"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    pub(super) fn forward_real_step_impl(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        temperatures: &[f32],
+        top_ps: &[f32],
+        rng_states: &mut [u64],
+        allgather_logits: bool,
+    ) -> Result<Vec<u32>> {
         ensure!(
             rng_states.len() == token_ids.len(),
             "rng_states len {} != token_ids len {}",
@@ -476,7 +542,13 @@ impl Gb300ModelRunner {
 
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
         //    and overlap CPU/GPU Engram gathers (L1, L14) completely behind GPU L0..L13!
-        if self.real_graphs.contains_key(&b) {
+        let use_ag_graph = allgather_logits && self.tp.world_size > 1;
+        let has_graph = if use_ag_graph {
+            self.real_allgather_graphs.contains_key(&b)
+        } else {
+            self.real_graphs.contains_key(&b)
+        };
+        if has_graph {
             static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let prof = self.tp.rank == 0 && *PROF_STEP.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
             let t_s0 = if prof { Some(std::time::Instant::now()) } else { None };
@@ -492,9 +564,15 @@ impl Gb300ModelRunner {
                     temperatures: temperatures.to_vec(),
                     top_ps: top_ps.to_vec(),
                     rng_states: rng_states.to_vec(),
+                    allgather_logits: use_ag_graph,
                 })?;
             }
-            if let Err(err) = self.real_graphs[&b].launch(&self.stream) {
+            let launch_res = if use_ag_graph {
+                self.real_allgather_graphs[&b].launch(&self.stream)
+            } else {
+                self.real_graphs[&b].launch(&self.stream)
+            };
+            if let Err(err) = launch_res {
                 if let Some(ref followers) = self.tp_followers {
                     followers.signal_engram_ready(0, epoch);
                     followers.signal_engram_ready(1, epoch);
@@ -612,8 +690,10 @@ impl Gb300ModelRunner {
                     temperatures: temperatures.to_vec(),
                     top_ps: top_ps.to_vec(),
                     rng_states: rng_states.to_vec(),
+                    allgather_logits: use_ag_graph,
                 })?;
             }
+            let head_mode: u8 = if use_ag_graph { 2 } else { 0 };
             let local_res = (|| -> Result<()> {
                 let n_layers = self.layers.len();
                 let prof_dec_stages = std::env::var_os("DS_PROFILE_STAGES").is_some() && b == 6;
@@ -626,7 +706,7 @@ impl Gb300ModelRunner {
                     };
                     self.record_layer_pre_moe(lid, b, true, &self.stream)?;
                     let td1 = if td0.is_some() { self.stream.sync()?; Some(std::time::Instant::now()) } else { None };
-                    self.record_layer_post_moe(lid, b, true, &self.stream)?;
+                    self.record_layer_post_moe_opts(lid, b, true, head_mode, &self.stream)?;
                     if let (Some(t0), Some(t1)) = (td0, td1) {
                         self.stream.sync()?;
                         let t2 = std::time::Instant::now();
@@ -646,11 +726,15 @@ impl Gb300ModelRunner {
                 let graph = CudaGraphExec::capture(&self.stream, |st| {
                     for lid in 0..n_layers {
                         self.record_layer_pre_moe(lid, b, true, st)?;
-                        self.record_layer_post_moe(lid, b, true, st)?;
+                        self.record_layer_post_moe_opts(lid, b, true, head_mode, st)?;
                     }
                     Ok(())
                 })?;
-                self.real_graphs.insert(b, graph);
+                if use_ag_graph {
+                    self.real_allgather_graphs.insert(b, graph);
+                } else {
+                    self.real_graphs.insert(b, graph);
+                }
                 Ok(())
             })();
             let follow_res = if let Some(ref followers) = self.tp_followers {
@@ -682,7 +766,7 @@ impl Gb300ModelRunner {
         self.logit_mask_rows = 0;
         if self.head_weight.is_some() && self.tp.rank == 0 {
             let need_full_logits = mask_rows > 0 || temperatures.iter().any(|&t| t > 1e-4);
-            if self.tp.world_size > 1 && need_full_logits {
+            if self.tp.world_size > 1 && need_full_logits && !use_ag_graph {
                 self.gather_full_logits(b)?;
             }
             if mask_rows > 0 {
@@ -713,8 +797,10 @@ impl Gb300ModelRunner {
                 }
             }
             if temperatures.iter().all(|&t| t <= 1e-4) {
-                next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
-                self.validate_output_tokens("forward_real_step", &next_tokens)?;
+                if !use_ag_graph {
+                    next_tokens.copy_from_slice(&self.scratch.out_ids.as_slice()[..b]);
+                    self.validate_output_tokens("forward_real_step", &next_tokens)?;
+                }
             } else {
                 self.sample_logits_on_gpu(b, temperatures, top_ps, rng_states, &mut next_tokens)?;
                 self.validate_output_tokens("forward_real_step_sample", &next_tokens)?;
@@ -964,13 +1050,13 @@ impl Gb300ModelRunner {
                 let n_layers = self.layers.len();
                 for lid in 0..n_layers {
                     self.record_layer_pre_moe(lid, b, true, &self.stream)?;
-                    self.record_layer_post_moe_opts(lid, b, true, true, &self.stream)?;
+                    self.record_layer_post_moe_opts(lid, b, true, 1, &self.stream)?;
                 }
                 self.stream.sync()?;
                 let graph = CudaGraphExec::capture(&self.stream, |st| {
                     for lid in 0..n_layers {
                         self.record_layer_pre_moe(lid, b, true, st)?;
-                        self.record_layer_post_moe_opts(lid, b, true, true, st)?;
+                        self.record_layer_post_moe_opts(lid, b, true, 1, st)?;
                     }
                     Ok(())
                 })?;

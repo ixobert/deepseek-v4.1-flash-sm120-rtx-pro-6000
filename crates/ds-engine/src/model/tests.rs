@@ -641,16 +641,16 @@
                         nb * k <= DSPARK_BATCH_MAX_DRAFT_LOGITS,
                         "draft_logits_batch overflow: nb={nb} k={k}"
                     );
-                    // Stashed batch draft meta sits in ws->meta[12..37].
+                    // Stashed batch draft meta sits in ws->meta[64..96].
                     assert!(
-                        12 + nb * k <= 37,
+                        64 + nb * k <= 96,
                         "stashed meta overlaps active chunk meta: nb={nb} k={k}"
                     );
-                    // Active batched-prob chunk meta sits in ws->meta[37..64].
+                    // Active batched-prob chunk meta sits in ws->meta[96..128].
                     let chunk_nb = nb.min(max_draft_streams);
                     assert!(
-                        37 + chunk_nb * k <= 64,
-                        "active chunk meta exceeds MB_MAX_ROWS=64: chunk_nb={chunk_nb} k={k}"
+                        96 + chunk_nb * k <= 128,
+                        "active chunk meta exceeds MB_MAX_ROWS=128: chunk_nb={chunk_nb} k={k}"
                     );
                 }
             }

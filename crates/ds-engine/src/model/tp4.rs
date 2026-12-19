@@ -46,6 +46,7 @@ pub(super) enum TpCmd {
         temperatures: Vec<f32>,
         top_ps: Vec<f32>,
         rng_states: Vec<u64>,
+        allgather_logits: bool,
     },
     ForwardRealVerifyProbB6 {
         token_ids: [u32; 6],
@@ -254,8 +255,9 @@ impl TpFollowers {
                                 temperatures,
                                 top_ps,
                                 mut rng_states,
+                                allgather_logits,
                             } => runner
-                                .forward_real_step_per_seq_rng(
+                                .forward_real_step_impl(
                                     &token_ids,
                                     &pos_ids,
                                     &seq_slots,
@@ -263,6 +265,7 @@ impl TpFollowers {
                                     &temperatures,
                                     &top_ps,
                                     &mut rng_states,
+                                    allgather_logits,
                                 )
                                 .map(|_| ()),
                             TpCmd::ForwardRealVerifyProbB6 {

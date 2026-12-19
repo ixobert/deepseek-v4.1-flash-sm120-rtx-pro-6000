@@ -1407,6 +1407,58 @@ pub mod ffi {
             vocab: i32,
             stream: DsStream,
         ) -> i32;
+
+        /// Step-major BF16 row compaction (`dst[j*nb+s] = src[s*src_stride_rows+j]`).
+        pub fn ds_compact_rows_bf16(
+            src: *const u16,
+            dst: *mut u16,
+            nb: i32,
+            src_stride_rows: i32,
+            keep_rows: i32,
+            row_elems: i32,
+            stream: DsStream,
+        ) -> i32;
+
+        /// Batched DSpark Markov bigram add + exact zero-FP64 top-p sample across `nb <= 16` streams.
+        pub fn ds_dspark_markov_add_sample_batch_save_meta_f32(
+            logits_step: *mut f32,
+            m_embed: *const u16,
+            m_head: *const u16,
+            prev_toks: *const u32,
+            temps: *const f32,
+            top_ps: *const f32,
+            rng_u: *const f32,
+            out_toks: *mut u32,
+            nb: i32,
+            vocab: i32,
+            rank: i32,
+            save_meta_base: i32,
+            stream: DsStream,
+        ) -> i32;
+
+        /// Transposes step-major stashed DSpark draft meta `[ks, nb]` into stream-major `[nb, ks]`.
+        pub fn ds_dspark_stash_draft_meta_transpose(
+            dst_base: i32,
+            src_base: i32,
+            nb: i32,
+            ks: i32,
+            stream: DsStream,
+        ) -> i32;
+
+        /// Batched multi-stream exact DSpark speculative rejection sampling across `nb <= 16` streams.
+        pub fn ds_dspark_reject_sample_batch_reuse_f32(
+            target_logits: *const f32,
+            draft_logits: *const f32,
+            draft_ids: *const u32,
+            params: *const f32,
+            out_tokens: *mut u32,
+            out_count: *mut u32,
+            nb: i32,
+            k_drafts: i32,
+            draft_meta_base: i32,
+            vocab: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Applies a `[m, ceil(vocab / 32)]` allowed-token bitmask to `logits` in place, setting disallowed entries to `-inf`.
         pub fn ds_apply_logit_mask_f32(
             logits: *mut f32,

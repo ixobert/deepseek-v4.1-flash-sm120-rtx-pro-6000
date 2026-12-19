@@ -1318,9 +1318,11 @@ impl Gb300ModelRunner {
         reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
     )]
     pub(super) fn record_layer_post_moe(&self, lid: usize, b: usize, real_kv: bool, stream: &CudaStream) -> Result<()> {
-        self.record_layer_post_moe_opts(lid, b, real_kv, false, stream)
+        self.record_layer_post_moe_opts(lid, b, real_kv, 0, stream)
     }
 
+    /// Record the post-MoE portion of layer `lid`.
+    /// `head_mode`: `0` = argmax, `1` = allgather + fused B=6 DSpark reject, `2` = allgather logits only.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
@@ -1334,7 +1336,7 @@ impl Gb300ModelRunner {
         lid: usize,
         b: usize,
         real_kv: bool,
-        fuse_dspark_reject_b6: bool,
+        head_mode: u8,
         stream: &CudaStream,
     ) -> Result<()> {
         let d = count_i32(ds41::HIDDEN_SIZE);
@@ -1564,9 +1566,9 @@ impl Gb300ModelRunner {
                         },
                         "lm_head_sharded",
                     )?;
-                    if fuse_dspark_reject_b6 {
+                    if head_mode == 1 || head_mode == 2 {
                         check_cuda(
-                            // SAFETY: all 4 TP ranks gather `[b, local_vocab]` into `[b, VOCAB_SIZE]` for exact rejection sampling.
+                            // SAFETY: all 4 TP ranks gather `[b, local_vocab]` into `[b, VOCAB_SIZE]` inside the graph!
                             unsafe {
                                 ffi::ds_p2p_allgather_logits_f32(
                                     count_i32(self.tp.rank),
@@ -1577,15 +1579,15 @@ impl Gb300ModelRunner {
                                     s,
                                 )
                             },
-                            "lm_head_p2p_allgather_b6",
+                            "lm_head_p2p_allgather",
                         )?;
-                        if let Some(ref dsp) = self.dspark {
+                        if head_mode == 1 && self.tp.rank == 0 && let Some(ref dsp) = self.dspark {
                             check_cuda(
                                 #[expect(
                                     clippy::multiple_unsafe_ops_per_block,
                                     reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
                                 )]
-                                // SAFETY: `scratch.logits` now holds full `[6, VOCAB_SIZE]` logits on all ranks.
+                                // SAFETY: `scratch.logits` now holds full `[6, VOCAB_SIZE]` logits on rank 0.
                                 unsafe {
                                     ffi::ds_dspark_reject_sample_b6_reuse_f32(
                                         self.scratch.logits.as_ptr(),
@@ -1648,7 +1650,7 @@ impl Gb300ModelRunner {
                         },
                         "lm_head",
                     )?;
-                    if fuse_dspark_reject_b6 {
+                    if head_mode == 1 {
                         if let Some(ref dsp) = self.dspark {
                             check_cuda(
                                 #[expect(
@@ -1671,7 +1673,7 @@ impl Gb300ModelRunner {
                                 "ds_dspark_reject_sample_b6_reuse_fused",
                             )?;
                         }
-                    } else {
+                    } else if head_mode == 0 {
                         check_cuda(
                             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                             unsafe {
