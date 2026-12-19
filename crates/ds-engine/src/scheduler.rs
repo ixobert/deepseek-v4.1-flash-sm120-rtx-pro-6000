@@ -749,58 +749,75 @@ impl EngineHandle {
                     // decode at B=1 + interleaved batched decode for continuous batching!
                     if mode == EngineMode::Gb300Full
                         && let Some(ref mut r) = runner {
-                            // 1. Try restoring any newly admitted sequence (once per admission via `prefix_checked`,
-                            //    avoiding repeated `flush_async_prefill()` stalls on every tick while a peer prefills, H6).
-                            for seq in &mut active {
-                                if !seq.prefix_checked && seq.prefill_idx == 0 && seq.pos == 0 {
+                            // 1. Batch-restore newly admitted sequences (once per admission via `prefix_checked`):
+                            //    H2D once per shared snapshot group, then local GDDR7 D2D broadcast to peers!
+                            let new_idxs: Vec<usize> = active
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, s)| !s.prefix_checked && s.prefill_idx == 0 && s.pos == 0)
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !new_idxs.is_empty() {
+                                for &i in &new_idxs {
+                                    let seq = &mut active[i];
                                     seq.prefix_checked = true;
                                     slot_dspark_synced[seq.seq_slot] = false;
                                     slot_dspark_steps[seq.seq_slot] = 0;
                                     slot_dspark_drafts[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
                                     slot_dspark_us[seq.seq_slot] = [0; 3];
-                                    let trace_pr_t0 = if crate::trace_dump::is_trace_active() {
-                                        Some(Instant::now())
-                                    } else {
-                                        None
-                                    };
-                                    if let Ok(Some((restored_len, hist, dspark_restored))) =
-                                        r.restore_prefix_snapshot(
-                                            seq.seq_slot,
-                                            &seq.req.prompt_tokens,
-                                            &seq.image_keys,
-                                            0,
-                                        )
-                                    {
-                                        seq.prefill_idx = restored_len;
-                                        seq.pos = restored_len;
-                                        seq.engram_hist = hist;
-                                        seq.cached_tokens = restored_len;
-                                        slot_dspark_synced[seq.seq_slot] = dspark_restored;
-                                        metrics_thread.add_prompt_tokens(restored_len, restored_len);
-                                        if let Some(t0) = trace_pr_t0 {
-                                            crate::trace_dump::record_engine_step(&
-                                                crate::trace_dump::StepTraceEvent {
-                                                    dur_us: total_u64(t0.elapsed().as_micros()),
-                                                    kind: "prefix_restore",
-                                                    active: 0,
-                                                    waiting: 0,
-                                                    decode_ready: 0,
-                                                    prefill_ready: 1,
-                                                    batch: restored_len,
-                                                    pos_max: restored_len,
-                                                    prompt_tokens: seq.req.prompt_tokens.len(),
-                                                    cached_tokens: restored_len,
-                                                    temps: Vec::new(),
-                                                    dspark_synced: usize::from(dspark_restored),
-                                                    dspark_emitted: 0,
-                                                    dspark_accepted: 0,
-                                                    dspark_skip_reason: None,
-                                                    draft_us: 0,
-                                                    verify_us: 0,
-                                                    node1_hbm_free_mib: None,
-                                                },
-                                            );
+                                }
+                                let trace_pr_t0 = if crate::trace_dump::is_trace_active() {
+                                    Some(Instant::now())
+                                } else {
+                                    None
+                                };
+                                let batch_reqs: Vec<(usize, &[u32], &[crate::vision::ImageSpanKey], usize)> =
+                                    new_idxs
+                                        .iter()
+                                        .map(|&i| {
+                                            (
+                                                active[i].seq_slot,
+                                                active[i].req.prompt_tokens.as_slice(),
+                                                active[i].image_keys.as_slice(),
+                                                0usize,
+                                            )
+                                        })
+                                        .collect();
+                                if let Ok(restored_vec) = r.restore_prefix_snapshots_batch(&batch_reqs) {
+                                    for (&i, res_opt) in new_idxs.iter().zip(restored_vec) {
+                                        if let Some((restored_len, hist, dspark_restored)) = res_opt {
+                                            let seq = &mut active[i];
+                                            seq.prefill_idx = restored_len;
+                                            seq.pos = restored_len;
+                                            seq.engram_hist = hist;
+                                            seq.cached_tokens = restored_len;
+                                            slot_dspark_synced[seq.seq_slot] = dspark_restored;
+                                            metrics_thread.add_prompt_tokens(restored_len, restored_len);
+                                            if let Some(t0) = trace_pr_t0 {
+                                                crate::trace_dump::record_engine_step(&
+                                                    crate::trace_dump::StepTraceEvent {
+                                                        dur_us: total_u64(t0.elapsed().as_micros()),
+                                                        kind: "prefix_restore",
+                                                        active: 0,
+                                                        waiting: 0,
+                                                        decode_ready: 0,
+                                                        prefill_ready: new_idxs.len(),
+                                                        batch: restored_len,
+                                                        pos_max: restored_len,
+                                                        prompt_tokens: seq.req.prompt_tokens.len(),
+                                                        cached_tokens: restored_len,
+                                                        temps: Vec::new(),
+                                                        dspark_synced: usize::from(dspark_restored),
+                                                        dspark_emitted: 0,
+                                                        dspark_accepted: 0,
+                                                        dspark_skip_reason: None,
+                                                        draft_us: 0,
+                                                        verify_us: 0,
+                                                        node1_hbm_free_mib: None,
+                                                    },
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -996,42 +1013,52 @@ impl EngineHandle {
                                             let snap_len = new_pos;
                                             let save_mtp =
                                                 r.is_slot_mtp_synced_at(slot_u, snap_len);
-                                            let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
-                                                Some(Instant::now())
-                                            } else {
-                                                None
-                                            };
-                                            let _ = r.save_prefix_snapshot(
-                                                slot_u,
-                                                &active[p_idx].req.prompt_tokens[..snap_len],
-                                                &active[p_idx].image_keys,
-                                                new_hist,
-                                                save_mtp,
-                                            );
-                                            if let Some(t0) = trace_ps_t0 {
-                                                crate::trace_dump::record_engine_step(&
-                                                    crate::trace_dump::StepTraceEvent {
-                                                        dur_us: total_u64(t0.elapsed().as_micros()),
-                                                        kind: "prefix_save",
-                                                        active: active.len(),
-                                                        waiting: waiting.len(),
-                                                        decode_ready: 0,
-                                                        prefill_ready: 1,
-                                                        batch: snap_len,
-                                                        pos_max: snap_len,
-                                                        prompt_tokens: plen,
-                                                        cached_tokens: active[p_idx].cached_tokens,
-                                                        temps: Vec::new(),
-                                                        dspark_synced: usize::from(save_mtp),
-                                                        dspark_emitted: 0,
-                                                        dspark_accepted: 0,
-                                                        dspark_skip_reason: None,
-                                                        draft_us: 0,
-                                                        verify_us: 0,
-                                                        node1_hbm_free_mib: None,
-                                                    },
+                                            // Avoid burning 48 ms D2H + 250 MiB host RAM saving a tiny <64-token
+                                            // delta on top of an already-cached prefix snapshot; live concurrent peers
+                                            // still get upgraded directly via GPU-local D2D below!
+                                            let should_save_cpu = active[p_idx].cached_tokens == 0
+                                                || snap_len.saturating_sub(active[p_idx].cached_tokens) >= 64;
+                                            if should_save_cpu {
+                                                let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
+                                                    Some(Instant::now())
+                                                } else {
+                                                    None
+                                                };
+                                                let _ = r.save_prefix_snapshot(
+                                                    slot_u,
+                                                    &active[p_idx].req.prompt_tokens[..snap_len],
+                                                    &active[p_idx].image_keys,
+                                                    new_hist,
+                                                    save_mtp,
                                                 );
+                                                if let Some(t0) = trace_ps_t0 {
+                                                    crate::trace_dump::record_engine_step(&
+                                                        crate::trace_dump::StepTraceEvent {
+                                                            dur_us: total_u64(t0.elapsed().as_micros()),
+                                                            kind: "prefix_save",
+                                                            active: active.len(),
+                                                            waiting: waiting.len(),
+                                                            decode_ready: 0,
+                                                            prefill_ready: 1,
+                                                            batch: snap_len,
+                                                            pos_max: snap_len,
+                                                            prompt_tokens: plen,
+                                                            cached_tokens: active[p_idx].cached_tokens,
+                                                            temps: Vec::new(),
+                                                            dspark_synced: usize::from(save_mtp),
+                                                            dspark_emitted: 0,
+                                                            dspark_accepted: 0,
+                                                            dspark_skip_reason: None,
+                                                            draft_us: 0,
+                                                            verify_us: 0,
+                                                            node1_hbm_free_mib: None,
+                                                        },
+                                                    );
+                                                }
                                             }
+                                            // Upgrade all eligible active peers directly from `slot_u` via GPU-local
+                                            // GDDR7 D2D broadcast (~0.25 ms/slot vs ~55 ms/slot PCIe H2D)!
+                                            let mut upgrade_idxs: Vec<usize> = Vec::new();
                                             for j in 0..active.len() {
                                                 if j == p_idx {
                                                     continue;
@@ -1045,20 +1072,27 @@ impl EngineHandle {
                                                         &active[p_idx].image_keys,
                                                     ) >= snap_len;
                                                 if can_upgrade {
-                                                    let o_slot = active[j].seq_slot;
-                                                    let prev_idx = active[j].prefill_idx;
-                                                    if let Ok(Some((rlen, rhist, dspark_ok))) =
-                                                        r.restore_prefix_snapshot(
-                                                            o_slot,
-                                                            &active[j].req.prompt_tokens,
-                                                            &active[j].image_keys,
-                                                            prev_idx + 1,
-                                                        )
-                                                    {
-                                                        let delta = rlen.saturating_sub(prev_idx);
-                                                        active[j].prefill_idx = rlen;
-                                                        active[j].pos = rlen;
-                                                        active[j].engram_hist = rhist;
+                                                    upgrade_idxs.push(j);
+                                                }
+                                            }
+                                            if !upgrade_idxs.is_empty() {
+                                                let dst_slots: Vec<usize> = upgrade_idxs
+                                                    .iter()
+                                                    .map(|&j| active[j].seq_slot)
+                                                    .collect();
+                                                if let Ok(dspark_ok) = r.clone_live_slot_prefix_d2d(
+                                                    slot_u,
+                                                    &dst_slots,
+                                                    snap_len,
+                                                    save_mtp,
+                                                ) {
+                                                    for j in upgrade_idxs {
+                                                        let o_slot = active[j].seq_slot;
+                                                        let prev_idx = active[j].prefill_idx;
+                                                        let delta = snap_len.saturating_sub(prev_idx);
+                                                        active[j].prefill_idx = snap_len;
+                                                        active[j].pos = snap_len;
+                                                        active[j].engram_hist = new_hist;
                                                         active[j].cached_tokens = active[j]
                                                             .cached_tokens
                                                             .saturating_add(delta);

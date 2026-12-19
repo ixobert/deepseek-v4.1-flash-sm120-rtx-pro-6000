@@ -116,6 +116,20 @@ pub(super) enum TpCmd {
         best_exact: bool,
         use_tail_ring: bool,
     },
+    RestorePrefixSnapshotBatch {
+        dst_slots: Vec<usize>,
+        snap: Arc<PrefixSnapshot>,
+        best_len: usize,
+        best_exact: bool,
+        use_tail_ring: bool,
+    },
+    CloneSlotPrefixD2d {
+        src_slot: usize,
+        dst_slots: Vec<usize>,
+        best_len: usize,
+        copy_comp_state: bool,
+        copy_mtp: bool,
+    },
     ZeroKvCaches,
     DiscardIdleSlotsKv {
         slots: Vec<(usize, usize)>,
@@ -379,6 +393,34 @@ impl TpFollowers {
                                     use_tail_ring,
                                 )
                                 .map(|_| ()),
+                            TpCmd::RestorePrefixSnapshotBatch {
+                                dst_slots,
+                                snap,
+                                best_len,
+                                best_exact,
+                                use_tail_ring,
+                            } => runner
+                                .restore_prefix_snapshot_batch_apply(
+                                    &dst_slots,
+                                    &snap,
+                                    best_len,
+                                    best_exact,
+                                    use_tail_ring,
+                                )
+                                .map(|_| ()),
+                            TpCmd::CloneSlotPrefixD2d {
+                                src_slot,
+                                dst_slots,
+                                best_len,
+                                copy_comp_state,
+                                copy_mtp,
+                            } => runner.clone_slot_prefix_d2d_apply(
+                                src_slot,
+                                &dst_slots,
+                                best_len,
+                                copy_comp_state,
+                                copy_mtp,
+                            ),
                             TpCmd::ZeroKvCaches => runner.zero_kv_caches_local(),
                             TpCmd::DiscardIdleSlotsKv { slots } => {
                                 runner.discard_slots_kv_tail_local(&slots)

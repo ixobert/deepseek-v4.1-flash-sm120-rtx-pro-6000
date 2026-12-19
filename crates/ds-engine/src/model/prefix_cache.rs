@@ -1128,6 +1128,479 @@ impl Gb300ModelRunner {
         Ok(dspark_restored)
     }
 
+    /// GPU-local GDDR7 D2D broadcast of an already-populated slot's KV + compressor + MTP state
+    /// into one or more peer `dst_slots` on this rank (1.8 TB/s local VRAM, ~0.25 ms at 64K
+    /// instead of ~55 ms/slot redundant PCIe H2D!).
+    pub(super) fn clone_slot_prefix_d2d_apply(
+        &mut self,
+        src_slot: usize,
+        dst_slots: &[usize],
+        best_len: usize,
+        copy_comp_state: bool,
+        copy_mtp: bool,
+    ) -> Result<()> {
+        let n_layers = self.layers.len();
+        let max_b = self.scratch.max_batch;
+        let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let st_elems = COMP_STATE_RING * ds41::HEAD_DIM;
+        let s = self.stream.raw();
+        let mut did_copy = false;
+
+        for &dst_slot in dst_slots {
+            if dst_slot == src_slot {
+                continue;
+            }
+            did_copy = true;
+            for lid in 0..n_layers {
+                let src_off = (lid * max_b + src_slot) * win_elems;
+                let dst_off = (lid * max_b + dst_slot) * win_elems;
+                check_cuda(
+                    // SAFETY: `src_off` and `dst_off` are distinct live slot slices within `window_kv`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            self.scratch.window_kv.as_mut_ptr().add(dst_off).cast(),
+                            self.scratch.window_kv.as_ptr().add(src_off).cast(),
+                            win_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_clone_win_kv_d2d",
+                )?;
+            }
+            if copy_mtp && let Some(ref mut dsp) = self.dspark {
+                for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                    let src_off = (m_lid * max_b + src_slot) * win_elems;
+                    let dst_off = (m_lid * max_b + dst_slot) * win_elems;
+                    check_cuda(
+                        // SAFETY: `src_off` and `dst_off` are distinct live slot slices within `dsp.window_kv`.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                dsp.window_kv.as_mut_ptr().add(dst_off).cast(),
+                                dsp.window_kv.as_ptr().add(src_off).cast(),
+                                win_elems * 2,
+                                s,
+                            )
+                        },
+                        "prefix_clone_mtp_win_kv_d2d",
+                    )?;
+                }
+            }
+            if copy_comp_state {
+                for src in 0..3 {
+                    let src_off = src_slot * st_elems;
+                    let dst_off = dst_slot * st_elems;
+                    check_cuda(
+                        // SAFETY: `src_off` and `dst_off` are distinct live slot slices within `comp_kv_state`.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                self.scratch.comp_kv_state[src].as_mut_ptr().add(dst_off).cast(),
+                                self.scratch.comp_kv_state[src].as_ptr().add(src_off).cast(),
+                                st_elems * 4,
+                                s,
+                            )
+                        },
+                        "prefix_clone_comp_kv_st_d2d",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `src_off` and `dst_off` are distinct live slot slices within `comp_sc_state`.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_d2d(
+                                self.scratch.comp_sc_state[src].as_mut_ptr().add(dst_off).cast(),
+                                self.scratch.comp_sc_state[src].as_ptr().add(src_off).cast(),
+                                st_elems * 4,
+                                s,
+                            )
+                        },
+                        "prefix_clone_comp_sc_st_d2d",
+                    )?;
+                }
+            }
+            for src in 0..4 {
+                let ratio = if src < 3 { 2 } else { 1 };
+                let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
+                if comp_len == 0 {
+                    continue;
+                }
+                let c_elems = comp_len * ds41::HEAD_DIM;
+                let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+                let c_src_off = src_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
+                let c_dst_off = dst_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
+                let i_src_off = src_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
+                let i_dst_off = dst_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
+                check_cuda(
+                    // SAFETY: disjoint per-slot ranges within UVM `compress_kv[src]`, bounded by `compress_max_lens[src]`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_default(
+                            self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off).cast(),
+                            self.scratch.compress_kv[src].as_ptr().add(c_src_off).cast(),
+                            c_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_clone_compress_kv_d2d",
+                )?;
+                check_cuda(
+                    // SAFETY: disjoint per-slot ranges within UVM `index_k[src]`, bounded by `compress_max_lens[src]`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_default(
+                            self.scratch.index_k[src].as_mut_ptr().add(i_dst_off).cast(),
+                            self.scratch.index_k[src].as_ptr().add(i_src_off).cast(),
+                            i_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_clone_index_k_d2d",
+                )?;
+            }
+        }
+        if did_copy {
+            self.stream.sync()?;
+        }
+        Ok(())
+    }
+
+    /// Apply one chosen `PrefixSnapshot` via H2D into `dst_slots[0]`, then D2D-broadcast locally
+    /// on GDDR7 into `dst_slots[1..]` in a single TP4 round-trip.
+    pub(super) fn restore_prefix_snapshot_batch_apply(
+        &mut self,
+        dst_slots: &[usize],
+        snap: &PrefixSnapshot,
+        best_len: usize,
+        best_exact: bool,
+        use_tail_ring: bool,
+    ) -> Result<bool> {
+        let Some((&first_slot, rest_slots)) = dst_slots.split_first() else {
+            return Ok(false);
+        };
+        let dspark_restored = self.restore_prefix_snapshot_apply(
+            first_slot,
+            snap,
+            best_len,
+            best_exact,
+            use_tail_ring,
+        )?;
+        if !rest_slots.is_empty() {
+            self.clone_slot_prefix_d2d_apply(
+                first_slot,
+                rest_slots,
+                best_len,
+                best_exact,
+                dspark_restored,
+            )?;
+            if self.tp.rank == 0 {
+                let first_blocks = self
+                    .slot_win_blocks
+                    .get(first_slot)
+                    .cloned()
+                    .unwrap_or_default();
+                let first_wf = self
+                    .slot_win_valid_from
+                    .get(first_slot)
+                    .copied()
+                    .unwrap_or(0);
+                let first_mr = self
+                    .slot_mtp_valid_range
+                    .get(first_slot)
+                    .copied()
+                    .unwrap_or((usize::MAX, 0));
+                for &dst_slot in rest_slots {
+                    if let Some(slot_v) = self.slot_win_blocks.get_mut(dst_slot) {
+                        *slot_v = first_blocks.clone();
+                    }
+                    if let Some(wf) = self.slot_win_valid_from.get_mut(dst_slot) {
+                        *wf = first_wf;
+                    }
+                    if let Some(mr) = self.slot_mtp_valid_range.get_mut(dst_slot) {
+                        *mr = first_mr;
+                    }
+                }
+            }
+        }
+        Ok(dspark_restored)
+    }
+
+    /// Batch-restore newly admitted sequences sharing identical `(snap_idx, best_len, best_exact, use_tail_ring)`:
+    /// H2D once into the first slot per group, then local GDDR7 D2D-clone into all peer slots!
+    pub fn restore_prefix_snapshots_batch(
+        &mut self,
+        reqs: &[(usize, &[u32], &[ImageSpanKey], usize)],
+    ) -> Result<Vec<Option<(usize, [i64; 3], bool)>>> {
+        let mut results: Vec<Option<(usize, [i64; 3], bool)>> = vec![None; reqs.len()];
+        if reqs.is_empty() {
+            return Ok(results);
+        }
+        if self.is_probe_mode || self.prefix_cache.is_empty() {
+            for &(seq_slot, _, _, min_restore_len) in reqs {
+                if min_restore_len == 0 {
+                    self.reset_slot_prefix_blocks(seq_slot);
+                }
+            }
+            return Ok(results);
+        }
+        self.flush_async_prefill()?;
+
+        let mut groups: Vec<((usize, usize, bool, bool), Vec<(usize, usize)>)> = Vec::new();
+        for (req_i, &(seq_slot, prompt_tokens, image_keys, min_restore_len)) in reqs.iter().enumerate() {
+            if prompt_tokens.len() <= 1 {
+                if min_restore_len == 0 {
+                    self.reset_slot_prefix_blocks(seq_slot);
+                }
+                continue;
+            }
+            let max_strict = prompt_tokens.len() - 1;
+            let min_needed = min_restore_len.max(64);
+            let mut best_idx: Option<usize> = None;
+            let mut best_len = 0usize;
+            let mut best_exact = false;
+
+            for (i, (snap, _)) in self.prefix_cache.iter().enumerate() {
+                let slen = snap.prefix_tokens.len();
+                let raw_lcp = multimodal_common_prefix_len(
+                    &snap.prefix_tokens,
+                    &snap.image_spans,
+                    prompt_tokens,
+                    image_keys,
+                );
+                let lcp = clamp_outside_image_spans(
+                    clamp_outside_image_spans(raw_lcp.min(max_strict), &snap.image_spans),
+                    image_keys,
+                );
+                if lcp < min_needed {
+                    continue;
+                }
+                let (cand_len, is_exact) = if lcp == slen {
+                    (slen, true)
+                } else {
+                    let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
+                    let even_lcp = compute_partial_prefix_restore_len(
+                        lcp,
+                        snap.tail_valid_from,
+                        blk_cov,
+                        &snap.image_spans,
+                        image_keys,
+                    );
+                    if even_lcp < min_needed {
+                        continue;
+                    }
+                    (even_lcp, false)
+                };
+                if cand_len > best_len || (cand_len == best_len && is_exact && !best_exact) {
+                    best_len = cand_len;
+                    best_idx = Some(i);
+                    best_exact = is_exact;
+                }
+            }
+            let Some(idx) = best_idx else {
+                if min_restore_len == 0 {
+                    self.reset_slot_prefix_blocks(seq_slot);
+                }
+                continue;
+            };
+            let snap_tail_valid = self.prefix_cache[idx].0.tail_valid_from;
+            let use_tail_ring = best_exact
+                || best_len.saturating_sub(PREFIX_WIN_BLOCK) >= snap_tail_valid;
+            let key = (idx, best_len, best_exact, use_tail_ring);
+            if let Some((_, members)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                members.push((req_i, seq_slot));
+            } else {
+                groups.push((key, vec![(req_i, seq_slot)]));
+            }
+        }
+
+        let pad_cid = self
+            .engram_hasher
+            .as_ref()
+            .map_or(2, |h| h.pad_compressed_id());
+        let engram_hasher = self.engram_hasher.clone();
+        let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
+
+        for ((idx, best_len, best_exact, use_tail_ring), members) in groups {
+            let _flight = FlightGuard::enter(
+                self.metrics.as_ref(),
+                FlightPhase::PrefixRestore,
+                best_len,
+            );
+            let dst_slots: Vec<usize> = members.iter().map(|&(_, sl)| sl).collect();
+            for &sl in &dst_slots {
+                self.reset_slot_prefix_blocks(sl);
+                self.record_slot_kv_high_water(sl, best_len);
+            }
+            self.prefix_cache_clock += 1;
+            let clock = self.prefix_cache_clock;
+            let snap = {
+                let entry = &mut self.prefix_cache[idx];
+                entry.1 = clock;
+                Arc::clone(&entry.0)
+            };
+            let hist = if best_exact {
+                snap.engram_hist
+            } else {
+                let mut h = [pad_cid; 3];
+                let h_start = best_len.saturating_sub(3);
+                for &tid in &snap.prefix_tokens[h_start..best_len] {
+                    let cid = engram_hasher
+                        .as_deref()
+                        .map_or(pad_cid, |eh| eh.compress_id(tid));
+                    h = [h[1], h[2], cid];
+                }
+                h
+            };
+
+            let t_rest0 = if prof { Some(Instant::now()) } else { None };
+            if let Some(ref followers) = self.tp_followers {
+                followers.send_all(|| tp4::TpCmd::RestorePrefixSnapshotBatch {
+                    dst_slots: dst_slots.clone(),
+                    snap: Arc::clone(&snap),
+                    best_len,
+                    best_exact,
+                    use_tail_ring,
+                })?;
+            }
+            let apply_res = self.restore_prefix_snapshot_batch_apply(
+                &dst_slots,
+                &snap,
+                best_len,
+                best_exact,
+                use_tail_ring,
+            );
+            let follow_res = if let Some(ref followers) = self.tp_followers {
+                followers.wait_all()
+            } else {
+                Ok(())
+            };
+            let dspark_restored = match (apply_res, follow_res) {
+                (Ok(v), Ok(())) => v,
+                (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
+            };
+            if let Some(t0) = t_rest0 {
+                tracing::info!(
+                    n_slots = dst_slots.len(),
+                    first_slot = dst_slots[0],
+                    best_len,
+                    best_exact,
+                    use_tail_ring,
+                    dur_us = t0.elapsed().as_micros(),
+                    "PROFILE_PREFIX_RESTORE_BATCH"
+                );
+            }
+            for (req_i, _) in members {
+                results[req_i] = Some((best_len, hist, dspark_restored));
+            }
+        }
+        Ok(results)
+    }
+
+    /// Upgrade active peer slots sharing `snap_len` directly from a live GPU `src_slot` via
+    /// GDDR7 D2D copy across all TP4 ranks (zero CPU RAM round-trip, zero PCIe H2D!).
+    pub fn clone_live_slot_prefix_d2d(
+        &mut self,
+        src_slot: usize,
+        dst_slots: &[usize],
+        snap_len: usize,
+        copy_mtp: bool,
+    ) -> Result<bool> {
+        if dst_slots.is_empty() || snap_len == 0 {
+            return Ok(false);
+        }
+        self.flush_async_prefill()?;
+        self.flush_pending_win_blocks()?;
+        let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
+        let t0 = if prof { Some(Instant::now()) } else { None };
+        let _flight = FlightGuard::enter(
+            self.metrics.as_ref(),
+            FlightPhase::PrefixRestore,
+            snap_len,
+        );
+
+        let mtp_range = self
+            .slot_mtp_valid_range
+            .get(src_slot)
+            .copied()
+            .unwrap_or((usize::MAX, 0));
+        let has_mtp = copy_mtp
+            && self.dspark.is_some()
+            && mtp_range.1 >= snap_len
+            && mtp_range.0 <= snap_len.saturating_sub(PREFIX_WIN_BLOCK);
+
+        for &dst_slot in dst_slots {
+            if dst_slot != src_slot {
+                self.reset_slot_prefix_blocks(dst_slot);
+                self.record_slot_kv_high_water(dst_slot, snap_len);
+            }
+        }
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::CloneSlotPrefixD2d {
+                src_slot,
+                dst_slots: dst_slots.to_vec(),
+                best_len: snap_len,
+                copy_comp_state: true,
+                copy_mtp: has_mtp,
+            })?;
+        }
+        let apply_res = self.clone_slot_prefix_d2d_apply(
+            src_slot,
+            dst_slots,
+            snap_len,
+            true,
+            has_mtp,
+        );
+        let follow_res = if let Some(ref followers) = self.tp_followers {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        match (apply_res, follow_res) {
+            (Ok(()), Ok(())) => {}
+            (Err(e), _) | (Ok(()), Err(e)) => return Err(e),
+        }
+
+        if self.tp.rank == 0 {
+            let keep_blocks = (snap_len / PREFIX_WIN_BLOCK)
+                .min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP);
+            let src_blocks: Vec<Arc<WindowBlock>> = self
+                .slot_win_blocks
+                .get(src_slot)
+                .map(|v| v[..v.len().min(keep_blocks)].to_vec())
+                .unwrap_or_default();
+            let src_wf = self
+                .slot_win_valid_from
+                .get(src_slot)
+                .copied()
+                .unwrap_or(0)
+                .max(snap_len.saturating_sub(WINDOW_RING_CAP));
+            let dst_mr = if has_mtp {
+                (mtp_range.0.max(snap_len.saturating_sub(WINDOW_RING_CAP)), snap_len)
+            } else {
+                (usize::MAX, 0)
+            };
+            for &dst_slot in dst_slots {
+                if dst_slot == src_slot {
+                    continue;
+                }
+                if let Some(slot_v) = self.slot_win_blocks.get_mut(dst_slot) {
+                    *slot_v = src_blocks.clone();
+                }
+                if let Some(wf) = self.slot_win_valid_from.get_mut(dst_slot) {
+                    *wf = src_wf;
+                }
+                if let Some(mr) = self.slot_mtp_valid_range.get_mut(dst_slot) {
+                    *mr = dst_mr;
+                }
+            }
+        }
+        if let Some(t0) = t0 {
+            tracing::info!(
+                src_slot,
+                n_dst = dst_slots.len(),
+                snap_len,
+                has_mtp,
+                dur_us = t0.elapsed().as_micros(),
+                "PROFILE_PREFIX_CLONE_D2D"
+            );
+        }
+        Ok(has_mtp)
+    }
+
     /// Fast boot warmup: capture ONLY the critical-path `B=1` + `DSpark` `draft`/`B=6` graphs
     /// (~0.3s with disk-cached cuBLASLt!), and enqueue all remaining batch/prefill graphs to warm
     /// incrementally on idle scheduler ticks *after* the HTTP server is already serving traffic!

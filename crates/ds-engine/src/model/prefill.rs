@@ -2014,7 +2014,9 @@ impl Gb300ModelRunner {
             // `DS_PREFILL_FFN_AR_BF16=1`.
             let t_after_moe = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
             if self.tp.world_size > 1 {
-                let use_bf16_wire = std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some();
+                static PREFILL_FFN_AR_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_bf16_wire = *PREFILL_FFN_AR_BF16
+                    .get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some());
                 check_cuda(
                     // SAFETY: `prefill.sub_out_f32` holds `[k, HIDDEN_SIZE]` FP32 local FFN sum.
                     unsafe {
