@@ -114,6 +114,7 @@ echo "=== [bench] Launching isolated ds serve (production C=16, 36G GDDR7 Engram
 mkdir -p "${REMOTE_DIR}/results/autoresearch"
 
 docker run --rm --gpus all --ipc=host \
+  --cap-add=SYS_PTRACE \
   --security-opt seccomp=unconfined \
   --ulimit memlock=-1:-1 \
   --ulimit stack=67108864:67108864 \
@@ -158,6 +159,7 @@ fi
 
 T_BOOT0=$(date +%s)
 if [ "${PROFILE_NSYS_FLAG}" = "1" ]; then
+  export DS_PROFILE_STAGES=1
   /usr/local/cuda/bin/nsys launch --trace=cuda --cuda-graph-trace=node --session-new=dsprof \
     ./target/release/ds serve --host 127.0.0.1 --port 8002 --max-num-seqs 16 > "$LOG" 2>&1 &
 else
@@ -169,7 +171,8 @@ trap "kill $SRV_PID 2>/dev/null || true; wait $SRV_PID 2>/dev/null || true" EXIT
 HEALTHY=0
 for i in $(seq 1 240); do
   if ! kill -0 "$SRV_PID" 2>/dev/null; then
-    echo "SERVER CRASHED DURING BOOT:" >&2
+    wait "$SRV_PID" || EC=$?
+    echo "SERVER CRASHED DURING BOOT (exit=${EC:-0}):" >&2
     tail -n 80 "$LOG" >&2
     exit 10
   fi
