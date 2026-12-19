@@ -2040,9 +2040,9 @@ pub struct Gb300ModelRunner {
     /// Main `HBM3e`/`UVa` compute stream (High priority; also serves as `p2p_stream` during 2-way micro-batched prefill).
     pub stream: CudaStream,
     /// Normal-priority compute stream for 2-way micro-batched prefill so High-priority PCIe P2P
-    /// AllReduce kernels on `self.stream` overlap with zero SM-queueing stall.
+    /// `AllReduce` kernels on `self.stream` overlap with zero SM-queueing stall.
     pub prefill_compute_stream: CudaStream,
-    /// Auxiliary stream for overlapped work (idle warmup, prefetch, WindowBlock D2H).
+    /// Auxiliary stream for overlapped work (idle warmup, prefetch, `WindowBlock` D2H).
     pub aux_stream: CudaStream,
     /// Low-priority DMA Copy-Engine stream for zero-stall 2-phase async HBM<->UVA hot-swap promotion.
     pub swap_stream: CudaStream,
@@ -2071,17 +2071,17 @@ pub struct Gb300ModelRunner {
     pub ev_fork_shared: CudaEvent,
     /// Event signalled once the routed-FFN branch re-joined `stream`.
     pub ev_join_ffn: CudaEvent,
-    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` attention output is ready for P2P AllReduce.
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` attention output is ready for P2P `AllReduce`.
     pub ev_mb_attn_ready: [CudaEvent; 2],
-    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` attention P2P AllReduce completes.
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` attention P2P `AllReduce` completes.
     pub ev_mb_attn_done: [CudaEvent; 2],
-    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` FFN output is ready for FP32 P2P AllReduce.
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` FFN output is ready for FP32 P2P `AllReduce`.
     pub ev_mb_ffn_ready: [CudaEvent; 2],
-    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` FFN FP32 P2P AllReduce completes.
+    /// Cross-stream event signalled when micro-batch half `[0=A, 1=B]` FFN FP32 P2P `AllReduce` completes.
     pub ev_mb_ffn_done: [CudaEvent; 2],
-    /// Cross-stream event handoff from compute to P2P stream for DP Indexer AllGather.
+    /// Cross-stream event handoff from compute to P2P stream for DP Indexer `AllGather`.
     pub ev_mb_idx_ready: CudaEvent,
-    /// Cross-stream event handoff from P2P stream back to compute after DP Indexer AllGather.
+    /// Cross-stream event handoff from P2P stream back to compute after DP Indexer `AllGather`.
     pub ev_mb_idx_done: CudaEvent,
     /// Entry/exit fork-join event between `self.stream` and `prefill_compute_stream`.
     pub ev_mb_sync: CudaEvent,
@@ -4387,13 +4387,21 @@ impl Gb300ModelRunner {
 
     /// Disable GDDR7 GPU Engram across rank 0 and all TP followers, falling back to pinned UVA.
     pub(super) fn disable_engram_gpu_world(&mut self) -> Result<()> {
+        // Ensure any in-flight async prefill chunk finishes reading `engram_emb_dev` before
+        // tearing down GDDR7 Engram slabs across ranks.
+        let flush_res = self.flush_async_prefill();
         self.engram_gpu_coordinator = None;
-        self.set_engram_gpu_active_local(false)?;
-        if let Some(ref followers) = self.tp_followers {
-            followers.send_all(|| tp4::TpCmd::SetEngramGpuActive(false))?;
-            followers.wait_all()?;
-        }
-        Ok(())
+        let local_res = self.set_engram_gpu_active_local(false);
+        // Always notify TP followers even if local UVA fallback failed so no rank stays on stale
+        // `engram_emb_dev`.
+        let follower_res = if let Some(ref followers) = self.tp_followers {
+            followers
+                .send_all(|| tp4::TpCmd::SetEngramGpuActive(false))
+                .and_then(|()| followers.wait_all())
+        } else {
+            Ok(())
+        };
+        flush_res.and(local_res).and(follower_res)
     }
 
     /// Finalize the 1-GPU or 4-GPU `GpuEngramCoordinator` after all ranks finish loading.

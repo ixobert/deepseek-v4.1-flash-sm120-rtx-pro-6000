@@ -18,47 +18,62 @@ use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspar
 /// pre-Layer-0 Engram blocking!
 #[derive(Debug)]
 pub(super) struct PrefillGpuEngramSync {
-    ready: [std::sync::atomic::AtomicBool; 2],
-    failed: std::sync::atomic::AtomicBool,
+    state: [std::sync::atomic::AtomicU8; 2],
 }
 
 impl PrefillGpuEngramSync {
+    const PENDING: u8 = 0;
+    const READY: u8 = 1;
+    const FAILED: u8 = 2;
+
     #[inline]
     pub(super) const fn new() -> Self {
         Self {
-            ready: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
+            state: [
+                std::sync::atomic::AtomicU8::new(Self::PENDING),
+                std::sync::atomic::AtomicU8::new(Self::PENDING),
             ],
-            failed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
     #[inline]
     pub(super) fn signal_ready(&self, eng_idx: usize) {
-        self.ready[eng_idx].store(true, Ordering::Release);
+        self.state[eng_idx].store(Self::READY, Ordering::Release);
     }
 
+    /// Transition only still-`PENDING` layers to `FAILED`. Any layer already marked `READY`
+    /// remains `READY` so all TP ranks take the exact same lockstep exit path (e.g., if layer 0
+    /// succeeded and layer 1 failed, every rank passes Layer 1 `wait(0)` together and fails
+    /// together at Layer 14 `wait(1)` without diverging across P2P barriers).
     #[inline]
     pub(super) fn signal_failed(&self) {
-        self.failed.store(true, Ordering::Release);
-        self.ready[0].store(true, Ordering::Release);
-        self.ready[1].store(true, Ordering::Release);
+        for slot in &self.state {
+            let _ = slot.compare_exchange(
+                Self::PENDING,
+                Self::FAILED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
     }
 
     #[inline]
     pub(super) fn wait(&self, eng_idx: usize) -> Result<()> {
         let mut spins = 0u32;
-        while !self.ready[eng_idx].load(Ordering::Acquire) {
+        let state = loop {
+            let s = self.state[eng_idx].load(Ordering::Acquire);
+            if s != Self::PENDING {
+                break s;
+            }
             if spins < 256 {
                 std::hint::spin_loop();
                 spins += 1;
             } else {
                 std::thread::yield_now();
             }
-        }
+        };
         ensure!(
-            !self.failed.load(Ordering::Acquire),
+            state == Self::READY,
             "background GPU Engram population failed for layer {eng_idx}"
         );
         Ok(())
@@ -81,7 +96,7 @@ impl Drop for PrefillGpuEngramSyncGuard<'_> {
     }
 }
 
-/// Opt-in BF16 wire reduction for prefill FFN AllReduce (`DS_PREFILL_FFN_AR_BF16=1`); defaults
+/// Opt-in BF16 wire reduction for prefill FFN `AllReduce` (`DS_PREFILL_FFN_AR_BF16=1`); defaults
 /// to exact FP32 wire (`false`) to preserve strict lossless prediction parity across 40 layers.
 #[inline]
 fn prefill_ffn_ar_bf16() -> bool {
@@ -627,7 +642,12 @@ impl Gb300ModelRunner {
                 tracing::error!(
                     "background GPU Engram thread terminated without returning coordinator; disabling GPU Engram across all ranks"
                 );
-                let _ = self.disable_engram_gpu_world();
+                if let Err(disable_err) = self.disable_engram_gpu_world() {
+                    tracing::error!(
+                        error = %disable_err,
+                        "failed to cleanly disable GPU Engram across all ranks after background panic"
+                    );
+                }
                 if out.is_ok() {
                     out = Err(anyhow::anyhow!(
                         "background GPU Engram thread panicked; disabled GPU Engram across all ranks"
@@ -3873,6 +3893,12 @@ impl Gb300ModelRunner {
             self.win_bounce = Some(pool);
             self.slot_win_blocks = slot_win_blocks;
         }
+        if scope_res.is_err() {
+            // Drain any in-flight GPU work on `aux_stream` / `stream` (covers both micro-batch
+            // and non-micro-batch early returns before `in_bank` scratch can be reused).
+            let _ = self.aux_stream.sync();
+            let _ = self.stream.sync();
+        }
         scope_res?;
         bg_win_res?;
 
@@ -6060,6 +6086,10 @@ mod prefill_sync_tests {
             sync.signal_ready(0);
             // Fails before layer 1 completes.
         }
+        assert!(
+            sync.wait(0).is_ok(),
+            "layer 0 wait must remain Ok after layer 0 completed so all TP ranks stay in lockstep until layer 14"
+        );
         assert!(
             sync.wait(1).is_err(),
             "layer 1 wait must wake with Err when guard drops after layer 0"
