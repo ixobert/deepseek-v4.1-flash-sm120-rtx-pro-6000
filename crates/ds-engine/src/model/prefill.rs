@@ -117,9 +117,7 @@ impl Gb300ModelRunner {
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
         let chunk_end = start_pos.saturating_add(k);
         if let Ok(slot_idx) = usize::try_from(seq_slot) {
-            if start_pos == 0 && let Some(live) = self.slot_live_kv_prefix.get_mut(slot_idx) {
-                *live = None;
-            }
+            self.invalidate_slot_live_kv_if_below(slot_idx, start_pos);
             self.record_slot_kv_high_water(slot_idx, chunk_end);
         }
         let has_img = encoded_images.is_some_and(|imgs| {
@@ -246,9 +244,7 @@ impl Gb300ModelRunner {
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
         if let Ok(slot_idx) = usize::try_from(seq_slot) {
-            if start_pos == 0 && let Some(live) = self.slot_live_kv_prefix.get_mut(slot_idx) {
-                *live = None;
-            }
+            self.invalidate_slot_live_kv_if_below(slot_idx, start_pos);
             self.record_slot_kv_high_water(slot_idx, start_pos.saturating_add(tokens.len()));
         }
         if self.tp_followers.is_some() || (self.engram_gpu_active && self.engram_gpu_coordinator.is_some()) {
@@ -3175,6 +3171,8 @@ impl Gb300ModelRunner {
             );
             if it.start_pos == 0 {
                 self.reset_slot_prefix_blocks(slot_u);
+            } else {
+                self.invalidate_slot_live_kv_if_below(slot_u, it.start_pos);
             }
             self.record_slot_kv_high_water(slot_u, it.start_pos + len);
 

@@ -117,12 +117,11 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
+    /// Clear per-slot incremental 128-token sliding-window history WITHOUT wiping
+    /// `slot_live_kv_prefix` (used when retiring host `WindowBlock`s while GPU `compress_kv`/`index_k`
+    /// remain intact in GDDR7, or before checking self-donor reuse).
     #[inline]
-    pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
-        if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
-            *live = None;
-        }
+    pub fn reset_slot_prefix_blocks_keep_live_kv(&mut self, seq_slot: usize) {
         if let Some(v) = self.slot_win_valid_from.get_mut(seq_slot) {
             *v = 0;
         }
@@ -136,6 +135,30 @@ impl Gb300ModelRunner {
             }
         } else if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
             v.clear();
+        }
+    }
+
+    /// Clear per-slot incremental 128-token sliding-window history AND invalidate live GDDR7 KV tag.
+    #[inline]
+    pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
+            *live = None;
+        }
+        self.reset_slot_prefix_blocks_keep_live_kv(seq_slot);
+    }
+
+    /// Invalidate `slot_live_kv_prefix[seq_slot]` whenever a write starts below its valid prefix
+    /// boundary `dlen` (guaranteeing `[0..dlen/ratio)` in GDDR7 is always bit-exact to `snap_id`).
+    #[inline]
+    pub(super) fn invalidate_slot_live_kv_if_below(
+        &mut self,
+        seq_slot: usize,
+        write_start_pos: usize,
+    ) {
+        if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot)
+            && live.is_some_and(|(_, dlen)| write_start_pos < dlen)
+        {
+            *live = None;
         }
     }
 
@@ -305,10 +328,14 @@ impl Gb300ModelRunner {
         let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
         let t_save0 = if prof { Some(Instant::now()) } else { None };
         let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefixSave, len);
-        if self.prefix_cache.iter().any(|(s, _)| {
-            s.prefix_tokens.as_slice() == prefix_tokens
-                && s.image_spans.as_slice() == snap_images.as_slice()
+        if let Some(existing_id) = self.prefix_cache.iter().find_map(|(s, _)| {
+            (s.prefix_tokens.as_slice() == prefix_tokens
+                && s.image_spans.as_slice() == snap_images.as_slice())
+            .then_some(s.snap_id)
         }) {
+            if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
+                *live = Some((existing_id, len));
+            }
             return Ok(());
         }
         // Ensure all asynchronously captured WindowBlocks and GPU ATS KV writes are visible to Grace CPU.
@@ -722,9 +749,6 @@ impl Gb300ModelRunner {
             }
             return Ok(None);
         };
-        // Only reset slot_win_blocks once a strictly improving snapshot is confirmed!
-        self.reset_slot_prefix_blocks(seq_slot);
-
         self.prefix_cache_clock += 1;
         let clock = self.prefix_cache_clock;
         let pad_cid = self
@@ -738,6 +762,35 @@ impl Gb300ModelRunner {
             entry.1 = clock;
             Arc::clone(&entry.0)
         };
+
+        // Check self-donor first (0.00 ms no-op for `compress_kv` + `index_k`!), then any other
+        // live slot holding the same immutable `(snap_id, >= best_len)` in GDDR7!
+        let self_is_donor = self
+            .slot_live_kv_prefix
+            .get(seq_slot)
+            .copied()
+            .flatten()
+            .is_some_and(|(sid, dlen)| sid == snap.snap_id && dlen >= best_len);
+        let donor_comp_slot = if self_is_donor {
+            Some(seq_slot)
+        } else {
+            self.slot_live_kv_prefix
+                .iter()
+                .enumerate()
+                .find_map(|(sl, tag)| match *tag {
+                    Some((sid, dlen))
+                        if sl != seq_slot && sid == snap.snap_id && dlen >= best_len =>
+                    {
+                        Some(sl)
+                    }
+                    _ => None,
+                })
+        };
+        // Only reset slot_win_blocks once a strictly improving snapshot is confirmed!
+        self.reset_slot_prefix_blocks_keep_live_kv(seq_slot);
+        if !self_is_donor && let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
+            *live = None;
+        }
 
         let hist = if best_exact {
             snap.engram_hist
@@ -758,16 +811,6 @@ impl Gb300ModelRunner {
 
         let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
         let t_rest0 = if prof { Some(Instant::now()) } else { None };
-        let donor_comp_slot = self
-            .slot_live_kv_prefix
-            .iter()
-            .enumerate()
-            .find_map(|(sl, tag)| match *tag {
-                Some((sid, dlen)) if sl != seq_slot && sid == snap.snap_id && dlen >= best_len => {
-                    Some(sl)
-                }
-                _ => None,
-            });
         // Record high-water before H2D copies so even a partial failure is still discarded on slot free.
         self.record_slot_kv_high_water(seq_slot, best_len);
         if let Some(ref followers) = self.tp_followers {
@@ -1038,9 +1081,12 @@ impl Gb300ModelRunner {
             }
         }
 
-        // Either clone immutable `compress_kv` & `index_k` directly on GPU GDDR7 from a live donor
-        // slot (~0.3 ms at 64K vs ~55 ms PCIe H2D!), or fall back to pinned-bounce H2D DMA from CPU.
-        if let Some(donor) = donor_comp_slot.filter(|&d| d != seq_slot) {
+        // Either reuse `seq_slot`'s own already-resident immutable `compress_kv`/`index_k` in-place
+        // (self-donor = 0.00 ms!), clone on GPU GDDR7 from a live donor slot (~0.3 ms at 64K vs
+        // ~55 ms PCIe H2D!), or fall back to pinned-bounce H2D DMA from CPU.
+        if donor_comp_slot == Some(seq_slot) {
+            // Self-donor: `[0 .. best_len / ratio)` already matches `snap` bit-for-bit in GDDR7.
+        } else if let Some(donor) = donor_comp_slot {
             for src in 0..4 {
                 let ratio = if src < 3 { 2 } else { 1 };
                 let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
@@ -1205,6 +1251,7 @@ impl Gb300ModelRunner {
         best_len: usize,
         copy_comp_state: bool,
         copy_mtp: bool,
+        skip_comp_mask: u64,
     ) -> Result<()> {
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
@@ -1282,6 +1329,9 @@ impl Gb300ModelRunner {
                     )?;
                 }
             }
+            if dst_slot < 64 && (skip_comp_mask & (1u64 << dst_slot)) != 0 {
+                continue;
+            }
             for src in 0..4 {
                 let ratio = if src < 3 { 2 } else { 1 };
                 let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
@@ -1336,6 +1386,7 @@ impl Gb300ModelRunner {
         best_exact: bool,
         use_tail_ring: bool,
         donor_comp_slot: Option<usize>,
+        skip_comp_mask: u64,
     ) -> Result<bool> {
         let Some((&first_slot, rest_slots)) = dst_slots.split_first() else {
             return Ok(false);
@@ -1355,6 +1406,7 @@ impl Gb300ModelRunner {
                 best_len,
                 best_exact,
                 dspark_restored,
+                skip_comp_mask,
             )?;
             if self.tp.rank == 0 {
                 let first_blocks = self
@@ -1489,11 +1541,7 @@ impl Gb300ModelRunner {
                 FlightPhase::PrefixRestore,
                 best_len,
             );
-            let dst_slots: Vec<usize> = members.iter().map(|&(_, sl)| sl).collect();
-            for &sl in &dst_slots {
-                self.reset_slot_prefix_blocks(sl);
-                self.record_slot_kv_high_water(sl, best_len);
-            }
+            let mut dst_slots: Vec<usize> = members.iter().map(|&(_, sl)| sl).collect();
             self.prefix_cache_clock += 1;
             let clock = self.prefix_cache_clock;
             let snap = {
@@ -1515,18 +1563,54 @@ impl Gb300ModelRunner {
                 h
             };
 
-            let donor_comp_slot = self
-                .slot_live_kv_prefix
-                .iter()
-                .enumerate()
-                .find_map(|(sl, tag)| match *tag {
-                    Some((sid, dlen))
-                        if !dst_slots.contains(&sl) && sid == snap.snap_id && dlen >= best_len =>
-                    {
-                        Some(sl)
+            // Detect any destination slot(s) that ALREADY hold `(snap.snap_id, >= best_len)` in
+            // GDDR7 (self-donor = 0.00 ms for `compress_kv`+`index_k`!), promoting a self-donor
+            // to `dst_slots[0]` so both H2D and redundant D2D copies are bypassed.
+            let mut skip_comp_mask = 0u64;
+            let mut self_donor_pos: Option<usize> = None;
+            for (pos, &sl) in dst_slots.iter().enumerate() {
+                if sl < 64
+                    && let Some(Some((sid, dlen))) = self.slot_live_kv_prefix.get(sl)
+                    && *sid == snap.snap_id
+                    && *dlen >= best_len
+                {
+                    skip_comp_mask |= 1u64 << sl;
+                    if self_donor_pos.is_none() {
+                        self_donor_pos = Some(pos);
                     }
-                    _ => None,
-                });
+                }
+            }
+            if let Some(pos) = self_donor_pos
+                && pos != 0
+            {
+                dst_slots.swap(0, pos);
+            }
+            let donor_comp_slot = if self_donor_pos.is_some() {
+                Some(dst_slots[0])
+            } else {
+                self.slot_live_kv_prefix
+                    .iter()
+                    .enumerate()
+                    .find_map(|(sl, tag)| match *tag {
+                        Some((sid, dlen))
+                            if !dst_slots.contains(&sl)
+                                && sid == snap.snap_id
+                                && dlen >= best_len =>
+                        {
+                            Some(sl)
+                        }
+                        _ => None,
+                    })
+            };
+            for &sl in &dst_slots {
+                self.reset_slot_prefix_blocks_keep_live_kv(sl);
+                if !(sl < 64 && (skip_comp_mask & (1u64 << sl)) != 0)
+                    && let Some(live) = self.slot_live_kv_prefix.get_mut(sl)
+                {
+                    *live = None;
+                }
+                self.record_slot_kv_high_water(sl, best_len);
+            }
             let t_rest0 = if prof { Some(Instant::now()) } else { None };
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::RestorePrefixSnapshotBatch {
@@ -1536,6 +1620,7 @@ impl Gb300ModelRunner {
                     best_exact,
                     use_tail_ring,
                     donor_comp_slot,
+                    skip_comp_mask,
                 })?;
             }
             let apply_res = self.restore_prefix_snapshot_batch_apply(
@@ -1545,6 +1630,7 @@ impl Gb300ModelRunner {
                 best_exact,
                 use_tail_ring,
                 donor_comp_slot,
+                skip_comp_mask,
             );
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
@@ -1565,6 +1651,7 @@ impl Gb300ModelRunner {
                     n_slots = dst_slots.len(),
                     first_slot = dst_slots[0],
                     donor_comp_slot,
+                    skip_comp_mask,
                     best_len,
                     best_exact,
                     use_tail_ring,
@@ -1632,6 +1719,7 @@ impl Gb300ModelRunner {
             snap_len,
             true,
             has_mtp,
+            0,
         );
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()

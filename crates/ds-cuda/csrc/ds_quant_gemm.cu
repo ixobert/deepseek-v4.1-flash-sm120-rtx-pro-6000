@@ -916,10 +916,17 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                     const uint8_t* sr = sr0 + ri * s_step;
                     int r_out = r0 + ri;
                     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+                    uint4 wv = ld128_na(wr + slane);
+                    uint8_t sb = __ldcs(sr + slane);
 #pragma unroll 1
                     for (int kb = slane; kb < 72; kb += 8) {
-                        uint4 wv = ld128_na(wr + kb);
-                        float sc = ue8m0_to_f32(__ldcs(sr + kb));
+                        uint4 wv_nxt = wv;
+                        uint8_t sb_nxt = sb;
+                        if (kb + 8 < 72) {
+                            wv_nxt = ld128_na(wr + kb + 8);
+                            sb_nxt = __ldcs(sr + kb + 8);
+                        }
+                        float sc = ue8m0_to_f32(sb);
                         __half2 h0 = __float2half2_rn(0.0f), h1 = __float2half2_rn(0.0f);
                         __half2 h2 = __float2half2_rn(0.0f), h3 = __float2half2_rn(0.0f);
                         uint32_t u[4] = {wv.x, wv.y, wv.z, wv.w};
@@ -950,6 +957,8 @@ __global__ void __launch_bounds__(256, 4) moe_grouped_w2_bf_stream_kernel(
                         d = __half22float2(h1); a1 = fmaf(d.x + d.y, sc, a1);
                         d = __half22float2(h2); a2 = fmaf(d.x + d.y, sc, a2);
                         d = __half22float2(h3); a3 = fmaf(d.x + d.y, sc, a3);
+                        wv = wv_nxt;
+                        sb = sb_nxt;
                     }
                     auto store_m = [&](int m, float v) {
                         v = subwarp_reduce_sum<8>(v);

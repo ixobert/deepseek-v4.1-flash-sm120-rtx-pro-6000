@@ -134,6 +134,7 @@ pub(super) enum TpCmd {
         best_exact: bool,
         use_tail_ring: bool,
         donor_comp_slot: Option<usize>,
+        skip_comp_mask: u64,
     },
     CloneSlotPrefixD2d {
         src_slot: usize,
@@ -433,6 +434,7 @@ impl TpFollowers {
                                 best_exact,
                                 use_tail_ring,
                                 donor_comp_slot,
+                                skip_comp_mask,
                             } => runner
                                 .restore_prefix_snapshot_batch_apply(
                                     &dst_slots,
@@ -441,6 +443,7 @@ impl TpFollowers {
                                     best_exact,
                                     use_tail_ring,
                                     donor_comp_slot,
+                                    skip_comp_mask,
                                 )
                                 .map(|_| ()),
                             TpCmd::CloneSlotPrefixD2d {
@@ -455,6 +458,7 @@ impl TpFollowers {
                                 best_len,
                                 copy_comp_state,
                                 copy_mtp,
+                                0,
                             ),
                             TpCmd::ZeroKvCaches => runner.zero_kv_caches_local(),
                             TpCmd::DiscardIdleSlotsKv { slots } => {

@@ -4663,7 +4663,9 @@ impl Gb300ModelRunner {
                 .as_ref()
                 .is_some_and(|p| p.count_pending_for_slot(slot) > 0);
             if has_blocks || has_pending {
-                self.reset_slot_prefix_blocks(slot);
+                // Reclaim host WindowBlocks without invalidating live GDDR7 `compress_kv`/`index_k`
+                // tags (which remain valid unless explicitly discarded in `kv_to_discard` below).
+                self.reset_slot_prefix_blocks_keep_live_kv(slot);
                 reclaimed = true;
             }
             if !self.kv_discard_disabled
@@ -4723,6 +4725,9 @@ impl Gb300ModelRunner {
                         if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
                             *hw = GPU_PREFAULT_TOKS;
                         }
+                        if let Some(live) = self.slot_live_kv_prefix.get_mut(slot) {
+                            *live = None;
+                        }
                     }
                     reclaimed = true;
                 }
@@ -4737,6 +4742,9 @@ impl Gb300ModelRunner {
                     for &(slot, _) in &kv_to_discard {
                         if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
                             *hw = GPU_PREFAULT_TOKS;
+                        }
+                        if let Some(live) = self.slot_live_kv_prefix.get_mut(slot) {
+                            *live = None;
                         }
                     }
                 }

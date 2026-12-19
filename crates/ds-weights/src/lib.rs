@@ -26,8 +26,10 @@ unsafe extern "C" {
     fn sysconf(name: i32) -> isize;
     fn mincore(addr: *mut std::ffi::c_void, length: usize, vec: *mut u8) -> i32;
 }
+const MADV_RANDOM: i32 = 1;
 const MADV_DONTNEED: i32 = 4;
 const SC_PAGESIZE: i32 = 30;
+const POSIX_FADV_RANDOM: i32 = 1;
 const POSIX_FADV_WILLNEED: i32 = 3;
 const POSIX_FADV_DONTNEED: i32 = 4;
 /// Only evict non-Engram shard page cache when Grace `MemAvailable` falls below 64 GiB.
@@ -266,6 +268,22 @@ impl SafetensorsStore {
                         byte_len,
                         tier,
                     });
+                }
+                if has_engram_embed {
+                    // Disable Linux's default 128 KiB (32-page) sequential readahead on the
+                    // 189 GiB Engram mmap shards: prime-hashed 256 B n-gram misses are strictly
+                    // random, so sequential readahead causes 32x NVMe read amplification and
+                    // page-cache thrashing during high-concurrency decode.
+                    // SAFETY: `mmap` is a live read-only mapping of `mmap.len()` bytes and `file`
+                    // is the open shard descriptor; both `madvise` and `posix_fadvise` are advisory.
+                    unsafe {
+                        let _ = madvise(
+                            mmap.as_ptr().cast::<std::ffi::c_void>().cast_mut(),
+                            mmap.len(),
+                            MADV_RANDOM,
+                        );
+                        let _ = posix_fadvise(file.as_raw_fd(), 0, 0, POSIX_FADV_RANDOM);
+                    }
                 }
                 Ok((mmap, file, path, has_engram_embed, metas))
             })

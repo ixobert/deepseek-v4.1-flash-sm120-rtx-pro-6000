@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Result, ensure};
 use ds_config::ds41;
-use ds_cuda::{CudaEvent, CudaStream, DeviceBuf, UvaPinnedBuf, check_cuda, ffi};
+use ds_cuda::{CudaEvent, CudaStream, DeviceBuf, StreamPriority, UvaPinnedBuf, check_cuda, ffi};
 use ds_engram::EngramHasher;
 use rayon::prelude::*;
 
@@ -174,7 +174,7 @@ impl GpuEngramShard {
 
         let cache_weights = [DeviceBuf::alloc(w_bytes)?, DeviceBuf::alloc(w_bytes)?];
         let cache_scales = [DeviceBuf::alloc(s_bytes)?, DeviceBuf::alloc(s_bytes)?];
-        let stream = CudaStream::new()?;
+        let stream = CudaStream::new_with_priority(StreamPriority::High)?;
         let done_ev = CudaEvent::new()?;
 
         let stage_cache_slots = UvaPinnedBuf::alloc(max_ops)?;
@@ -728,7 +728,7 @@ impl GpuEngramCoordinator {
             self.hash_scratch.resize(total_hashes, 0);
         }
         let hashes = &mut self.hash_scratch[..total_hashes];
-        if n_tokens < 32 {
+        if n_tokens < 64 {
             for (i, (&tid, hist)) in token_ids.iter().zip(engram_histories.iter()).enumerate() {
                 let slot: &mut [u64; ds41::ENGRAM_HASH_COLS] = (&mut hashes
                     [i * ds41::ENGRAM_HASH_COLS..(i + 1) * ds41::ENGRAM_HASH_COLS])

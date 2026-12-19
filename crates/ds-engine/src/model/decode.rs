@@ -519,6 +519,7 @@ impl Gb300ModelRunner {
         let b = token_ids.len();
         for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
             if let (Ok(slot_u), Ok(pos_u)) = (usize::try_from(slot_i32), usize::try_from(pos_i32)) {
+                self.invalidate_slot_live_kv_if_below(slot_u, pos_u);
                 self.record_slot_kv_high_water(slot_u, pos_u.saturating_add(1));
             }
         }
@@ -891,6 +892,7 @@ impl Gb300ModelRunner {
         self.flush_async_prefill()?;
         for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
             if let (Ok(slot_u), Ok(pos_u)) = (usize::try_from(slot_i32), usize::try_from(pos_i32)) {
+                self.invalidate_slot_live_kv_if_below(slot_u, pos_u);
                 self.record_slot_kv_high_water(slot_u, pos_u.saturating_add(1));
             }
         }
@@ -1126,6 +1128,7 @@ impl Gb300ModelRunner {
         self.flush_async_prefill()?;
         for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
             if let (Ok(slot_u), Ok(pos_u)) = (usize::try_from(slot_i32), usize::try_from(pos_i32)) {
+                self.invalidate_slot_live_kv_if_below(slot_u, pos_u);
                 self.record_slot_kv_high_water(slot_u, pos_u.saturating_add(1));
             }
         }
