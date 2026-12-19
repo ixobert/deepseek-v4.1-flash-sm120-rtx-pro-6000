@@ -5050,7 +5050,7 @@ int ds_hc_mixes_sinkhorn_bf16(
         return static_cast<int>(cudaGetLastError());
     }
 #endif
-    if (n_tokens >= 32 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 255) == 0) {
+    if (n_tokens >= 17 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 255) == 0) {
         int k_splits = (n_tokens <= 256) ? 8 : (n_tokens <= 512) ? 5 : 4;
         dim3 dot_grid(k_splits, (n_tokens + 15) / 16);
         hc_mixes_dot_sq_m16_kernel<<<dot_grid, 256, 0, st>>>(

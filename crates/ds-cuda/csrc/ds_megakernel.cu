@@ -27,13 +27,13 @@ struct DsRouterHcSync {
 };
 
 static constexpr int MEGA_MAX_LAYERS = 64;
-static constexpr int MEGA_MAX_GROUPS = 128;
+static constexpr int MEGA_MAX_GROUPS = 256;
 static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
-static constexpr int MEGA_HC_SPLITS = 5; // 25 x 5 = 125 CTAs (1 single wave on 160 SMs!) & CHUNK=512 = exact 2x256 (0 tail divergence!)
+static constexpr int MEGA_HC_SPLITS = 10; // 25 x 10 = 250 CTAs (saturates 188 SMs on SM120!) & CHUNK=256 = exact 1x256 (0 loop overhead!)
 static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
 
 static DsRouterHcSync* g_router_hc_sync[DS_MAX_DEVS] = {};
-static float* g_mega_hc_partials[DS_MAX_DEVS] = {}; // [16, 25, 8] (row 24 = sum_sq!)
+static float* g_mega_hc_partials[DS_MAX_DEVS] = {}; // [32, 25, MEGA_HC_SPLITS] (row 24 = sum_sq!)
 
 static inline DsRouterHcSync* get_router_hc_sync(int layer_id) {
     int d = ds_cur_dev();
@@ -47,7 +47,7 @@ static inline DsRouterHcSync* get_router_hc_sync(int layer_id) {
 static inline float* get_mega_hc_partials() {
     int d = ds_cur_dev();
     if (!g_mega_hc_partials[d]) {
-        cudaMalloc(&g_mega_hc_partials[d], 16 * 25 * MEGA_HC_SPLITS * sizeof(float));
+        cudaMalloc(&g_mega_hc_partials[d], 32 * 25 * MEGA_HC_SPLITS * sizeof(float));
     }
     return g_mega_hc_partials[d];
 }
@@ -500,8 +500,8 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
     }
 }
 
-// B = 9..16 Zero-Stall, Zero-Fence FFN-Router + HC Megakernel (2 passes of <=8 tokens -> 0B spills!)
-__global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
+// B = 9..32 Zero-Stall, Zero-Fence FFN-Router + HC Megakernel (<=4 passes of <=8 tokens -> 0B spills!)
+__global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_32(
     const uint16_t* __restrict__ h_norm_bf16,
     const uint16_t* __restrict__ gate_w_bf16,
     const float* __restrict__ gate_bias_f32,
@@ -593,11 +593,11 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             __shared__ int32_t s_tok_idx[8][6];
             __shared__ float s_tok_w[8][6];
             __shared__ uint32_t s_mask[384];
-            __shared__ uint8_t s_sk[384][16];
+            __shared__ uint8_t s_sk[384][32];
             __shared__ uint64_t s_hbm_bits[6];
-            __shared__ int32_t s_uva_e[128];
-            __shared__ int32_t s_hbm_heavy[128];
-            __shared__ int32_t s_hbm_one[128];
+            __shared__ int32_t s_uva_e[MEGA_MAX_GROUPS];
+            __shared__ int32_t s_hbm_heavy[MEGA_MAX_GROUPS];
+            __shared__ int32_t s_hbm_one[MEGA_MAX_GROUPS];
             __shared__ int32_t s_n_uva;
             __shared__ int32_t s_n_heavy;
             __shared__ int32_t s_n_one;
@@ -679,18 +679,27 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             for (int e = tid; e < 384; e += 256) {
                 uint32_t msk = s_mask[e];
                 if (msk != 0u && experts[e].w1 != nullptr) {
+                    int cnt = __popc(msk);
                     bool is_hbm = (hbm_mask != nullptr)
                         ? (((s_hbm_bits[e >> 6] >> (e & 63)) & 1ULL) != 0ULL)
                         : (__ldg(&experts[e].is_hbm) != 0);
                     if (!is_hbm) {
                         int pos = atomicAdd(&s_n_uva, 1);
-                        if (pos < 128) s_uva_e[pos] = e;
-                    } else if (__popc(msk) >= 2) {
+                        if (pos < MEGA_MAX_GROUPS) s_uva_e[pos] = e;
+                        if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
+                            int pos2 = atomicAdd(&s_n_uva, 1);
+                            if (pos2 < MEGA_MAX_GROUPS) s_uva_e[pos2] = (1 << 16) | e;
+                        }
+                    } else if (cnt >= 2) {
                         int pos = atomicAdd(&s_n_heavy, 1);
-                        if (pos < 128) s_hbm_heavy[pos] = e;
+                        if (pos < MEGA_MAX_GROUPS) s_hbm_heavy[pos] = e;
+                        if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
+                            int pos2 = atomicAdd(&s_n_heavy, 1);
+                            if (pos2 < MEGA_MAX_GROUPS) s_hbm_heavy[pos2] = (1 << 16) | e;
+                        }
                     } else {
                         int pos = atomicAdd(&s_n_one, 1);
-                        if (pos < 128) s_hbm_one[pos] = e;
+                        if (pos < MEGA_MAX_GROUPS) s_hbm_one[pos] = e;
                     }
                 }
             }
@@ -705,7 +714,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
                 if (uva_miss_out != nullptr) {
 #pragma unroll
                     for (int k = 0; k < 8; ++k) {
-                        uva_miss_out[k] = (n_uva > k) ? s_uva_e[k] : -1;
+                        uva_miss_out[k] = (n_uva > k) ? (s_uva_e[k] & 0xFFFF) : -1;
                     }
                 }
             }
@@ -728,35 +737,42 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             int n_triples = min(n_uva, n_hbm >> 1);
             int triple_len = n_triples * 3;
             for (int g = tid; g < num_u; g += 256) {
-                int e;
+                int packed;
                 if (g < triple_len) {
                     int t_idx = g / 3;
                     int rem = g - t_idx * 3;
                     if (rem == 0) {
-                        e = s_uva_e[t_idx];
+                        packed = s_uva_e[t_idx];
                     } else {
                         int h = t_idx * 2 + (rem - 1);
-                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                        packed = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
                     }
                 } else {
                     int tail = g - triple_len;
                     int rem_uva = n_uva - n_triples;
                     if (tail < rem_uva) {
-                        e = s_uva_e[n_triples + tail];
+                        packed = s_uva_e[n_triples + tail];
                     } else {
                         int h = n_triples * 2 + (tail - rem_uva);
-                        e = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                        packed = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
                     }
                 }
+                int e = packed & 0xFFFF;
+                int part = packed >> 16;
                 uint32_t mask = s_mask[e];
+                if (part != 0) {
+#pragma unroll 4
+                    for (int s = 0; s < MEGA_MAX_TOKS_PER_GROUP; ++s) {
+                        mask &= (mask - 1u);
+                    }
+                }
+                int g_cnt = min(__popc(mask), MEGA_MAX_TOKS_PER_GROUP);
                 u_exp[g] = e;
-                u_cnt[g] = __popc(mask);
-                int p = 0;
-                while (mask) {
+                u_cnt[g] = g_cnt;
+                for (int p = 0; p < g_cnt; ++p) {
                     int t = __ffs(mask) - 1;
                     mask &= (mask - 1u);
                     u_pairs[g * MEGA_MAX_TOKS_PER_GROUP + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
-                    ++p;
                 }
             }
         }
@@ -962,7 +978,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
     }
 }
 
-__global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_16_kernel(
+__global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_32_kernel(
     const uint16_t* __restrict__ x_hc,
     const float* __restrict__ hc_fn,
     const float* __restrict__ hc_scale,
@@ -1280,6 +1296,234 @@ __global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel(
     }
 }
 
+// Batched DSpark-5 MoE router megakernel for M = 1..32 (4 passes of <=8 tokens -> 0B spills!)
+__global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel_32(
+    const uint16_t* __restrict__ h_norm_bf16,
+    const uint16_t* __restrict__ gate_w_bf16,
+    const float* __restrict__ gate_bias_f32,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    float* __restrict__ gate_logits_f32,
+    float* __restrict__ moe_weights_f32,
+    int32_t* __restrict__ moe_indices_i32,
+    int32_t* __restrict__ group_ws,
+    DsRouterHcSync* __restrict__ sync,
+    int m_tot,
+    float route_scale) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    int row = blockIdx.x; // 0..127
+
+    const uint4* br = reinterpret_cast<const uint4*>(
+        gate_w_bf16 + static_cast<size_t>(row) * 5120);
+    __shared__ float s_w[8][8];
+    __shared__ int s_is_last;
+
+#pragma unroll 1
+    for (int base_m = 0; base_m < m_tot; base_m += 8) {
+        int m_cnt = min(8, m_tot - base_m);
+        float acc[8];
+#pragma unroll
+        for (int m = 0; m < 8; ++m) acc[m] = 0.0f;
+#pragma unroll 1
+        for (int i = tid; i < 640; i += 256) {
+            uint4 bv = mega_ld128_na(br + i);
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&bv);
+            float2 bf[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) bf[j] = __bfloat1622float2(b2[j]);
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                if (m < m_cnt) {
+                    uint4 av = __ldg(reinterpret_cast<const uint4*>(
+                        h_norm_bf16 + static_cast<size_t>(base_m + m) * 5120) + i);
+                    const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&av);
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) {
+                        float2 af = __bfloat1622float2(a2[j]);
+                        acc[m] = fmaf(af.x, bf[j].x, fmaf(af.y, bf[j].y, acc[m]));
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+            float v = warp_reduce_sum(acc[m]);
+            if (lane == 0) s_w[m][warp] = v;
+        }
+        __syncthreads();
+        if (warp == 0 && lane < m_cnt) {
+            float tot = 0.0f;
+#pragma unroll
+            for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
+            mega_st_f32_cg(gate_logits_f32 + static_cast<size_t>(base_m + lane) * 128 + row, tot);
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        uint32_t old = mega_atom_acq_rel_add(&sync->gate_done, 1u);
+        if (old == 127u) {
+            mega_st_u32_cg(&sync->gate_done, 0u);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        __shared__ int32_t s_tok_idx[8][3];
+        __shared__ float s_tok_w[8][3];
+        __shared__ uint32_t s_mask[128];
+        __shared__ uint8_t s_sk[128][32];
+        __shared__ int32_t s_uva_e[128];
+        __shared__ int32_t s_hbm_heavy[128];
+        __shared__ int32_t s_hbm_one[128];
+        __shared__ int32_t s_n_uva;
+        __shared__ int32_t s_n_heavy;
+        __shared__ int32_t s_n_one;
+
+        if (tid < 128) s_mask[tid] = 0u;
+        if (tid == 0) {
+            s_n_uva = 0;
+            s_n_heavy = 0;
+            s_n_one = 0;
+        }
+        __syncthreads();
+
+        for (int base_t = 0; base_t < m_tot; base_t += 8) {
+            int tok = base_t + warp;
+            int safe_tok = (tok < m_tot) ? tok : (m_tot - 1);
+            const float* lrow = gate_logits_f32 + static_cast<size_t>(safe_tok) * 128;
+            float reg_sc[4], reg_bi[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int e = lane + i * 32;
+                reg_sc[i] = mega_ld_f32_cg(lrow + e);
+                reg_bi[i] = __ldg(gate_bias_f32 + e);
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                float sc = r_sqrt_softplus(reg_sc[i]);
+                reg_sc[i] = sc;
+                reg_bi[i] = sc + reg_bi[i];
+            }
+            float sum_w = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 3; ++k) {
+                float best_v = -1e30f;
+                int best_e = 0;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if (reg_bi[i] > best_v) {
+                        best_v = reg_bi[i];
+                        best_e = lane + i * 32;
+                    }
+                }
+#pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                    int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+                    if (ov > best_v || (ov == best_v && oe < best_e)) {
+                        best_v = ov;
+                        best_e = oe;
+                    }
+                }
+                float w_val = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    if ((lane + i * 32) == best_e) {
+                        w_val = reg_sc[i];
+                        reg_bi[i] = -1e30f;
+                    }
+                }
+                w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+                if (tok < m_tot && lane == 0) {
+                    s_tok_idx[warp][k] = best_e;
+                    s_tok_w[warp][k] = w_val;
+                }
+                sum_w += w_val;
+            }
+            __syncwarp();
+            if (tok < m_tot && lane < 3) {
+                float inv = route_scale / (sum_w + 1e-20f);
+                int e = s_tok_idx[warp][lane];
+                moe_indices_i32[static_cast<size_t>(tok) * 3 + lane] = e;
+                moe_weights_f32[static_cast<size_t>(tok) * 3 + lane] = s_tok_w[warp][lane] * inv;
+                atomicOr(&s_mask[e], 1u << tok);
+                s_sk[e][tok] = static_cast<uint8_t>(lane);
+            }
+            __syncthreads();
+        }
+
+        if (tid < 128) {
+            uint32_t msk = s_mask[tid];
+            if (msk != 0u && experts[tid].w1 != nullptr) {
+                int cnt = __popc(msk);
+                bool is_hbm = (__ldg(&experts[tid].is_hbm) != 0);
+                if (!is_hbm) {
+                    int pos = atomicAdd(&s_n_uva, 1);
+                    if (pos < 128) s_uva_e[pos] = tid;
+                    if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
+                        int pos2 = atomicAdd(&s_n_uva, 1);
+                        if (pos2 < 128) s_uva_e[pos2] = (1 << 16) | tid;
+                    }
+                } else if (cnt >= 2) {
+                    int pos = atomicAdd(&s_n_heavy, 1);
+                    if (pos < 128) s_hbm_heavy[pos] = tid;
+                    if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
+                        int pos2 = atomicAdd(&s_n_heavy, 1);
+                        if (pos2 < 128) s_hbm_heavy[pos2] = (1 << 16) | tid;
+                    }
+                } else {
+                    int pos = atomicAdd(&s_n_one, 1);
+                    if (pos < 128) s_hbm_one[pos] = tid;
+                }
+            }
+        }
+        __syncthreads();
+
+        int n_uva = min(s_n_uva, 128);
+        int n_heavy = min(s_n_heavy, 128 - n_uva);
+        int n_one = min(s_n_one, 128 - n_uva - n_heavy);
+        int num_u = n_uva + n_heavy + n_one;
+        if (tid == 0) {
+            group_ws[0] = num_u;
+        }
+        int32_t* u_exp = group_ws + 1;
+        int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+        int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
+        if (tid < num_u) {
+            int packed;
+            if (tid < n_uva) {
+                packed = s_uva_e[tid];
+            } else if (tid < n_uva + n_heavy) {
+                packed = s_hbm_heavy[tid - n_uva];
+            } else {
+                packed = s_hbm_one[tid - n_uva - n_heavy];
+            }
+            int e = packed & 0xFFFF;
+            int part = packed >> 16;
+            uint32_t mask = s_mask[e];
+            if (part != 0) {
+#pragma unroll 4
+                for (int s = 0; s < MEGA_MAX_TOKS_PER_GROUP; ++s) {
+                    mask &= (mask - 1u);
+                }
+            }
+            int g_cnt = min(__popc(mask), MEGA_MAX_TOKS_PER_GROUP);
+            u_exp[tid] = e;
+            u_cnt[tid] = g_cnt;
+            for (int p = 0; p < g_cnt; ++p) {
+                int t = __ffs(mask) - 1;
+                mask &= (mask - 1u);
+                u_pairs[tid * MEGA_MAX_TOKS_PER_GROUP + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
+            }
+        }
+    }
+}
+
 extern "C" {
 
 int ds_dspark_router_megakernel(
@@ -1295,12 +1539,18 @@ int ds_dspark_router_megakernel(
     int m,
     float route_scale,
     ds_stream_t stream) {
-    if (m != 5) return -1;
+    if (m <= 0 || m > 32) return -1;
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
-    dspark_router_128_3_megakernel<5><<<128, 256, 0, st>>>(
-        h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,
-        moe_weights_f32, moe_indices_i32, group_ws, sync, route_scale);
+    if (m == 5) {
+        dspark_router_128_3_megakernel<5><<<128, 256, 0, st>>>(
+            h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,
+            moe_weights_f32, moe_indices_i32, group_ws, sync, route_scale);
+    } else {
+        dspark_router_128_3_megakernel_32<<<128, 256, 0, st>>>(
+            h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, gate_logits_f32,
+            moe_weights_f32, moe_indices_i32, group_ws, sync, m, route_scale);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -1329,7 +1579,7 @@ int ds_ffn_router_hc_megakernel(
     float norm_eps,
     float hc_eps,
     ds_stream_t stream) {
-    if (m <= 0 || m > 16) return -1;
+    if (m <= 0 || m > 32) return -1;
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = get_router_hc_sync(layer_id);
     float* partials = get_mega_hc_partials();
@@ -1343,7 +1593,7 @@ int ds_ffn_router_hc_megakernel(
         case 6: ffn_router_hc_megakernel<6><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
         case 7: ffn_router_hc_megakernel<7><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
         case 8: ffn_router_hc_megakernel<8><<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, route_scale, norm_eps, hc_eps); break;
-        default: ffn_router_hc_megakernel_16<<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, route_scale, norm_eps, hc_eps); break;
+        default: ffn_router_hc_megakernel_32<<<n_ctas, 256, 0, st>>>(h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask, uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32, moe_indices_i32, group_ws, h_b_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, route_scale, norm_eps, hc_eps); break;
     }
     return static_cast<int>(cudaGetLastError());
 }
@@ -1364,14 +1614,14 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
     float norm_eps,
     float hc_eps,
     ds_stream_t stream) {
-    if (m <= 0 || m > 16) return -1;
+    if (m <= 0 || m > 32) return -1;
     int d = ds_cur_dev();
     if (!g_attn_hc_sync[d]) {
         cudaMalloc(&g_attn_hc_sync[d], MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
         cudaMemset(g_attn_hc_sync[d], 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
     }
     if (!g_attn_hc_partials[d]) {
-        cudaMalloc(&g_attn_hc_partials[d], 16 * 25 * MEGA_HC_SPLITS * sizeof(float));
+        cudaMalloc(&g_attn_hc_partials[d], 32 * 25 * MEGA_HC_SPLITS * sizeof(float));
     }
     auto st = static_cast<cudaStream_t>(stream);
     DsRouterHcSync* sync = g_attn_hc_sync[d] + (layer_id % MEGA_MAX_LAYERS);
@@ -1385,7 +1635,7 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
         case 6: hc_mixes_sinkhorn_fused_kernel<6><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
         case 7: hc_mixes_sinkhorn_fused_kernel<7><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
         case 8: hc_mixes_sinkhorn_fused_kernel<8><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        default: hc_mixes_sinkhorn_fused_16_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps); break;
+        default: hc_mixes_sinkhorn_fused_32_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps); break;
     }
     return static_cast<int>(cudaGetLastError());
 }

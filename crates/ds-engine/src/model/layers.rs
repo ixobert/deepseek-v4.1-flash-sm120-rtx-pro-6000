@@ -718,7 +718,7 @@ impl Gb300ModelRunner {
             )]
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
-                if b <= 16 {
+                if b <= 32 {
                     ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                         h_a,
                         layer.hc_attn_fn.as_ptr(),
@@ -844,7 +844,7 @@ impl Gb300ModelRunner {
         self.ev_join_attn.wait_on(stream)?;
 
         let n_loaded = count_i32(layer.n_routed_experts);
-        let use_router_hc_mega = b <= 16 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
+        let use_router_hc_mega = b <= 32 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
 
         // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
         if use_router_hc_mega {
@@ -1232,10 +1232,16 @@ impl Gb300ModelRunner {
                     },
                     self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 );
+                let pre_grouped = use_router_hc_mega && b >= 2;
+                let moe_max_exp = if pre_grouped && self.tp.world_size > 1 {
+                    n_loaded / count_i32(self.tp.world_size)
+                } else {
+                    n_loaded
+                };
                 ffi::ds_moe_grouped_mxfp4_forward(
-                    if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
+                    if pre_grouped { std::ptr::null() } else { self.scratch.h_norm.as_ptr() },
                     layer.expert_ptr_table.as_ptr(),
-                    if (2..=16).contains(&b) { std::ptr::null() } else { self.scratch.moe_indices.as_ptr() },
+                    if pre_grouped { std::ptr::null() } else { self.scratch.moe_indices.as_ptr() },
                     self.scratch.moe_weights.as_ptr(),
                     self.scratch.moe_act.as_ptr().cast_mut(),
                     moe_sub_f32,
@@ -1244,7 +1250,7 @@ impl Gb300ModelRunner {
                     std::ptr::null_mut(),
                     count_i32(b),
                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                    n_loaded,
+                    moe_max_exp,
                     d,
                     count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                     ds41::SWIGLU_LIMIT,

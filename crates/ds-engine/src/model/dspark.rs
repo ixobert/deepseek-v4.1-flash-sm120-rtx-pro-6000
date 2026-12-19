@@ -347,8 +347,8 @@ impl Gb300ModelRunner {
                 "dspark_mla",
             )?;
             check_cuda(
-                if b <= 16 {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 16`).
+                if b <= 32 {
+                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 32`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                             h_a,
@@ -508,8 +508,8 @@ impl Gb300ModelRunner {
                 "dspark_shared_w2_aux",
             )?;
             check_cuda(
-                if b <= 16 {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 16`).
+                if b <= 32 {
+                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 32`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                             h_b,
@@ -527,7 +527,7 @@ impl Gb300ModelRunner {
                         )
                     }
                 } else {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_bf16` runs on `aux_stream` over live runner buffers (`b = 20..=30`).
+                    // SAFETY: `ds_hc_mixes_sinkhorn_bf16` runs on `aux_stream` over live runner buffers (`b > 32`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_bf16(
                             h_b,
@@ -551,7 +551,8 @@ impl Gb300ModelRunner {
             )?;
             self.ev_join_ffn.record(&self.aux_stream)?;
 
-            if b == ds41::DSPARK_BLOCK_SIZE {
+            let use_dspark_router_mega = (2..=32).contains(&b);
+            if use_dspark_router_mega {
                 check_cuda(
                     // SAFETY: `ds_dspark_router_megakernel` runs on the step stream over buffers whose
                     // residency this runner holds for the whole step, so every pointer and shape is
@@ -609,18 +610,23 @@ impl Gb300ModelRunner {
                 )?;
             }
             check_cuda(
-                // SAFETY: for `b <= 32` (`nb = 1..=6`, `b <= 30`), uses zero-atomic direct partials
-                // `[b, 3, HIDDEN_SIZE]` FP32 (`bf_stream` MoE); passes `h_norm` for `b > 16` so
-                // `ds_moe_grouped_mxfp4_forward` populates `a_f16` safely.
+                // SAFETY: for `b <= 32` (`nb = 1..=6`, `b <= 30`), `dspark_hc_post_attn_pre_ffn`
+                // already wrote `a_f16` (`out_extra=3`) and `ds_dspark_router_megakernel` already
+                // grouped routes into `moe_group_ws`; pass local EP expert count for tight CTA grid!
                 unsafe {
+                    let dspark_max_exp = if use_dspark_router_mega && self.tp.world_size > 1 {
+                        count_i32(ds41::DSPARK_N_ROUTED_EXPERTS / self.tp.world_size)
+                    } else {
+                        count_i32(ds41::DSPARK_N_ROUTED_EXPERTS)
+                    };
                     ffi::ds_moe_grouped_mxfp4_forward(
-                        if b <= 16 {
+                        if use_dspark_router_mega {
                             std::ptr::null()
                         } else {
                             self.scratch.h_norm.as_ptr()
                         },
                         layer.expert_ptr_table.as_ptr(),
-                        if b == ds41::DSPARK_BLOCK_SIZE {
+                        if use_dspark_router_mega {
                             std::ptr::null()
                         } else {
                             self.scratch.moe_indices.as_ptr()
@@ -637,7 +643,7 @@ impl Gb300ModelRunner {
                         std::ptr::null_mut(),
                         count_i32(b),
                         count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
-                        count_i32(ds41::DSPARK_N_ROUTED_EXPERTS),
+                        dspark_max_exp,
                         d,
                         count_i32(ds41::MOE_INTERMEDIATE_SIZE),
                         ds41::SWIGLU_LIMIT,
