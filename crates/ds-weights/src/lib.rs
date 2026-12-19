@@ -500,6 +500,20 @@ impl SafetensorsStore {
             .map_or((usize::MAX, usize::MAX), |m| (m.shard_idx, m.file_offset))
     }
 
+    /// Return the open shard file descriptor and byte offset of `name` for zero-fault `pread` I/O
+    /// (avoids Linux `mmap_lock` / PTE contention across multi-threaded random NVMe cold misses).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is not present in the safetensors index.
+    pub fn tensor_file_fd_offset(&self, name: &str) -> Result<(i32, usize)> {
+        let meta = self
+            .tensors
+            .get(name)
+            .with_context(|| format!("missing tensor in safetensors index: {name}"))?;
+        Ok((self.shard_files[meta.shard_idx].as_raw_fd(), meta.file_offset))
+    }
+
     /// Issue asynchronous `POSIX_FADV_WILLNEED` readahead on all non-Engram byte ranges of `layer_id`.
     ///
     /// # Panics

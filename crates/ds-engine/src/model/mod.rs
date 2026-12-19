@@ -2103,6 +2103,8 @@ pub struct Gb300ModelRunner {
     pub engram_hasher: Option<Arc<EngramHasher>>,
     /// Cached raw mmap byte views for layers.{1,14}.engram.embed.{weight,scale} (kept alive by `store`).
     engram_table_ptrs: Option<[(usize, usize, usize, usize); 2]>,
+    /// Open shard file descriptors & byte offsets for layers.{1,14}.engram.embed.weight (for zero-fault `pread`).
+    engram_table_fds: Option<[(i32, usize); 2]>,
     engram_epoch: u32,
     /// True on TP follower ranks (`rank > 0`): rank 0 populates `engram_emb_uva`/`engram_emb_dev` and `d_engram_ready`.
     engram_external_feeder: bool,
@@ -3524,6 +3526,7 @@ impl Gb300ModelRunner {
             store: None,
             engram_hasher: None,
             engram_table_ptrs: None,
+            engram_table_fds: None,
             engram_epoch: 0,
             engram_external_feeder: false,
             engram_gpu_shard: None,
@@ -4032,17 +4035,25 @@ impl Gb300ModelRunner {
             "Loaded full 40-layer DeepSeek-V4.1-Flash-1017 on GB300 SM103"
         );
 
-        let engram_table_ptrs = if let Some(ref st) = owned_store {
+        let (engram_table_ptrs, engram_table_fds) = if let Some(ref st) = owned_store {
             let w0 = st.tensor_bytes("layers.1.engram.embed.weight")?;
             let s0 = st.tensor_bytes("layers.1.engram.embed.scale")?;
             let w1 = st.tensor_bytes("layers.14.engram.embed.weight")?;
             let s1 = st.tensor_bytes("layers.14.engram.embed.scale")?;
-            Some([
-                (ptr_usize(w0.as_ptr()), w0.len(), ptr_usize(s0.as_ptr()), s0.len()),
-                (ptr_usize(w1.as_ptr()), w1.len(), ptr_usize(s1.as_ptr()), s1.len()),
-            ])
+            let fds = st
+                .tensor_file_fd_offset("layers.1.engram.embed.weight")
+                .ok()
+                .zip(st.tensor_file_fd_offset("layers.14.engram.embed.weight").ok())
+                .map(|(f0, f1)| [f0, f1]);
+            (
+                Some([
+                    (ptr_usize(w0.as_ptr()), w0.len(), ptr_usize(s0.as_ptr()), s0.len()),
+                    (ptr_usize(w1.as_ptr()), w1.len(), ptr_usize(s1.as_ptr()), s1.len()),
+                ]),
+                fds,
+            )
         } else {
-            None
+            (None, None)
         };
 
         let mut swap_events = Vec::with_capacity(32);
@@ -4186,6 +4197,7 @@ impl Gb300ModelRunner {
             store: owned_store,
             engram_hasher,
             engram_table_ptrs,
+            engram_table_fds,
             engram_epoch: 0,
             engram_external_feeder,
             engram_gpu_shard,
@@ -4484,6 +4496,7 @@ impl Gb300ModelRunner {
         if self.engram_gpu_active
             && let Some(ref mut coord) = self.engram_gpu_coordinator
         {
+            let w_pread = self.engram_table_fds.map(|f| f[eng_idx]);
             coord.populate_decode_layer(
                 eng_idx,
                 token_ids,
@@ -4491,6 +4504,7 @@ impl Gb300ModelRunner {
                 hasher,
                 w_bytes,
                 s_bytes,
+                w_pread,
             )?;
             if signal_ready {
                 let flag_ptr = self.scratch.d_engram_ready.as_mut_ptr().wrapping_add(eng_idx);

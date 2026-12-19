@@ -315,6 +315,7 @@ impl Gb300ModelRunner {
                                         std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
                                     )
                                 };
+                                let w_pread = self.engram_table_fds.map(|f| f[eng_idx]);
                                 coord.populate_prefill_layer(
                                     b_idx,
                                     eng_idx,
@@ -323,6 +324,7 @@ impl Gb300ModelRunner {
                                     hasher,
                                     w_bytes,
                                     s_bytes,
+                                    w_pread,
                                 )?;
                             }
                             (b_idx, cur_h)
@@ -382,12 +384,13 @@ impl Gb300ModelRunner {
             let t_after_eng = if prof { Some(Instant::now()) } else { None };
             let rng_snap = *rng_state;
             let in_warmup = self.in_warmup;
+            let engram_fds = self.engram_table_fds;
             let bg_gpu_engram = if let (Some(plan), Some(ptrs), Some(hasher)) =
                 (gpu_next_plan, self.engram_table_ptrs, self.engram_hasher.clone())
             {
                 self.engram_gpu_coordinator
                     .take()
-                    .map(|coord| (coord, plan, ptrs, hasher))
+                    .map(|coord| (coord, plan, ptrs, engram_fds, hasher))
             } else {
                 None
             };
@@ -395,7 +398,7 @@ impl Gb300ModelRunner {
             let bg_gpu_prefetched_ok = std::sync::atomic::AtomicBool::new(false);
 
             let out = std::thread::scope(|scope| {
-                let bg_handle = bg_gpu_engram.map(|(mut coord, (nb_idx, nt, init_nh, _), ptrs, hasher)| {
+                let bg_handle = bg_gpu_engram.map(|(mut coord, (nb_idx, nt, init_nh, _), ptrs, fds, hasher)| {
                     let ok_ref = &bg_gpu_prefetched_ok;
                     scope.spawn(move || {
                         let ok = (|| -> Result<()> {
@@ -421,6 +424,7 @@ impl Gb300ModelRunner {
                                         std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
                                     )
                                 };
+                                let w_pread = fds.map(|f| f[eng_idx]);
                                 coord.populate_prefill_layer(
                                     nb_idx,
                                     eng_idx,
@@ -429,6 +433,7 @@ impl Gb300ModelRunner {
                                     &hasher,
                                     w_bytes,
                                     s_bytes,
+                                    w_pread,
                                 )?;
                             }
                             Ok(())
@@ -3229,6 +3234,7 @@ impl Gb300ModelRunner {
                                 std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
                             )
                         };
+                        let w_pread = self.engram_table_fds.map(|f| f[eng_idx]);
                         coord.populate_prefill_layer(
                             bank_idx,
                             eng_idx,
@@ -3237,6 +3243,7 @@ impl Gb300ModelRunner {
                             hasher,
                             w_bytes,
                             s_bytes,
+                            w_pread,
                         )?;
                     }
                     gpu_engram_bank = Some(bank_idx);
