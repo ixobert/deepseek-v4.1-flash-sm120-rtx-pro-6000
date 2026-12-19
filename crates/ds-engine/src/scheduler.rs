@@ -835,6 +835,109 @@ impl EngineHandle {
                             lane_state = lane::step(lane_state, lane::Event { has_prefill, has_decode });
 
                             if lane_state.chosen == Lane::Prefill {
+                                // Fast path: pack >= 2 concurrent short-suffix final prefills (1..=128 remaining
+                                // tokens each -> zero 256-slot window_kv ring wraparound!) into ONE single batched
+                                // 40-layer pass + batched LM head + batched DSpark KV seed!
+                                let max_packed_toks = r.max_packed_suffix_prefill_tokens();
+                                if max_packed_toks > 0 {
+                                    let mut packed_idxs: Vec<usize> = Vec::new();
+                                    let mut packed_toks = 0usize;
+                                    for (i, s) in active.iter().enumerate() {
+                                        let plen = s.req.prompt_tokens.len();
+                                        if seq_phase(s.prefill_idx, plen) != SeqPhase::Prefilling {
+                                            continue;
+                                        }
+                                        let rem = plen - s.prefill_idx;
+                                        if rem == 0
+                                            || rem > ds_config::ds41::SLIDING_WINDOW
+                                            || !s.req.images.is_empty()
+                                            || s.req.structured_output.is_some()
+                                        {
+                                            continue;
+                                        }
+                                        let tgt = compute_shared_prefix_target(i, &active, &waiting);
+                                        if tgt.is_some_and(|t| t.saturating_sub(s.prefill_idx) >= 64) {
+                                            continue;
+                                        }
+                                        if packed_toks + rem > max_packed_toks {
+                                            continue;
+                                        }
+                                        packed_idxs.push(i);
+                                        packed_toks += rem;
+                                    }
+                                    if packed_idxs.len() >= 2 {
+                                        r.set_batch_logit_masks(&[]);
+                                        let items: Vec<crate::model::PackedPrefillItem<'_>> =
+                                            packed_idxs
+                                                .iter()
+                                                .map(|&i| {
+                                                    let s = &active[i];
+                                                    crate::model::PackedPrefillItem {
+                                                        seq_slot: count_i32(s.seq_slot),
+                                                        start_pos: s.prefill_idx,
+                                                        tokens: &s.req.prompt_tokens[s.prefill_idx..],
+                                                        init_hist: s.engram_hist,
+                                                        temperature: s.req.temperature,
+                                                        top_p: s.req.top_p,
+                                                        rng_state: s.rng_state,
+                                                    }
+                                                })
+                                                .collect();
+                                        match r.forward_real_prefill_packed_batch(&items) {
+                                            Ok(batch_out) => {
+                                                // Reverse order so `active.remove(idx)` never invalidates earlier indices.
+                                                for (&idx, (pred_tok, new_hist, new_rng)) in
+                                                    packed_idxs.iter().zip(batch_out).rev()
+                                                {
+                                                    let slot_u = active[idx].seq_slot;
+                                                    let plen = active[idx].req.prompt_tokens.len();
+                                                    let rem = plen - active[idx].prefill_idx;
+                                                    active[idx].prefill_idx = plen;
+                                                    active[idx].pos = plen;
+                                                    active[idx].engram_hist = new_hist;
+                                                    active[idx].rng_state = new_rng;
+                                                    metrics_thread.add_prompt_tokens(rem, 0);
+                                                    slot_dspark_synced[slot_u] =
+                                                        r.is_slot_mtp_synced_at(slot_u, plen);
+                                                    emit_gb300_tokens_and_retire(
+                                                        &mut active,
+                                                        idx,
+                                                        &[pred_tok],
+                                                        &mut kv,
+                                                        &mut free_slots,
+                                                        &mut reserved_decode_blocks,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
+                                                        &slot_dspark_accepted,
+                                                        &slot_dspark_us,
+                                                        &stats_tx_thread,
+                                                        &metrics_thread,
+                                                    );
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ = r.flush_async_prefill();
+                                                let msg = format!("{e:#}");
+                                                error!(error = %msg, "GPU packed suffix prefill failed");
+                                                for seq in active.drain(..) {
+                                                    record_aborted_seq(
+                                                        &seq,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
+                                                        &slot_dspark_accepted,
+                                                        &metrics_thread,
+                                                    );
+                                                    kv.release_blocks(&seq.kv_blocks);
+                                                    reserved_decode_blocks = reserved_decode_blocks
+                                                        .saturating_sub(seq.reserved_decode_blocks);
+                                                    free_slots.insert(seq.seq_slot);
+                                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
                                 // Prefer advancing a sequence already mid-prefill so shared prefix
                                 // snapshots become available to waiting peers as quickly as possible.
                                 let p_idx = active

@@ -120,6 +120,9 @@ impl Gb300ModelRunner {
     /// Clear per-slot incremental 128-token sliding-window history at the start of a new sequence.
     #[inline]
     pub fn reset_slot_prefix_blocks(&mut self, seq_slot: usize) {
+        if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
+            *live = None;
+        }
         if let Some(v) = self.slot_win_valid_from.get_mut(seq_slot) {
             *v = 0;
         }
@@ -585,8 +588,11 @@ impl Gb300ModelRunner {
             trim_glibc_heap();
         }
         if prefix_cache_unique_bytes(&[], non_block_bytes, &window_blocks) <= max_prefix_bytes {
+            self.next_snap_id = self.next_snap_id.wrapping_add(1).max(1);
+            let snap_id = self.next_snap_id;
             self.prefix_cache.push((
                 Arc::new(PrefixSnapshot {
+                    snap_id,
                     prefix_tokens: prefix_tokens.to_vec(),
                     image_spans: snap_images,
                     engram_hist,
@@ -605,6 +611,9 @@ impl Gb300ModelRunner {
                 }),
                 self.prefix_cache_clock,
             ));
+            if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
+                *live = Some((snap_id, len));
+            }
         }
         if let Some(t0) = t_save0 {
             tracing::info!(
@@ -749,6 +758,16 @@ impl Gb300ModelRunner {
 
         let prof = std::env::var_os("DS_PROFILE_STEP").is_some();
         let t_rest0 = if prof { Some(Instant::now()) } else { None };
+        let donor_comp_slot = self
+            .slot_live_kv_prefix
+            .iter()
+            .enumerate()
+            .find_map(|(sl, tag)| match *tag {
+                Some((sid, dlen)) if sl != seq_slot && sid == snap.snap_id && dlen >= best_len => {
+                    Some(sl)
+                }
+                _ => None,
+            });
         // Record high-water before H2D copies so even a partial failure is still discarded on slot free.
         self.record_slot_kv_high_water(seq_slot, best_len);
         if let Some(ref followers) = self.tp_followers {
@@ -758,6 +777,7 @@ impl Gb300ModelRunner {
                 best_len,
                 best_exact,
                 use_tail_ring,
+                donor_comp_slot,
             })?;
         }
         let apply_res = self.restore_prefix_snapshot_apply(
@@ -766,6 +786,7 @@ impl Gb300ModelRunner {
             best_len,
             best_exact,
             use_tail_ring,
+            donor_comp_slot,
         );
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()
@@ -776,6 +797,9 @@ impl Gb300ModelRunner {
             (Ok(v), Ok(())) => v,
             (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
         };
+        if let Some(live) = self.slot_live_kv_prefix.get_mut(seq_slot) {
+            *live = Some((snap.snap_id, best_len));
+        }
         if let Some(t0) = t_rest0 {
             tracing::info!(
                 seq_slot,
@@ -797,6 +821,7 @@ impl Gb300ModelRunner {
         best_len: usize,
         best_exact: bool,
         use_tail_ring: bool,
+        donor_comp_slot: Option<usize>,
     ) -> Result<bool> {
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
@@ -1013,6 +1038,47 @@ impl Gb300ModelRunner {
             }
         }
 
+        // Either clone immutable `compress_kv` & `index_k` directly on GPU GDDR7 from a live donor
+        // slot (~0.3 ms at 64K vs ~55 ms PCIe H2D!), or fall back to pinned-bounce H2D DMA from CPU.
+        if let Some(donor) = donor_comp_slot.filter(|&d| d != seq_slot) {
+            for src in 0..4 {
+                let ratio = if src < 3 { 2 } else { 1 };
+                let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
+                if comp_len == 0 {
+                    continue;
+                }
+                let c_elems = comp_len * ds41::HEAD_DIM;
+                let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+                let c_src_off = donor * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
+                let c_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
+                let i_src_off = donor * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
+                let i_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
+                check_cuda(
+                    // SAFETY: disjoint per-slot ranges within UVM `compress_kv[src]`, bounded by `compress_max_lens[src]`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_default(
+                            self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off).cast(),
+                            self.scratch.compress_kv[src].as_ptr().add(c_src_off).cast(),
+                            c_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_restore_donor_compress_kv_d2d",
+                )?;
+                check_cuda(
+                    // SAFETY: disjoint per-slot ranges within UVM `index_k[src]`, bounded by `compress_max_lens[src]`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_default(
+                            self.scratch.index_k[src].as_mut_ptr().add(i_dst_off).cast(),
+                            self.scratch.index_k[src].as_ptr().add(i_src_off).cast(),
+                            i_elems * 2,
+                            s,
+                        )
+                    },
+                    "prefix_restore_donor_index_k_d2d",
+                )?;
+            }
+        } else {
         // Pinned-bounce GPU DMA H2D of compress_kv & index_k straight into GDDR7-resident UVM pages!
         // Wait for preceding window_kv / comp_state H2D from `prefix_bounce_u16` before reusing it.
         self.stream.sync()?;
@@ -1087,6 +1153,7 @@ impl Gb300ModelRunner {
                     done += n;
                 }
             }
+        }
         }
 
         // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) and valid tail
@@ -1268,6 +1335,7 @@ impl Gb300ModelRunner {
         best_len: usize,
         best_exact: bool,
         use_tail_ring: bool,
+        donor_comp_slot: Option<usize>,
     ) -> Result<bool> {
         let Some((&first_slot, rest_slots)) = dst_slots.split_first() else {
             return Ok(false);
@@ -1278,6 +1346,7 @@ impl Gb300ModelRunner {
             best_len,
             best_exact,
             use_tail_ring,
+            donor_comp_slot,
         )?;
         if !rest_slots.is_empty() {
             self.clone_slot_prefix_d2d_apply(
@@ -1446,6 +1515,18 @@ impl Gb300ModelRunner {
                 h
             };
 
+            let donor_comp_slot = self
+                .slot_live_kv_prefix
+                .iter()
+                .enumerate()
+                .find_map(|(sl, tag)| match *tag {
+                    Some((sid, dlen))
+                        if !dst_slots.contains(&sl) && sid == snap.snap_id && dlen >= best_len =>
+                    {
+                        Some(sl)
+                    }
+                    _ => None,
+                });
             let t_rest0 = if prof { Some(Instant::now()) } else { None };
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::RestorePrefixSnapshotBatch {
@@ -1454,6 +1535,7 @@ impl Gb300ModelRunner {
                     best_len,
                     best_exact,
                     use_tail_ring,
+                    donor_comp_slot,
                 })?;
             }
             let apply_res = self.restore_prefix_snapshot_batch_apply(
@@ -1462,6 +1544,7 @@ impl Gb300ModelRunner {
                 best_len,
                 best_exact,
                 use_tail_ring,
+                donor_comp_slot,
             );
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
@@ -1472,10 +1555,16 @@ impl Gb300ModelRunner {
                 (Ok(v), Ok(())) => v,
                 (Err(e), _) | (Ok(_), Err(e)) => return Err(e),
             };
+            for &sl in &dst_slots {
+                if let Some(live) = self.slot_live_kv_prefix.get_mut(sl) {
+                    *live = Some((snap.snap_id, best_len));
+                }
+            }
             if let Some(t0) = t_rest0 {
                 tracing::info!(
                     n_slots = dst_slots.len(),
                     first_slot = dst_slots[0],
+                    donor_comp_slot,
                     best_len,
                     best_exact,
                     use_tail_ring,
@@ -1573,9 +1662,18 @@ impl Gb300ModelRunner {
             } else {
                 (usize::MAX, 0)
             };
+            let src_live = self
+                .slot_live_kv_prefix
+                .get(src_slot)
+                .copied()
+                .flatten()
+                .map(|(sid, slen)| (sid, slen.min(snap_len)));
             for &dst_slot in dst_slots {
                 if dst_slot == src_slot {
                     continue;
+                }
+                if let Some(live) = self.slot_live_kv_prefix.get_mut(dst_slot) {
+                    *live = src_live;
                 }
                 if let Some(slot_v) = self.slot_win_blocks.get_mut(dst_slot) {
                     *slot_v = src_blocks.clone();
@@ -1725,6 +1823,7 @@ impl Gb300ModelRunner {
         };
         local_res.and(follow_res)?;
         self.slot_kv_high_water.fill(0);
+        self.slot_live_kv_prefix.fill(None);
         // Refresh physical GDDR7 KV capacity after CUDA graph captures & workspaces are resident.
         self.recompute_kv_vram_capacity_blocks();
         Ok(())

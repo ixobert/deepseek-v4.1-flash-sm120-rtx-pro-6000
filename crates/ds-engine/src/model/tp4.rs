@@ -79,6 +79,15 @@ pub(super) enum TpCmd {
         gpu_engram_bank: Option<usize>,
         encoded_images: Option<Vec<crate::vision::EncodedImage>>,
     },
+    ForwardRealPrefillPackedBatch {
+        flat_tokens: Vec<u32>,
+        flat_pos_ids: Vec<i32>,
+        flat_seq_slots: Vec<i32>,
+        last_tok_idxs: Vec<usize>,
+        all_greedy: bool,
+        pregathered_engram: Option<Arc<[Vec<u16>; 2]>>,
+        gpu_engram_bank: Option<usize>,
+    },
     SetEngramGpuActive(bool),
     FlushAsyncPrefill,
     DsparkSeedKv {
@@ -116,6 +125,7 @@ pub(super) enum TpCmd {
         best_len: usize,
         best_exact: bool,
         use_tail_ring: bool,
+        donor_comp_slot: Option<usize>,
     },
     RestorePrefixSnapshotBatch {
         dst_slots: Vec<usize>,
@@ -123,6 +133,7 @@ pub(super) enum TpCmd {
         best_len: usize,
         best_exact: bool,
         use_tail_ring: bool,
+        donor_comp_slot: Option<usize>,
     },
     CloneSlotPrefixD2d {
         src_slot: usize,
@@ -336,6 +347,23 @@ impl TpFollowers {
                                 runner.in_warmup = false;
                                 r
                             }
+                            TpCmd::ForwardRealPrefillPackedBatch {
+                                flat_tokens,
+                                flat_pos_ids,
+                                flat_seq_slots,
+                                last_tok_idxs,
+                                all_greedy,
+                                pregathered_engram,
+                                gpu_engram_bank,
+                            } => runner.forward_real_prefill_packed_batch_impl(
+                                &flat_tokens,
+                                &flat_pos_ids,
+                                &flat_seq_slots,
+                                &last_tok_idxs,
+                                all_greedy,
+                                pregathered_engram.as_deref(),
+                                gpu_engram_bank,
+                            ),
                             TpCmd::SetEngramGpuActive(active) => {
                                 runner.set_engram_gpu_active_local(active)
                             }
@@ -387,6 +415,7 @@ impl TpFollowers {
                                 best_len,
                                 best_exact,
                                 use_tail_ring,
+                                donor_comp_slot,
                             } => runner
                                 .restore_prefix_snapshot_apply(
                                     seq_slot,
@@ -394,6 +423,7 @@ impl TpFollowers {
                                     best_len,
                                     best_exact,
                                     use_tail_ring,
+                                    donor_comp_slot,
                                 )
                                 .map(|_| ()),
                             TpCmd::RestorePrefixSnapshotBatch {
@@ -402,6 +432,7 @@ impl TpFollowers {
                                 best_len,
                                 best_exact,
                                 use_tail_ring,
+                                donor_comp_slot,
                             } => runner
                                 .restore_prefix_snapshot_batch_apply(
                                     &dst_slots,
@@ -409,6 +440,7 @@ impl TpFollowers {
                                     best_len,
                                     best_exact,
                                     use_tail_ring,
+                                    donor_comp_slot,
                                 )
                                 .map(|_| ()),
                             TpCmd::CloneSlotPrefixD2d {

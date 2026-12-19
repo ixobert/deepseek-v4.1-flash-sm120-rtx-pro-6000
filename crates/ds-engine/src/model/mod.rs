@@ -1839,8 +1839,12 @@ fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
 /// `compress_kv` & `index_k` copy directly between plain Grace `Vec<u16>` and ATS `UvaAtsBuf<u16>`
 /// via 72-core `par_copy_u16` (~0.4 ms at 50k tokens vs ~1,000 ms with per-turn `cudaHostAlloc`!).
 /// `window_kv`, `mtp_window_kv`, and `comp_*_state` transfer through one pre-allocated pinned bounce buffer.
+pub use prefill::PackedPrefillItem;
+
 #[derive(Debug)]
 struct PrefixSnapshot {
+    /// Monotonic unique ID for live-slot GPU D2D reuse of immutable `compress_kv` / `index_k`.
+    snap_id: u64,
     prefix_tokens: Vec<u32>,
     /// Sorted content-addressed image spans strictly contained in `[0 .. prefix_tokens.len())`.
     image_spans: Vec<crate::vision::ImageSpanKey>,
@@ -2119,6 +2123,10 @@ pub struct Gb300ModelRunner {
     /// Bounded LRU shared-prefix KV cache (shared via `Arc` so TP=4 restores to all 4 GPUs in parallel).
     prefix_cache: Vec<(Arc<PrefixSnapshot>, u64)>,
     prefix_cache_clock: u64,
+    next_snap_id: u64,
+    /// Per-slot immutable `(snap_id, len)` already resident in GDDR7 `compress_kv`/`index_k` for
+    /// zero-H2D staggered arrival D2D cloning (`None` whenever the slot is reset/discarded/prefilled from 0).
+    slot_live_kv_prefix: Vec<Option<(u64, usize)>>,
     /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
     slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
     /// Per-slot earliest prompt position with valid contiguous KV in `scratch.window_kv`.
@@ -3527,6 +3535,8 @@ impl Gb300ModelRunner {
             vision: None,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
+            next_snap_id: 0,
+            slot_live_kv_prefix: vec![None; max_batch],
             slot_win_blocks: vec![Vec::new(); max_batch],
             slot_win_valid_from: vec![0; max_batch],
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
@@ -4187,6 +4197,8 @@ impl Gb300ModelRunner {
             vision,
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
+            next_snap_id: 0,
+            slot_live_kv_prefix: vec![None; max_batch],
             slot_win_blocks: vec![Vec::new(); max_batch],
             slot_win_valid_from: vec![0; max_batch],
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],

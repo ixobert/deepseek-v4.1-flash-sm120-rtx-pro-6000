@@ -11,6 +11,25 @@ use crate::nums::{    addr_ptr, addr_ptr_mut, byte_u8, count_i32, dim_usize, id_
 
 use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32, Arc, tp4};
 
+/// One sequence's final short-suffix (`1..=128` tokens) item for packed multi-sequence prefill.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedPrefillItem<'a> {
+    /// Active KV slot index (`0..max_batch`).
+    pub seq_slot: i32,
+    /// Starting prompt position (previous KV `[0..start_pos)` already resident in `seq_slot`).
+    pub start_pos: usize,
+    /// Remaining prompt suffix tokens (`1 <= tokens.len() <= 128`, always `is_final = true`).
+    pub tokens: &'a [u32],
+    /// 3-token compressed Engram history immediately preceding `start_pos`.
+    pub init_hist: [i64; 3],
+    /// Sampling temperature (`<= 1e-4` for greedy argmax).
+    pub temperature: f32,
+    /// Nucleus top-p threshold.
+    pub top_p: f32,
+    /// Per-sequence PRNG state.
+    pub rng_state: u64,
+}
+
 impl Gb300ModelRunner {
     /// Maximum prompt prefill chunk size supported by this runner (`512` with `PrefillScratch`, else `<= 16`).
     #[inline]
@@ -98,6 +117,9 @@ impl Gb300ModelRunner {
         ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
         let chunk_end = start_pos.saturating_add(k);
         if let Ok(slot_idx) = usize::try_from(seq_slot) {
+            if start_pos == 0 && let Some(live) = self.slot_live_kv_prefix.get_mut(slot_idx) {
+                *live = None;
+            }
             self.record_slot_kv_high_water(slot_idx, chunk_end);
         }
         let has_img = encoded_images.is_some_and(|imgs| {
@@ -224,6 +246,9 @@ impl Gb300ModelRunner {
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
         if let Ok(slot_idx) = usize::try_from(seq_slot) {
+            if start_pos == 0 && let Some(live) = self.slot_live_kv_prefix.get_mut(slot_idx) {
+                *live = None;
+            }
             self.record_slot_kv_high_water(slot_idx, start_pos.saturating_add(tokens.len()));
         }
         if self.tp_followers.is_some() || (self.engram_gpu_active && self.engram_gpu_coordinator.is_some()) {
@@ -3060,6 +3085,1390 @@ impl Gb300ModelRunner {
             r.3[1] = verify_us;
         }
         Ok(results)
+    }
+
+    /// Maximum total packed tokens supported by [`Self::forward_real_prefill_packed_batch`] (`0` if unsupported).
+    #[inline]
+    pub fn max_packed_suffix_prefill_tokens(&self) -> usize {
+        let Some(ref ps) = self.prefill_scratch else {
+            return 0;
+        };
+        if self.is_probe_mode || self.layers.iter().any(|l| l.uva_expert_slab.is_some()) {
+            return 0;
+        }
+        let dspark_cap = (ps.cand_blocks.len() * 4) / (3 * ds41::HIDDEN_SIZE * 2);
+        ps.max_m.min(dspark_cap).min(2048)
+    }
+
+    /// Packed multi-sequence final short-suffix prefill (`1..=128` tokens per sequence, all `is_final = true`).
+    ///
+    /// Runs `N >= 2` concurrent sequences' remaining prompt suffixes (`<= 128` tokens each, guaranteeing zero
+    /// wraparound of the 256-slot `window_kv` ring!) through ONE single batched 40-layer pass, ONE batched
+    /// `[N, vocab]` LM head + sampling, and ONE batched DSpark KV seed — slashing `c8_6k`/`c16_6k`/`c8_64k`
+    /// TTFT and eliminating `N - 1` serial 40-layer passes + under-batched ramp-up steps!
+    ///
+    /// Returns `Vec<(pred_token, final_engram_hist, updated_rng_state)>` matching `items` order.
+    ///
+    /// # Errors
+    /// Propagates CUDA launch/sync errors or invalid item bounds.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear packed-batch coordinator matching forward_real_prefill_large"
+    )]
+    pub fn forward_real_prefill_packed_batch(
+        &mut self,
+        items: &[PackedPrefillItem<'_>],
+    ) -> Result<Vec<(u32, [i64; 3], u64)>> {
+        let n_seqs = items.len();
+        ensure!(
+            n_seqs >= 1 && n_seqs <= self.scratch.max_batch,
+            "packed prefill n_seqs={n_seqs} out of bounds [1, {}]",
+            self.scratch.max_batch
+        );
+        let max_total = self.max_packed_suffix_prefill_tokens();
+        ensure!(max_total > 0, "packed prefill requires HBM-resident PrefillScratch");
+
+        let total_k: usize = items.iter().map(|it| it.tokens.len()).sum();
+        ensure!(
+            total_k > 0 && total_k <= max_total,
+            "packed prefill total_k={total_k} exceeds cap {max_total}"
+        );
+        self.flush_async_prefill()?;
+
+        static PROF_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let prof = *PROF_PREFILL.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
+        let t_pf0 = if prof { Some(Instant::now()) } else { None };
+
+        let pad_cid = self
+            .engram_hasher
+            .as_ref()
+            .map_or(2, |h| h.pad_compressed_id());
+        let mut flat_tokens = Vec::with_capacity(total_k);
+        let mut flat_pos_ids = Vec::with_capacity(total_k);
+        let mut flat_seq_slots = Vec::with_capacity(total_k);
+        let mut flat_hists = Vec::with_capacity(total_k);
+        let mut last_tok_idxs = Vec::with_capacity(n_seqs);
+        let mut end_hists = Vec::with_capacity(n_seqs);
+        let mut temps = Vec::with_capacity(n_seqs);
+        let mut top_ps = Vec::with_capacity(n_seqs);
+        let mut rngs = Vec::with_capacity(n_seqs);
+
+        for it in items {
+            let len = it.tokens.len();
+            ensure!(
+                len >= 1 && len <= ds41::SLIDING_WINDOW,
+                "packed prefill item len={len} must be in 1..={}",
+                ds41::SLIDING_WINDOW
+            );
+            ensure!(
+                it.seq_slot >= 0 && idx_usize(it.seq_slot) < self.scratch.max_batch,
+                "packed prefill seq_slot={} out of bounds",
+                it.seq_slot
+            );
+            let slot_u = idx_usize(it.seq_slot);
+            ensure!(
+                it.start_pos + len <= self.scratch.max_seq_len,
+                "packed prefill range [{}..{}) exceeds max_seq_len {}",
+                it.start_pos,
+                it.start_pos + len,
+                self.scratch.max_seq_len
+            );
+            if it.start_pos == 0 {
+                self.reset_slot_prefix_blocks(slot_u);
+            }
+            self.record_slot_kv_high_water(slot_u, it.start_pos + len);
+
+            let base_idx = flat_tokens.len();
+            let mut cur_h = it.init_hist;
+            for (j, &tid) in it.tokens.iter().enumerate() {
+                flat_tokens.push(tid);
+                flat_pos_ids.push(count_i32(it.start_pos + j));
+                flat_seq_slots.push(it.seq_slot);
+                flat_hists.push(cur_h);
+                let cid = self
+                    .engram_hasher
+                    .as_deref()
+                    .map_or(pad_cid, |h| h.compress_id(tid));
+                cur_h = [cur_h[1], cur_h[2], cid];
+            }
+            last_tok_idxs.push(base_idx + len - 1);
+            end_hists.push(cur_h);
+            temps.push(it.temperature);
+            top_ps.push(it.top_p);
+            rngs.push(it.rng_state);
+        }
+
+        let all_greedy = temps.iter().all(|&t| t <= 1e-4);
+
+        // Populate Engram across all TP ranks once for the entire packed batch.
+        let mut gpu_engram_bank: Option<usize> = None;
+        let pregathered: Option<Arc<[Vec<u16>; 2]>> =
+            if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
+                if self.engram_gpu_active && self.engram_gpu_coordinator.is_some() {
+                    let bank_idx = {
+                        let ps = self
+                            .prefill_scratch
+                            .as_mut()
+                            .expect("prefill_scratch checked Some");
+                        ps.prefetched_engram = None;
+                        ps.input_bank_idx
+                    };
+                    let coord = self
+                        .engram_gpu_coordinator
+                        .as_mut()
+                        .expect("checked Some above");
+                    coord.sync_prefill_bank_all_ranks(bank_idx)?;
+                    for eng_idx in 0..2 {
+                        let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                        )]
+                        // SAFETY: `self.store` owns the immutable mmap backing these views.
+                        let (w_bytes, s_bytes) = unsafe {
+                            (
+                                std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                            )
+                        };
+                        coord.populate_prefill_layer(
+                            bank_idx,
+                            eng_idx,
+                            &flat_tokens,
+                            &flat_hists,
+                            hasher,
+                            w_bytes,
+                            s_bytes,
+                        )?;
+                    }
+                    gpu_engram_bank = Some(bank_idx);
+                    None
+                } else {
+                    let elems = total_k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                    let mut v0 = vec![0u16; elems];
+                    let mut v1 = vec![0u16; elems];
+                    for (eng_idx, dst_vec) in [(&mut v0), (&mut v1)].into_iter().enumerate() {
+                        let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                        )]
+                        // SAFETY: `self.store` owns the immutable mmap backing these views.
+                        let (w_bytes, s_bytes) = unsafe {
+                            (
+                                std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                            )
+                        };
+                        // SAFETY: `u16` and `bf16` share identical size and alignment.
+                        let out_bf16: &mut [bf16] = unsafe {
+                            std::slice::from_raw_parts_mut(dst_vec.as_mut_ptr().cast::<bf16>(), elems)
+                        };
+                        hasher.hash_and_gather_dequant_bf16(
+                            eng_idx,
+                            &flat_tokens,
+                            &flat_hists,
+                            w_bytes,
+                            s_bytes,
+                            out_bf16,
+                        )?;
+                    }
+                    Some(Arc::new([v0, v1]))
+                }
+            } else {
+                None
+            };
+
+        let t_after_eng = if prof { Some(Instant::now()) } else { None };
+        if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::ForwardRealPrefillPackedBatch {
+                flat_tokens: flat_tokens.clone(),
+                flat_pos_ids: flat_pos_ids.clone(),
+                flat_seq_slots: flat_seq_slots.clone(),
+                last_tok_idxs: last_tok_idxs.clone(),
+                all_greedy,
+                pregathered_engram: pregathered.clone(),
+                gpu_engram_bank,
+            })?;
+        }
+        let res = self.forward_real_prefill_packed_batch_impl(
+            &flat_tokens,
+            &flat_pos_ids,
+            &flat_seq_slots,
+            &last_tok_idxs,
+            all_greedy,
+            pregathered.as_deref(),
+            gpu_engram_bank,
+        );
+        if let Some(ref followers) = self.tp_followers {
+            let f_res = followers.wait_all();
+            res.and_then(|()| f_res)?;
+        } else {
+            res?;
+        }
+
+        // Sample or read greedy argmax outputs for all `n_seqs` sequences on rank 0.
+        let mut pred_toks = vec![0u32; n_seqs];
+        if self.head_weight.is_some() && self.tp.rank == 0 {
+            if all_greedy {
+                pred_toks.copy_from_slice(&self.scratch.out_ids.as_slice()[..n_seqs]);
+                self.validate_output_tokens("forward_real_prefill_packed_batch", &pred_toks)?;
+            } else {
+                self.sample_logits_on_gpu(n_seqs, &temps, &top_ps, &mut rngs, &mut pred_toks)?;
+                self.validate_output_tokens("forward_real_prefill_packed_batch_sample", &pred_toks)?;
+            }
+        }
+        if self.tp.rank == 0 && self.dspark.is_some() {
+            for it in items {
+                let slot_u = idx_usize(it.seq_slot);
+                self.mark_slot_mtp_seeded(slot_u, it.start_pos, it.start_pos + it.tokens.len());
+            }
+        }
+
+        if let (Some(t0), Some(te)) = (t_pf0, t_after_eng) {
+            tracing::info!(
+                n_seqs,
+                total_k,
+                engram_ms = format_args!("{:.2}", te.duration_since(t0).as_secs_f64() * 1000.0),
+                gpu_ms = format_args!("{:.2}", te.elapsed().as_secs_f64() * 1000.0),
+                total_ms = format_args!("{:.2}", t0.elapsed().as_secs_f64() * 1000.0),
+                "PROFILE_PREFILL_PACKED_BATCH"
+            );
+        }
+
+        let mut out = Vec::with_capacity(n_seqs);
+        for i in 0..n_seqs {
+            out.push((pred_toks[i], end_hists[i], rngs[i]));
+        }
+        Ok(out)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "packed multi-sequence prefill implementation threads flat token/pos/slot arrays and pregathered Engram"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "linear 40-layer packed prefill sequence matching forward_real_prefill_large_impl"
+    )]
+    pub(super) fn forward_real_prefill_packed_batch_impl(
+        &mut self,
+        flat_tokens: &[u32],
+        flat_pos_ids: &[i32],
+        flat_seq_slots: &[i32],
+        last_tok_idxs: &[usize],
+        all_greedy: bool,
+        pregathered_engram: Option<&[Vec<u16>; 2]>,
+        gpu_engram_bank: Option<usize>,
+    ) -> Result<()> {
+        let k = flat_tokens.len();
+        let n_seqs = last_tok_idxs.len();
+        if !self.pending_swaps.is_empty() {
+            self.commit_completed_hot_swaps()?;
+        }
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillLarge, k);
+        flight.set_subop(FlightSubop::GpuExec);
+
+        let in_bank_idx = {
+            let prefill = self
+                .prefill_scratch
+                .as_mut()
+                .expect("prefill_scratch checked Some");
+            prefill.prefetched_engram = None;
+            let idx = if let Some(forced) = gpu_engram_bank {
+                prefill.input_bank_idx = forced ^ 1;
+                forced
+            } else {
+                let i = prefill.input_bank_idx;
+                prefill.input_bank_idx = i ^ 1;
+                i
+            };
+            let bank = &mut prefill.input_banks[idx];
+            if bank.in_flight {
+                bank.done_ev.sync()?;
+                bank.in_flight = false;
+                bank.in_flight_images.clear();
+            }
+            bank.in_flight_images.clear();
+            bank.d_token_ids.as_mut_slice()[..k].copy_from_slice(flat_tokens);
+            bank.d_pos_ids.as_mut_slice()[..k].copy_from_slice(flat_pos_ids);
+            bank.d_seq_slots.as_mut_slice()[..k].copy_from_slice(flat_seq_slots);
+            if let Some(eng) = pregathered_engram
+                && let Some(ref mut uva) = bank.engram_emb_uva
+            {
+                let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+                uva[0].as_mut_slice()[..elems].copy_from_slice(&eng[0][..elems]);
+                uva[1].as_mut_slice()[..elems].copy_from_slice(&eng[1][..elems]);
+            }
+            idx
+        };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        let prefill = self
+            .prefill_scratch
+            .as_ref()
+            .expect("prefill_scratch checked Some");
+        let in_bank = &prefill.input_banks[in_bank_idx];
+        let s = self.stream.raw();
+        let n_layers = self.layers.len();
+        let strip_m = prefill.strip_m;
+        let d_u = ds41::HIDDEN_SIZE;
+        let hc_u = ds41::HC_MULT;
+        let d = count_i32(d_u);
+        let hc = count_i32(hc_u);
+        let m = count_i32(k);
+        let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
+        let h_a = prefill.h_hc.as_ptr().cast_mut();
+        let h_b = prefill.h_hc_alt.as_ptr().cast_mut();
+        let pm_a = prefill.pre_mix.as_ptr().cast_mut();
+        let pm_b = prefill.next_pre_mix.as_ptr().cast_mut();
+        let max_b = self.scratch.max_batch;
+        let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
+        let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
+        let eng_row = ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
+        let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
+        let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
+        let need_dspark_seed = self.dspark.is_some();
+
+        for lid in 0..n_layers {
+            flight.set_layer(Some(byte_u8(lid)));
+            let layer = &self.layers[lid];
+            let is_last = lid + 1 == n_layers;
+            let rope_ptr = if layer.compress_ratio == 0 {
+                self.rope_cos_sin_sw.as_ptr()
+            } else {
+                self.rope_cos_sin.as_ptr()
+            };
+
+            if lid == 0 {
+                check_cuda(
+                    // SAFETY: live device buffers sized for `k <= max_m`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            pm_a.cast(),
+                            prefill.d_init_pre.as_ptr().cast(),
+                            k * hc_u * 4,
+                            s,
+                        )
+                    },
+                    "packed_prefill_init_pre_mix",
+                )?;
+                if let Some(ref embed) = self.embed_weight {
+                    check_cuda(
+                        // SAFETY: live device buffers sized for `k <= max_m`.
+                        unsafe {
+                            ffi::ds_embed_expand_hc_bf16(
+                                in_bank.d_token_ids.as_ptr(),
+                                embed.as_ptr(),
+                                h_a,
+                                m,
+                                d,
+                                hc,
+                                s,
+                            )
+                        },
+                        "packed_prefill_embed_expand_hc",
+                    )?;
+                }
+            }
+
+            if let Some(ref eng) = layer.engram {
+                let mut so = 0usize;
+                while so < k {
+                    let sub_m = (k - so).min(strip_m);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "strip offset arithmetic and GEMM launch are one stream step"
+                        )]
+                        // SAFETY: live device buffers sized for `k <= max_m`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                in_bank
+                                    .engram_emb_ptr(eng.layer_hash_idx, self.engram_gpu_active)
+                                    .add(so * eng_row),
+                                eng.wkv.weight.as_ptr(),
+                                eng.wkv.scale_swizzled.as_ptr(),
+                                prefill.q_or_shared.as_ptr().cast_mut(),
+                                count_i32(sub_m),
+                                count_i32(eng.wkv.n),
+                                count_i32(eng.wkv.k),
+                                s,
+                            )
+                        },
+                        "packed_prefill_engram_wkv",
+                    )?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "strip offset arithmetic and kernel launch are one stream step"
+                        )]
+                        // SAFETY: live device buffers sized for `k <= max_m`.
+                        unsafe {
+                            ffi::ds_engram_gate_masked_bf16(
+                                h_a.add(so * hc_u * d_u),
+                                prefill.q_or_shared.as_ptr(),
+                                eng.q_weight.as_ptr(),
+                                eng.k_weight.as_ptr(),
+                                in_bank.d_token_ids.as_ptr().add(so),
+                                ds41::IMAGE_TOKEN_ID,
+                                count_i32(sub_m),
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "packed_prefill_engram_gate",
+                    )?;
+                    so += sub_m;
+                }
+                if eng.layer_hash_idx == 1 {
+                    in_bank.engram_done_ev.record(&self.stream)?;
+                }
+            }
+
+            if need_dspark_seed && (37..=39).contains(&lid) {
+                debug_assert!(layer.indexer.is_none(), "L37..L39 must not read cand_blocks");
+                check_cuda(
+                    // SAFETY: `dspark_main_hidden_ptr()` aliases `cand_blocks` and holds `total_k <= dspark_cap`.
+                    unsafe {
+                        ffi::ds_extract_hc_mean_bf16(
+                            h_a,
+                            prefill.dspark_main_hidden_ptr(),
+                            count_i32(lid - 37),
+                            3,
+                            m,
+                            d,
+                            hc,
+                            s,
+                        )
+                    },
+                    "packed_prefill_dspark_extract_hc_mean",
+                )?;
+            }
+
+            // Directly address per-slot 256-slot `window_kv[lid]` (zero wraparound because each seq has len <= 128!).
+            // SAFETY: `lid * max_b * win_ring_elems` is the exact start of layer `lid`'s slot ring slab.
+            let win_layer_ptr = unsafe {
+                self.scratch
+                    .window_kv
+                    .as_ptr()
+                    .cast_mut()
+                    .add(lid * max_b * win_ring_elems)
+            };
+            let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
+                let clen = self.scratch.compress_max_lens[src];
+                (
+                    self.scratch.compress_kv[src].as_ptr(),
+                    count_i32(clen),
+                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
+                )
+            } else {
+                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
+            };
+
+            let mut so = 0usize;
+            while so < k {
+                let sub_m = (k - so).min(strip_m);
+                let sm = count_i32(sub_m);
+                // SAFETY: strip slices stay strictly within `[0..k)`.
+                let (h_a_s, h_b_strip, h_norm_s, pm_a_s, pm_b_strip, post_s, comb_s, pos_strip, slot_s, topk_s, cand_s) = unsafe {
+                    (
+                        h_a.add(so * hc_u * d_u),
+                        h_b.add(so * hc_u * d_u),
+                        prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                        pm_a.add(so * hc_u),
+                        pm_b.add(so * hc_u),
+                        prefill.post_mix.as_ptr().cast_mut().add(so * hc_u),
+                        prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u),
+                        in_bank.d_pos_ids.as_ptr().add(so),
+                        in_bank.d_seq_slots.as_ptr().add(so),
+                        prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row),
+                        prefill.cand_blocks.as_ptr().cast_mut().add(so * ds41::CANDIDATE_TOPK_BLOCKS),
+                    )
+                };
+                let sub_out_s = prefill.sub_out.as_ptr().cast_mut();
+
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_hc_pre_rmsnorm_mxfp8_bf16(
+                            h_a_s,
+                            pm_a_s,
+                            layer.attn_norm.as_ptr(),
+                            h_norm_s,
+                            sm,
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "packed_prefill_hc_pre_attn_norm",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                            layer.wq_a_kv.weight.as_ptr(),
+                            layer.wq_a_kv.scale_swizzled.as_ptr(),
+                            prefill.qr.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(layer.wq_a_kv.n),
+                            count_i32(layer.wq_a_kv.k),
+                            s,
+                        )
+                    },
+                    "packed_prefill_wq_a_kv",
+                )?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "pointer offset and kernel launch are one stream step"
+                    )]
+                    // SAFETY: scatters directly into per-slot `window_kv[lid]` with `WINDOW_RING_CAP=256`.
+                    unsafe {
+                        ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                            prefill.qr.as_ptr().add(ds41::Q_LORA_RANK),
+                            qr_kv_stride,
+                            layer.kv_norm.as_ptr(),
+                            rope_ptr,
+                            pos_strip,
+                            slot_s,
+                            win_layer_ptr,
+                            count_i32(WINDOW_RING_CAP),
+                            sm,
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "packed_prefill_kv_scatter",
+                )?;
+                if let Some(ref idx) = layer.indexer {
+                    if let Some(ref comp) = layer.compressor {
+                        check_cuda(
+                            // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                            unsafe {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    h_norm_s,
+                                    comp.wkv.as_ptr(),
+                                    prefill.comp_kv_f32.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::HEAD_DIM),
+                                    d,
+                                    s,
+                                )
+                            },
+                            "packed_prefill_comp_wkv",
+                        )?;
+                        let (sc_ptr, kv_st_ptr, sc_st_ptr) = if let Some(ref wg) = comp.wgate {
+                            check_cuda(
+                                // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                                unsafe {
+                                    ffi::ds_cublaslt_bf16_gemm_f32(
+                                        h_norm_s,
+                                        wg.as_ptr(),
+                                        prefill.comp_sc_f32.as_ptr().cast_mut(),
+                                        sm,
+                                        count_i32(ds41::HEAD_DIM),
+                                        d,
+                                        s,
+                                    )
+                                },
+                                "packed_prefill_comp_wgate",
+                            )?;
+                            (
+                                prefill.comp_sc_f32.as_ptr(),
+                                self.scratch.comp_kv_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                                self.scratch.comp_sc_state[comp.kv_src_idx].as_ptr().cast_mut(),
+                            )
+                        } else {
+                            (std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut())
+                        };
+                        check_cuda(
+                            // SAFETY: `compressor_pool_norm_bf16` checks `seq_slots[tok±1] == seq_slot && pos±1`.
+                            unsafe {
+                                ffi::ds_compressor_pool_norm_bf16(
+                                    prefill.comp_kv_f32.as_ptr(),
+                                    sc_ptr,
+                                    comp.norm.as_ptr(),
+                                    kv_st_ptr,
+                                    sc_st_ptr,
+                                    pos_strip,
+                                    slot_s,
+                                    prefill.comp_latent.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(comp.ratio),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "packed_prefill_compressor_pool_norm",
+                        )?;
+                        let wk = idx.wk.as_ref().expect("kv source indexer owns wk");
+                        let kn = idx.k_norm.as_ref().expect("kv source indexer owns k_norm");
+                        check_cuda(
+                            // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                            unsafe {
+                                ffi::ds_cublaslt_bf16_gemm_f32(
+                                    prefill.comp_latent.as_ptr(),
+                                    wk.as_ptr(),
+                                    prefill.idx_k_raw_f32.as_ptr().cast_mut(),
+                                    sm,
+                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                    count_i32(ds41::HEAD_DIM),
+                                    s,
+                                )
+                            },
+                            "packed_prefill_indexer_wk",
+                        )?;
+                        check_cuda(
+                            // SAFETY: appends per-token `(slot_s, pos_strip)` into `index_k`/`compress_kv`.
+                            unsafe {
+                                ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                    prefill.idx_k_raw_f32.as_ptr(),
+                                    kn.as_ptr(),
+                                    prefill.comp_latent.as_ptr(),
+                                    rope_ptr,
+                                    pos_strip,
+                                    slot_s,
+                                    self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
+                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
+                                    count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
+                                    sm,
+                                    count_i32(comp.ratio),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "packed_prefill_indexer_append_k",
+                        )?;
+                    }
+                    check_cuda(
+                        // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                        unsafe {
+                            ffi::ds_cublaslt_bf16_gemm_f32(
+                                h_norm_s,
+                                idx.weights_proj.as_ptr(),
+                                prefill.idx_w_f32.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(ds41::INDEX_N_HEADS),
+                                d,
+                                s,
+                            )
+                        },
+                        "packed_prefill_indexer_weights_proj",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                        unsafe {
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                prefill.qr.as_ptr(),
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
+                                layer.wq_b.weight.as_ptr(),
+                                layer.wq_b.scale_swizzled.as_ptr(),
+                                prefill.q_or_shared.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.wq_b.n),
+                                count_i32(layer.wq_b.k),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "packed_prefill_q_norm_wq_b_idx",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant(
+                                idx.wq_b.weight.as_ptr(),
+                                idx.wq_b.scale_swizzled.as_ptr(),
+                                prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(idx.wq_b.n),
+                                count_i32(idx.wq_b.k),
+                                s,
+                            )
+                        },
+                        "packed_prefill_indexer_wq_b",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                        unsafe {
+                            ffi::ds_rope_bf16(
+                                prefill.idx_q_bf16.as_ptr().cast_mut(),
+                                rope_ptr,
+                                pos_strip,
+                                sm,
+                                count_i32(ds41::INDEX_N_HEADS),
+                                count_i32(ds41::INDEX_HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                0,
+                                s,
+                            )
+                        },
+                        "packed_prefill_indexer_rope_q",
+                    )?;
+                    let cand_mode = match lid {
+                        ds41::CANDIDATE_SOURCE_LAYER_ID => 1,
+                        layer_id if layer_id > ds41::CANDIDATE_SOURCE_LAYER_ID => 2,
+                        _ => 0,
+                    };
+                    let max_cand_blocks = self
+                        .scratch
+                        .max_seq_len
+                        .div_ceil(ds41::CANDIDATE_BLOCK_SIZE);
+                    let max_pos_in_strip = flat_pos_ids[so..so + sub_m]
+                        .iter()
+                        .copied()
+                        .max()
+                        .unwrap_or(0)
+                        .max(0);
+                    let (score_stride, cand_block_stride, idx_batch) =
+                        prefill_indexer_compact_plan(
+                            idx_usize(max_pos_in_strip),
+                            sub_m,
+                            idx.ratio,
+                            self.scratch.compress_max_lens[idx.kv_src_idx],
+                            cand_mode,
+                            self.scratch.idx_score_scratch.len(),
+                            self.scratch.cand_block_scores.len(),
+                        );
+                    let mut off = 0usize;
+                    while off < sub_m {
+                        let sub = (sub_m - off).min(idx_batch);
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "sub-batch offset arithmetic and indexer launch are one stream step"
+                            )]
+                            // SAFETY: live buffers sized for `sub <= idx_batch`, ring_cap = WINDOW_RING_CAP.
+                            unsafe {
+                                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                    prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                                    prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
+                                    self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                    pos_strip.add(off),
+                                    slot_s.add(off),
+                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                    cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                    topk_s.add(off * topk_row),
+                                    count_i32(sub),
+                                    count_i32(ds41::SLIDING_WINDOW),
+                                    count_i32(WINDOW_RING_CAP),
+                                    count_i32(ds41::INDEX_TOPK),
+                                    count_i32(idx.ratio),
+                                    count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
+                                    count_i32(score_stride),
+                                    count_i32(max_cand_blocks),
+                                    count_i32(cand_block_stride),
+                                    count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                    count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                    cand_mode,
+                                    count_i32(ds41::INDEX_N_HEADS),
+                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                    s,
+                                )
+                            },
+                            "packed_prefill_indexer_score_topk",
+                        )?;
+                        off += sub;
+                    }
+                } else {
+                    check_cuda(
+                        // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                        unsafe {
+                            ffi::ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
+                                prefill.qr.as_ptr(),
+                                qr_kv_stride,
+                                layer.q_norm.as_ptr(),
+                                layer.wq_b.weight.as_ptr(),
+                                layer.wq_b.scale_swizzled.as_ptr(),
+                                prefill.q_or_shared.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.wq_b.n),
+                                count_i32(layer.wq_b.k),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "packed_prefill_q_norm_wq_b",
+                    )?;
+                    if layer.compress_ratio == 0 {
+                        check_cuda(
+                            // SAFETY: per-token `pos_strip` mapped into `WINDOW_RING_CAP = 256`.
+                            unsafe {
+                                ffi::ds_build_window_topk_idxs_ring(
+                                    pos_strip,
+                                    topk_s,
+                                    sm,
+                                    count_i32(ds41::SLIDING_WINDOW),
+                                    count_i32(WINDOW_RING_CAP),
+                                    s,
+                                )
+                            },
+                            "packed_prefill_build_window_topk",
+                        )?;
+                    }
+                }
+
+                check_cuda(
+                    // SAFETY: multi-sequence `slot_s` + `pos_strip` over per-slot `win_layer_ptr` & `comp_ptr`.
+                    unsafe {
+                        ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                            prefill.q_or_shared.as_ptr(),
+                            win_layer_ptr,
+                            comp_ptr,
+                            slot_s,
+                            layer.attn_sink.as_ptr(),
+                            topk_s,
+                            rope_ptr,
+                            pos_strip,
+                            sm,
+                            count_i32(local_heads),
+                            count_i32(ds41::HEAD_DIM),
+                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                            count_i32(local_o_groups),
+                            count_i32(WINDOW_RING_CAP),
+                            max_comp,
+                            topk,
+                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                            s,
+                        )
+                    },
+                    "packed_prefill_sparse_mla",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8_prequant(
+                            layer.wo_a.weight.as_ptr(),
+                            layer.wo_a.scale_swizzled.as_ptr(),
+                            prefill.o_lora.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(local_o_groups),
+                            count_i32(ds41::O_LORA_RANK),
+                            count_i32(local_heads * ds41::HEAD_DIM / local_o_groups),
+                            s,
+                        )
+                    },
+                    "packed_prefill_grouped_wo_a",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            prefill.o_lora.as_ptr(),
+                            layer.wo_b.weight.as_ptr(),
+                            layer.wo_b.scale_swizzled.as_ptr(),
+                            sub_out_s,
+                            sm,
+                            count_i32(layer.wo_b.n),
+                            count_i32(layer.wo_b.k),
+                            s,
+                        )
+                    },
+                    "packed_prefill_wo_b",
+                )?;
+                if self.tp.world_size > 1 {
+                    check_cuda(
+                        // SAFETY: `[sub_m, HIDDEN_SIZE]` BF16 attention AllReduce.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                count_i32(self.tp.rank),
+                                sub_out_s,
+                                std::ptr::null(),
+                                sub_out_s,
+                                sm * d,
+                                s,
+                            )
+                        },
+                        "packed_prefill_tp_ar_attn",
+                    )?;
+                }
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_bf16(
+                            h_a_s,
+                            layer.hc_attn_fn.as_ptr(),
+                            layer.hc_attn_scale.as_ptr(),
+                            layer.hc_attn_base.as_ptr(),
+                            pm_b_strip,
+                            post_s,
+                            comb_s,
+                            sm,
+                            d,
+                            hc,
+                            count_i32(ds41::HC_SINKHORN_ITERS),
+                            ds41::RMS_NORM_EPS,
+                            ds41::HC_EPS,
+                            s,
+                        )
+                    },
+                    "packed_prefill_hc_attn_mixes",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                            sub_out_s,
+                            std::ptr::null_mut(),
+                            h_a_s,
+                            post_s,
+                            comb_s,
+                            h_b_strip,
+                            pm_b_strip,
+                            layer.ffn_norm.as_ptr(),
+                            h_norm_s,
+                            sm,
+                            0,
+                            0,
+                            4,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "packed_prefill_hc_post_attn_pre_ffn",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                            layer.shared_w13.weight.as_ptr(),
+                            layer.shared_w13.scale_swizzled.as_ptr(),
+                            prefill.ffn_gate.as_ptr().cast_mut(),
+                            sm,
+                            count_i32(layer.shared_w13.n),
+                            count_i32(layer.shared_w13.k),
+                            s,
+                        )
+                    },
+                    "packed_prefill_shared_w13",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_swiglu_stacked_mxfp8_aux(
+                            prefill.ffn_gate.as_ptr(),
+                            sm,
+                            count_i32(layer.shared_w2.k),
+                            ds41::SWIGLU_LIMIT,
+                            s,
+                        )
+                    },
+                    "packed_prefill_shared_swiglu",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                            layer.shared_w2.weight.as_ptr(),
+                            layer.shared_w2.scale_swizzled.as_ptr(),
+                            sub_out_s,
+                            sm,
+                            count_i32(layer.shared_w2.n),
+                            count_i32(layer.shared_w2.k),
+                            s,
+                        )
+                    },
+                    "packed_prefill_shared_w2",
+                )?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "strip offset arithmetic and kernel launch are one stream step"
+                    )]
+                    // SAFETY: live buffers sized for `k <= max_m`.
+                    unsafe {
+                        ffi::ds_bf16_to_f32(
+                            sub_out_s,
+                            prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u),
+                            sm * d,
+                            s,
+                        )
+                    },
+                    "packed_prefill_shared_to_f32",
+                )?;
+                check_cuda(
+                    // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_bf16(
+                            h_b_strip,
+                            layer.hc_ffn_fn.as_ptr(),
+                            layer.hc_ffn_scale.as_ptr(),
+                            layer.hc_ffn_base.as_ptr(),
+                            pm_a_s,
+                            post_s,
+                            comb_s,
+                            sm,
+                            d,
+                            hc,
+                            count_i32(ds41::HC_SINKHORN_ITERS),
+                            ds41::RMS_NORM_EPS,
+                            ds41::HC_EPS,
+                            s,
+                        )
+                    },
+                    "packed_prefill_hc_ffn_mixes",
+                )?;
+                so += sub_m;
+            }
+
+            // Full packed k-token routed MXFP4 MoE across all N sequences in ONE pass!
+            let mut g_so = 0usize;
+            while g_so < k {
+                let sub_m = (k - g_so).min(strip_m);
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "strip offset arithmetic and GEMM launch are one stream step"
+                    )]
+                    // SAFETY: live buffers sized for `k <= max_m`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            prefill.h_norm.as_ptr().add(g_so * d_u),
+                            layer.gate_weight.as_ptr(),
+                            prefill.gate_logits.as_ptr().cast_mut(),
+                            count_i32(sub_m),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            d,
+                            s,
+                        )
+                    },
+                    "packed_prefill_moe_gate_proj",
+                )?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "strip offset arithmetic and kernel launch are one stream step"
+                    )]
+                    // SAFETY: live buffers sized for `k <= max_m`.
+                    unsafe {
+                        ffi::ds_moe_gate_topk(
+                            prefill.gate_logits.as_ptr(),
+                            layer.gate_bias.as_ptr(),
+                            prefill.moe_weights.as_ptr().cast_mut().add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                            prefill.moe_indices.as_ptr().cast_mut().add(g_so * ds41::NUM_EXPERTS_PER_TOK),
+                            count_i32(sub_m),
+                            count_i32(ds41::N_ROUTED_EXPERTS),
+                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                            ds41::ROUTED_SCALING_FACTOR,
+                            s,
+                        )
+                    },
+                    "packed_prefill_moe_gate_topk",
+                )?;
+                g_so += sub_m;
+            }
+
+            check_cuda(
+                // SAFETY: HBM-only MoE forward accumulating directly onto `sub_out_f32`.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                        prefill.h_norm.as_ptr(),
+                        layer.expert_ptr_table.as_ptr(),
+                        layer.expert_hbm_mask.as_ptr(),
+                        prefill.moe_indices.as_ptr(),
+                        prefill.moe_weights.as_ptr(),
+                        prefill.moe_a_f16_ptr(),
+                        prefill.moe_act_f16_ptr(),
+                        prefill.sub_out_f32.as_ptr().cast_mut(),
+                        prefill.moe_group_ws.as_ptr().cast_mut(),
+                        prefill.d_cold_meta_uva.as_ptr().cast_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        m,
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        count_i32(layer.n_routed_experts),
+                        d,
+                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        ds41::SWIGLU_LIMIT,
+                        s,
+                    )
+                },
+                "packed_prefill_moe_hbm",
+            )?;
+
+            if self.tp.world_size > 1 {
+                static PREFILL_FFN_AR_BF16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let use_bf16_wire = *PREFILL_FFN_AR_BF16
+                    .get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some());
+                check_cuda(
+                    // SAFETY: exact FP32 FFN AllReduce (matches single-seq prefill contract).
+                    unsafe {
+                        if use_bf16_wire {
+                            ffi::ds_p2p_allreduce_f32_via_bf16(
+                                count_i32(self.tp.rank),
+                                prefill.sub_out_f32.as_ptr(),
+                                prefill.sub_out_f32.as_ptr().cast_mut(),
+                                m * d,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_p2p_allreduce_f32(
+                                count_i32(self.tp.rank),
+                                prefill.sub_out_f32.as_ptr(),
+                                prefill.sub_out_f32.as_ptr().cast_mut(),
+                                m * d,
+                                s,
+                            )
+                        }
+                    },
+                    "packed_prefill_tp_ar_ffn",
+                )?;
+            }
+
+            if is_last {
+                // Compute final norm for all `n_seqs` sequence-ending tokens contiguously into `h_norm[0..n_seqs]`.
+                for (seq_i, &last) in last_tok_idxs.iter().enumerate() {
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "last-token offset arithmetic and kernel launch are one stream step"
+                        )]
+                        // SAFETY: `last < k`, `seq_i < n_seqs <= max_batch <= max_m`.
+                        unsafe {
+                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                std::ptr::null(),
+                                prefill.sub_out_f32.as_ptr().cast_mut().add(last * d_u),
+                                h_b.add(last * hc_u * d_u),
+                                prefill.post_mix.as_ptr().add(last * hc_u),
+                                prefill.comb_mix.as_ptr().add(last * hc_u * hc_u),
+                                h_a.add(last * hc_u * d_u),
+                                pm_a.add(last * hc_u),
+                                self.final_norm.as_ptr(),
+                                prefill.h_norm.as_ptr().cast_mut().add(seq_i * d_u),
+                                1,
+                                1,
+                                0,
+                                0,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "packed_prefill_final_norm_row",
+                    )?;
+                }
+            } else {
+                check_cuda(
+                    // SAFETY: live buffers sized for `k <= max_m`.
+                    unsafe {
+                        ffi::ds_hc_post_add_f32_bf16(
+                            std::ptr::null(),
+                            prefill.sub_out_f32.as_ptr().cast_mut(),
+                            h_b,
+                            prefill.post_mix.as_ptr(),
+                            prefill.comb_mix.as_ptr(),
+                            h_a,
+                            m,
+                            d,
+                            hc,
+                            s,
+                        )
+                    },
+                    "packed_prefill_hc_post_ffn_add_f32",
+                )?;
+            }
+        }
+
+        // Batched `[n_seqs, VOCAB_SIZE]` LM head + AllGather (+ argmax if all greedy).
+        if let Some(ref head) = self.head_weight {
+            if self.tp.world_size > 1 {
+                let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
+                check_cuda(
+                    // SAFETY: `h_norm[0..n_seqs]` -> `local_logits[0..n_seqs]`, `n_seqs <= max_batch`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            prefill.h_norm.as_ptr(),
+                            head.as_ptr(),
+                            self.scratch.local_logits.as_ptr().cast_mut(),
+                            count_i32(n_seqs),
+                            count_i32(local_vocab),
+                            d,
+                            s,
+                        )
+                    },
+                    "packed_prefill_lm_head_sharded",
+                )?;
+                check_cuda(
+                    // SAFETY: gather `[n_seqs, local_vocab]` across TP4 into `scratch.logits`.
+                    unsafe {
+                        ffi::ds_p2p_allgather_logits_f32(
+                            count_i32(self.tp.rank),
+                            self.scratch.local_logits.as_ptr(),
+                            self.scratch.logits.as_ptr().cast_mut(),
+                            count_i32(n_seqs),
+                            count_i32(local_vocab),
+                            s,
+                        )
+                    },
+                    "packed_prefill_lm_head_allgather",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: `h_norm[0..n_seqs]` -> `logits[0..n_seqs]`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            prefill.h_norm.as_ptr(),
+                            head.as_ptr(),
+                            self.scratch.logits.as_ptr().cast_mut(),
+                            count_i32(n_seqs),
+                            count_i32(ds41::VOCAB_SIZE),
+                            d,
+                            s,
+                        )
+                    },
+                    "packed_prefill_lm_head",
+                )?;
+            }
+            if all_greedy {
+                check_cuda(
+                    // SAFETY: `logits[0..n_seqs]` -> `out_ids[0..n_seqs]`.
+                    unsafe {
+                        ffi::ds_argmax_f32(
+                            self.scratch.logits.as_ptr(),
+                            self.scratch.out_ids.as_ptr().cast_mut(),
+                            count_i32(n_seqs),
+                            count_i32(ds41::VOCAB_SIZE),
+                            s,
+                        )
+                    },
+                    "packed_prefill_argmax",
+                )?;
+            }
+        }
+
+        // Batched DSpark KV seeding directly into per-slot `dsp.window_kv[m_lid]` (`WINDOW_RING_CAP = 256`).
+        if need_dspark_seed
+            && let Some(ref dsp) = self.dspark
+        {
+            let mut so = 0usize;
+            while so < k {
+                let sub_m = (k - so).min(strip_m);
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "strip offset arithmetic and GEMM launch are one stream step"
+                    )]
+                    // SAFETY: `sub_out` is `[strip_m, d]` (reused per strip), `h_norm` is `[max_m, d]`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            prefill.dspark_main_hidden_ptr().add(so * 3 * d_u),
+                            dsp.main_proj.weight.as_ptr(),
+                            dsp.main_proj.scale_swizzled.as_ptr(),
+                            prefill.sub_out.as_ptr().cast_mut(),
+                            count_i32(sub_m),
+                            count_i32(dsp.main_proj.n),
+                            count_i32(dsp.main_proj.k),
+                            s,
+                        )
+                    },
+                    "packed_prefill_dspark_main_proj",
+                )?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "strip offset arithmetic and norm launch are one stream step"
+                    )]
+                    // SAFETY: writes normalized DSpark hidden strip into `h_norm[so..so+sub_m]`.
+                    unsafe {
+                        ffi::ds_rmsnorm_bf16(
+                            prefill.sub_out.as_ptr(),
+                            dsp.main_norm.as_ptr(),
+                            prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
+                            count_i32(sub_m),
+                            d,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "packed_prefill_dspark_main_norm",
+                )?;
+                so += sub_m;
+            }
+            for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
+                // SAFETY: base of MTP layer `m_lid`'s per-slot window ring slab.
+                let mtp_layer_ptr = unsafe {
+                    dsp.window_kv
+                        .as_ptr()
+                        .cast_mut()
+                        .add(m_lid * max_b * win_ring_elems)
+                };
+                let mut so = 0usize;
+                while so < k {
+                    let sub_m = (k - so).min(strip_m);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "strip offset arithmetic and GEMM launch are one stream step"
+                        )]
+                        // SAFETY: live buffers sized for `sub_m <= strip_m`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                prefill.h_norm.as_ptr().add(so * d_u),
+                                dlayer.wkv.weight.as_ptr(),
+                                dlayer.wkv.scale_swizzled.as_ptr(),
+                                prefill.comp_latent.as_ptr().cast_mut(),
+                                count_i32(sub_m),
+                                count_i32(dlayer.wkv.n),
+                                count_i32(dlayer.wkv.k),
+                                s,
+                            )
+                        },
+                        "packed_prefill_dspark_wkv",
+                    )?;
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "strip offset arithmetic and scatter launch are one stream step"
+                        )]
+                        // SAFETY: scatters directly into per-slot `dsp.window_kv[m_lid]` (`WINDOW_RING_CAP=256`).
+                        unsafe {
+                            ffi::ds_kv_norm_rope_scatter_strided_bf16(
+                                prefill.comp_latent.as_ptr(),
+                                count_i32(ds41::HEAD_DIM),
+                                dlayer.kv_norm.as_ptr(),
+                                self.rope_cos_sin_sw.as_ptr(),
+                                in_bank.d_pos_ids.as_ptr().add(so),
+                                in_bank.d_seq_slots.as_ptr().add(so),
+                                mtp_layer_ptr,
+                                count_i32(WINDOW_RING_CAP),
+                                count_i32(sub_m),
+                                count_i32(ds41::HEAD_DIM),
+                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "packed_prefill_dspark_kv_scatter",
+                    )?;
+                    so += sub_m;
+                }
+            }
+        }
+
+        in_bank.done_ev.record(&self.stream)?;
+        flight.set_layer(None);
+        flight.set_subop(FlightSubop::StreamSync);
+        self.stream.sync()?;
+        if let Some(ref mut ps) = self.prefill_scratch {
+            ps.input_banks[in_bank_idx].in_flight = false;
+            ps.input_banks[in_bank_idx].in_flight_images.clear();
+        }
+        self.prefill_async_in_flight = false;
+        self.logit_mask_rows = 0;
+        Ok(())
     }
 
 }
