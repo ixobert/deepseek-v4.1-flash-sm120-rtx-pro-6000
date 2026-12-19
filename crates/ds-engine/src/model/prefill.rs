@@ -1755,7 +1755,72 @@ impl Gb300ModelRunner {
                     Ok(())
                 };
 
-                let run_ffn_compute_half = |lid: usize, half_idx: usize| -> Result<()> {
+                let run_hc_attn_mixes_half = |lid: usize, half_idx: usize| -> Result<()> {
+                    let layer = &self.layers[lid];
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "half offsets into HC buffers and kernel launch on `cs`"
+                        )]
+                        // SAFETY: disjoint half `[so..so+sub_m)` of `h_a`, `pm_b`, `post_mix`, `comb_mix`.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_a.add(so * hc_u * d_u),
+                                layer.hc_attn_fn.as_ptr(),
+                                layer.hc_attn_scale.as_ptr(),
+                                layer.hc_attn_base.as_ptr(),
+                                pm_b.add(so * hc_u),
+                                prefill.post_mix.as_ptr().cast_mut().add(so * hc_u),
+                                prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u),
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_attn_mixes",
+                    )
+                };
+
+                let run_hc_ffn_mixes_half = |lid: usize, half_idx: usize| -> Result<()> {
+                    let layer = &self.layers[lid];
+                    let (so, sub_m) = halves[half_idx];
+                    let sm = count_i32(sub_m);
+                    check_cuda(
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "half offsets into HC buffers and kernel launch on `cs`"
+                        )]
+                        // SAFETY: disjoint half `[so..so+sub_m)` of `h_b`, `pm_a`, `post_mix`, `comb_mix`.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_bf16(
+                                h_b.add(so * hc_u * d_u),
+                                layer.hc_ffn_fn.as_ptr(),
+                                layer.hc_ffn_scale.as_ptr(),
+                                layer.hc_ffn_base.as_ptr(),
+                                pm_a.add(so * hc_u),
+                                prefill.post_mix.as_ptr().cast_mut().add(so * hc_u),
+                                prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u),
+                                sm,
+                                d,
+                                hc,
+                                count_i32(ds41::HC_SINKHORN_ITERS),
+                                ds41::RMS_NORM_EPS,
+                                ds41::HC_EPS,
+                                cs_raw,
+                            )
+                        },
+                        "prefill_mb_hc_ffn_mixes",
+                    )
+                };
+
+                let run_ffn_compute_half =
+                    |lid: usize, half_idx: usize, need_hc_attn_mixes: bool| -> Result<()> {
                     let layer = &self.layers[lid];
                     let (so, sub_m) = halves[half_idx];
                     let sm = count_i32(sub_m);
@@ -1766,7 +1831,6 @@ impl Gb300ModelRunner {
                         h_norm_s,
                         sub_out_s,
                         sub_out_f32_s,
-                        pm_a_s,
                         pm_b_strip,
                         post_s,
                         comb_s,
@@ -1782,7 +1846,6 @@ impl Gb300ModelRunner {
                             prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
                             prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
                             prefill.sub_out_f32.as_ptr().cast_mut().add(so * d_u),
-                            pm_a.add(so * hc_u),
                             pm_b.add(so * hc_u),
                             prefill.post_mix.as_ptr().cast_mut().add(so * hc_u),
                             prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u),
@@ -1801,29 +1864,11 @@ impl Gb300ModelRunner {
                         )
                     };
 
+                    if need_hc_attn_mixes {
+                        // Independent of `Attn_AR(half)` — runs before waiting on `ev_mb_attn_done`!
+                        run_hc_attn_mixes_half(lid, half_idx)?;
+                    }
                     self.ev_mb_attn_done[half_idx].wait_on(cs)?;
-                    check_cuda(
-                        // SAFETY: disjoint half `[so..so+sub_m)`, queued on `cs`.
-                        unsafe {
-                            ffi::ds_hc_mixes_sinkhorn_bf16(
-                                h_a_s,
-                                layer.hc_attn_fn.as_ptr(),
-                                layer.hc_attn_scale.as_ptr(),
-                                layer.hc_attn_base.as_ptr(),
-                                pm_b_strip,
-                                post_s,
-                                comb_s,
-                                sm,
-                                d,
-                                hc,
-                                count_i32(ds41::HC_SINKHORN_ITERS),
-                                ds41::RMS_NORM_EPS,
-                                ds41::HC_EPS,
-                                cs_raw,
-                            )
-                        },
-                        "prefill_mb_hc_attn_mixes",
-                    )?;
                     check_cuda(
                         // SAFETY: consumes `sub_out_s` & `h_a_s`, writes `h_b_strip` & `h_norm_s` + aux FP8.
                         unsafe {
@@ -1895,28 +1940,6 @@ impl Gb300ModelRunner {
                         // SAFETY: converts disjoint `sub_out_s` -> `sub_out_f32_s` on `cs`.
                         unsafe { ffi::ds_bf16_to_f32(sub_out_s, sub_out_f32_s, sm * d, cs_raw) },
                         "prefill_mb_shared_to_f32",
-                    )?;
-                    check_cuda(
-                        // SAFETY: disjoint half `[so..so+sub_m)`, queued on `cs`.
-                        unsafe {
-                            ffi::ds_hc_mixes_sinkhorn_bf16(
-                                h_b_strip,
-                                layer.hc_ffn_fn.as_ptr(),
-                                layer.hc_ffn_scale.as_ptr(),
-                                layer.hc_ffn_base.as_ptr(),
-                                pm_a_s,
-                                post_s,
-                                comb_s,
-                                sm,
-                                d,
-                                hc,
-                                count_i32(ds41::HC_SINKHORN_ITERS),
-                                ds41::RMS_NORM_EPS,
-                                ds41::HC_EPS,
-                                cs_raw,
-                            )
-                        },
-                        "prefill_mb_hc_ffn_mixes",
                     )?;
                     // Router gate + TopK for this half
                     check_cuda(
@@ -2193,9 +2216,10 @@ impl Gb300ModelRunner {
                     )
                 };
 
-                // Prelude: prepare Layer 0 window KV + compute Half A attention on `cs`.
+                // Prelude: prepare Layer 0 window KV + compute Half A attention + precompute HC-attn mixes(A, 0).
                 win_kv_prepare(0)?;
                 run_attn_compute_half(0, 0)?;
+                run_hc_attn_mixes_half(0, 0)?;
 
                 for lid in 0..active_layers {
                     let is_last = lid + 1 == n_layers;
@@ -2217,16 +2241,21 @@ impl Gb300ModelRunner {
                     launch_win_kv_aux(lid)?;
 
                     // Step 2: Attn_AR(B, lid) on `ps_st` || FFN_Compute(A, lid) on `cs`
+                    // (`hc_attn_mixes(A, lid)` already precomputed in Step 4 of `lid-1`, `hc_ffn_mixes(A, lid)` deferred to Step 4!)
                     launch_attn_ar_half(1)?;
-                    run_ffn_compute_half(lid, 0)?;
+                    run_ffn_compute_half(lid, 0, false)?;
 
                     // Step 3: FFN_AR(A, lid) on `ps_st` || FFN_Compute(B, lid) on `cs`
+                    // (`hc_ffn_mixes(B, lid)` deferred to Step 4's free idle bubble behind `FFN_AR(B, lid)`!)
                     launch_ffn_ar_half(0)?;
-                    run_ffn_compute_half(lid, 1)?;
+                    run_ffn_compute_half(lid, 1, true)?;
 
-                    // Step 4: FFN_AR(B, lid) on `ps_st` || Post_HC(A, lid) + NextLayer Attn(A) on `cs`
+                    // Step 4: FFN_AR(B, lid) on `ps_st` || hc_ffn(A) + Post_HC(A) + NextAttn(A) + hc_attn(A, next) + hc_ffn(B) on `cs`
                     launch_ffn_ar_half(1)?;
                     if is_last {
+                        if is_final {
+                            run_hc_ffn_mixes_half(lid, 1)?;
+                        }
                         self.ev_join_kv.wait_on(cs)?;
                         self.ev_mb_ffn_done[1].wait_on(cs)?;
                         if is_final {
@@ -2264,13 +2293,16 @@ impl Gb300ModelRunner {
 
                     let next_lid = lid + 1;
                     let next_is_last = next_lid + 1 == n_layers;
+                    // Run `hc_ffn_mixes(A, lid)` BEFORE waiting on `FFN_AR(A)` -> hides any `FFN_AR(A)` tail!
+                    run_hc_ffn_mixes_half(lid, 0)?;
                     run_post_hc_half(0)?;
                     self.ev_join_kv.wait_on(cs)?;
                     win_kv_prepare(next_lid)?;
 
                     if next_is_last && !is_final && self.layers[next_lid].compressor.is_none() {
-                        // Overlap Layer 39 KV-only Half A behind `FFN_AR(B, 38)`!
+                        // Overlap Layer 39 KV-only Half A + `hc_ffn_mixes(B, 38)` behind `FFN_AR(B, 38)`!
                         run_last_kv_only_half(next_lid, 0)?;
+                        run_hc_ffn_mixes_half(lid, 1)?;
                         run_post_hc_half(1)?;
                         if need_dspark_seed {
                             extract_dspark_tail(next_lid)?;
@@ -2283,6 +2315,11 @@ impl Gb300ModelRunner {
 
                     run_engram_half(next_lid, 0)?;
                     run_attn_compute_half(next_lid, 0)?;
+                    // Fill Step 4's free idle bubble behind `FFN_AR(B, lid)` with BOTH:
+                    // - `hc_attn_mixes(A, next_lid)` (takes it off Step 2's critical path!)
+                    // - `hc_ffn_mixes(B, lid)` (takes it off Step 3's critical path!)
+                    run_hc_attn_mixes_half(next_lid, 0)?;
+                    run_hc_ffn_mixes_half(lid, 1)?;
                 }
 
                 // Rejoin `prefill_compute_stream` back onto `self.stream` for post-loop LM head / DSpark / done_ev.
