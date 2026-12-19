@@ -29,9 +29,10 @@ static constexpr int P2P_BANKS = 2;
 static constexpr int P2P_MAX_PHASES = 8;
 static constexpr int P2P_MAX_CTAS = 48;
 static constexpr int P2P_SYNC_CTAS = 32;
-// 256 MiB per GPU (2 banks x 4 peers x 32 MiB out of 17.5 GiB free VRAM):
-// supports up to 64 MiB per Two-Shot chunk (single chunk for 5.24 MB attn strip, 2 chunks for 84 MB FFN!).
-static constexpr size_t P2P_SLOT_BYTES = 32ULL * 1024ULL * 1024ULL;
+// 336 MiB per GPU (2 banks x 4 peers x 42 MiB):
+// supports up to 84 MiB (88.08 MB) per Two-Shot chunk -> single chunk for k=4096 exact FP32 FFN (83.9 MB),
+// and 2 equal chunks (instead of 3) for k=8192 exact FP32 FFN (167.8 MB)!
+static constexpr size_t P2P_SLOT_BYTES = 42ULL * 1024ULL * 1024ULL;
 static size_t g_p2p_oneshot_max_bytes = 24ULL * 1024ULL;
 static size_t g_p2p_sync_step_min_bytes = 96ULL * 1024ULL;
 

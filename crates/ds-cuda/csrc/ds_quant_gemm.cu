@@ -2808,8 +2808,15 @@ static constexpr int SM120_STAGES   = 2;
 static constexpr int SM120_K_TILE   = 128; // 4 x 32-elem K blocks -> 1 uint32_t scale/row!
 
 __device__ __forceinline__ uint32_t unpack_4xe2m1_to_mxf8f6f4(uint32_t u16) {
-    return ((u16 & 0x000Fu) << 2) | ((u16 & 0x00F0u) << 6) |
-           ((u16 & 0x0F00u) << 10) | ((u16 & 0xF000u) << 14);
+    uint32_t t = __byte_perm(u16, 0u, 0x1100u);
+    return ((t << 2) & 0x003C003Cu) | ((t >> 2) & 0x3C003C00u);
+}
+
+// Broadcast-friendly 32-bit SMEM load + fused halfword select & 4x E2M1 unpack (0 bank conflicts, 4 ops):
+// `sel` is 0x1100u for even halfword (bytes 0,1) and 0x3322u for odd halfword (bytes 2,3).
+__device__ __forceinline__ uint32_t unpack_4xe2m1_u32_sel(uint32_t w32, uint32_t sel) {
+    uint32_t t = __byte_perm(w32, 0u, sel);
+    return ((t << 2) & 0x003C003Cu) | ((t >> 2) & 0x3C003C00u);
 }
 
 template <int KB>
@@ -2890,11 +2897,8 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_swiglu_sm120_kernel(
     int inter_dim,
     int k,
     float swiglu_limit) {
-    int g_idx = tile_start + blockIdx.y;
     int num_tiles = (tile_end_override > 0) ? tile_end_override : group_ws[0];
-    if (g_idx >= num_tiles) return;
-    int count = group_ws[1 + 2 * MAX_PREFILL_TILES + g_idx];
-    if (count <= 0) return;
+    if (tile_start + static_cast<int>(blockIdx.y) >= num_tiles) return;
 
     int block_n = blockIdx.x * 64;
     if (block_n >= inter_dim) return;
@@ -2906,65 +2910,11 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_swiglu_sm120_kernel(
     int wn = warp & 1;    // 0..1 (32 cols each = exact MXFP8 scale block!)
     int r_in_w = lane >> 2; // 0..7
     int c_in_r = lane & 3;  // 0..3
-
-    int e = group_ws[1 + g_idx];
-    int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
-    const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
-
-    const uint8_t* w1_base;
-    const uint8_t* w1_sc_base;
-    const uint8_t* w3_base;
-    const uint8_t* w3_sc_base;
-    if (stage_bank_base != nullptr) {
-        int slot = 0;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            if (e == se_map.se[i]) slot = i;
-        }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w1_base = eb + PREFILL_EXP_W1_OFF;
-        w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
-        w3_base = eb + PREFILL_EXP_W3_OFF;
-        w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
-    } else {
-        DsMxfp4ExpertPtrs ep = experts[e];
-        w1_base = ep.w1;
-        w1_sc_base = ep.w1_scale;
-        w3_base = ep.w3;
-        w3_sc_base = ep.w3_scale;
-    }
+    int b_word_off = (c_in_r & 2) << 1; // 0 for c=0,1; 4 for c=2,3 (broadcast 32-bit SMEM load!)
+    uint32_t b_perm_sel = (c_in_r & 1) ? 0x3322u : 0x1100u;
 
     extern __shared__ uint8_t dyn_smem[];
     auto* sm = reinterpret_cast<Sm120W13Smem*>(dyn_smem);
-
-    if (tid < count) {
-        int packed = pairs[tid];
-        int tok = packed >> 8;
-        int sl = packed & 0xFF;
-        sm->s_tok[tid] = tok;
-        sm->s_slot[tid] = sl;
-        sm->s_wt[tid] = moe_weights[static_cast<size_t>(tok) * topk + sl];
-    }
-    // Zero padded A rows and set neutral UE8M0=127 scales once before pipeline
-    {
-        int ar = tid >> 3;
-        int ac16 = (tid & 7) << 4;
-        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-        for (int stg = 0; stg < SM120_STAGES; ++stg) {
-            if (ar >= count) {
-                *reinterpret_cast<uint4*>(&sm->s_a[stg][ar][ac16]) = z4;
-            }
-            if (ar + 32 >= count) {
-                *reinterpret_cast<uint4*>(&sm->s_a[stg][ar + 32][ac16]) = z4;
-            }
-            if (tid < 64) {
-                sm->s_a_sf[stg][tid] = 0x7f7f7f7fu;
-                sm->s_b1_sf[stg][tid] = 0x7f7f7f7fu;
-                sm->s_b3_sf[stg][tid] = 0x7f7f7f7fu;
-            }
-        }
-    }
-    __syncthreads();
 
     int k_blocks = k >> 5;
     int num_tiles_k = k >> 7; // K / 128
@@ -2975,156 +2925,254 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_swiglu_sm120_kernel(
     int b_row = tid >> 2;          // 0..63
     int b_col16 = (tid & 3) << 4;  // 0, 16, 32, 48
     int gn_b = block_n + b_row;
-    const uint8_t* w1_row_p = (gn_b < inter_dim) ? (w1_base + static_cast<size_t>(gn_b) * k_half) : nullptr;
-    const uint8_t* w3_row_p = (gn_b < inter_dim) ? (w3_base + static_cast<size_t>(gn_b) * k_half) : nullptr;
     int gn_sf = block_n + tid;
-    const uint8_t* w1_sc_p = (tid < 64 && gn_sf < inter_dim) ? (w1_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
-    const uint8_t* w3_sc_p = (tid < 64 && gn_sf < inter_dim) ? (w3_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
-
-    auto issue_tile = [&](int tile, int stg) {
-        int k_off = tile << 7;
-        int kb_off = tile << 2;
-        int kh_off = tile << 6;
-        if (a_row0 < count) {
-            cp_async_16(&sm->s_a[stg][a_row0][a_col16],
-                        a_fp8 + static_cast<size_t>(sm->s_tok[a_row0]) * k + k_off + a_col16);
-        }
-        if (a_row0 + 32 < count) {
-            cp_async_16(&sm->s_a[stg][a_row0 + 32][a_col16],
-                        a_fp8 + static_cast<size_t>(sm->s_tok[a_row0 + 32]) * k + k_off + a_col16);
-        }
-        if (w1_row_p != nullptr) {
-            cp_async_16(&sm->s_b1[stg][b_row][b_col16], w1_row_p + kh_off + b_col16);
-            cp_async_16(&sm->s_b3[stg][b_row][b_col16], w3_row_p + kh_off + b_col16);
-        }
-        cp_async_commit();
-        if (tid < count) {
-            sm->s_a_sf[stg][tid] = *reinterpret_cast<const uint32_t*>(
-                a_sf + static_cast<size_t>(sm->s_tok[tid]) * k_blocks + kb_off);
-        }
-        if (w1_sc_p != nullptr) {
-            sm->s_b1_sf[stg][tid] = *reinterpret_cast<const uint32_t*>(w1_sc_p + kb_off);
-            sm->s_b3_sf[stg][tid] = *reinterpret_cast<const uint32_t*>(w3_sc_p + kb_off);
-        }
-    };
-
-    issue_tile(0, 0);
-    cp_async_wait<0>();
-    __syncthreads();
-
-    float g[4][4] = {};
-    float u[4][4] = {};
-    const bool warp_active = (wm * 16 < count);
     const int m0 = wm * 16 + r_in_w;
     const int m1 = m0 + 8;
     const int n_base = wn * 32;
+    const int n_blk_col = block_n + n_base;
+    const int inter_blks = inter_dim >> 5;
+    const int blk_idx = n_blk_col >> 5;
+    const int base_lane = lane & ~3;
 
-    for (int t = 0; t < num_tiles_k; ++t) {
-        int stg = t & 1;
-        if (t + 1 < num_tiles_k) {
-            issue_tile(t + 1, stg ^ 1);
-        }
-        if (warp_active) {
-            uint32_t sfa = (c_in_r == 0) ? sm->s_a_sf[stg][m0]
-                         : ((c_in_r == 1) ? sm->s_a_sf[stg][m1] : 0x7f7f7f7fu);
-            uint32_t sfb1[4], sfb3[4];
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                int nr = n_base + ni * 8 + r_in_w;
-                sfb1[ni] = (c_in_r == 0) ? sm->s_b1_sf[stg][nr] : 0x7f7f7f7fu;
-                sfb3[ni] = (c_in_r == 0) ? sm->s_b3_sf[stg][nr] : 0x7f7f7f7fu;
-            }
-            auto step_kb = [&](auto kb_tag) {
-                constexpr int KB = decltype(kb_tag)::value;
-                int ka = KB * 32;
-                int kb = KB * 16;
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + c_in_r * 4]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + c_in_r * 4]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + 16 + c_in_r * 4]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + 16 + c_in_r * 4]);
-#pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    int nr = n_base + ni * 8 + r_in_w;
-                    uint32_t b1_0 = unpack_4xe2m1_to_mxf8f6f4(
-                        *reinterpret_cast<const uint16_t*>(&sm->s_b1[stg][nr][kb + c_in_r * 2]));
-                    uint32_t b1_1 = unpack_4xe2m1_to_mxf8f6f4(
-                        *reinterpret_cast<const uint16_t*>(&sm->s_b1[stg][nr][kb + 8 + c_in_r * 2]));
-                    mma_m16n8k32_mxf8_mxf4_ue8m0<KB>(
-                        g[ni][0], g[ni][1], g[ni][2], g[ni][3],
-                        a0, a1, a2, a3, b1_0, b1_1, sfa, sfb1[ni]);
-                    uint32_t b3_0 = unpack_4xe2m1_to_mxf8f6f4(
-                        *reinterpret_cast<const uint16_t*>(&sm->s_b3[stg][nr][kb + c_in_r * 2]));
-                    uint32_t b3_1 = unpack_4xe2m1_to_mxf8f6f4(
-                        *reinterpret_cast<const uint16_t*>(&sm->s_b3[stg][nr][kb + 8 + c_in_r * 2]));
-                    mma_m16n8k32_mxf8_mxf4_ue8m0<KB>(
-                        u[ni][0], u[ni][1], u[ni][2], u[ni][3],
-                        a0, a1, a2, a3, b3_0, b3_1, sfa, sfb3[ni]);
-                }
-            };
-            step_kb(std::integral_constant<int, 0>{});
-            step_kb(std::integral_constant<int, 1>{});
-            step_kb(std::integral_constant<int, 2>{});
-            step_kb(std::integral_constant<int, 3>{});
-        }
-        if (t + 1 < num_tiles_k) {
-            cp_async_wait<0>();
-            __syncthreads();
+    // Neutral UE8M0=127 scales only need initialization once per CTA.
+    if (tid < 64) {
+        for (int stg = 0; stg < SM120_STAGES; ++stg) {
+            sm->s_a_sf[stg][tid] = 0x7f7f7f7fu;
+            sm->s_b1_sf[stg][tid] = 0x7f7f7f7fu;
+            sm->s_b3_sf[stg][tid] = 0x7f7f7f7fu;
         }
     }
 
-    if (!warp_active) return;
+    for (int g_idx = tile_start + static_cast<int>(blockIdx.y);
+         g_idx < num_tiles;
+         g_idx += static_cast<int>(gridDim.y)) {
+        int count = group_ws[1 + 2 * MAX_PREFILL_TILES + g_idx];
+        if (count <= 0) continue;
 
-    auto swiglu_f32 = [&](float gv, float uv, float w) -> float {
-        if (swiglu_limit > 0.0f) {
-            gv = fminf(gv, swiglu_limit);
-            uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
-        }
-        return (gv / (1.0f + expf(-gv))) * uv * w;
-    };
+        int e = group_ws[1 + g_idx];
+        int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
+        const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
 
-    int n_blk_col = block_n + n_base;
-    int inter_blks = inter_dim >> 5;
-    int blk_idx = n_blk_col >> 5;
-    auto quant_store_row = [&](int row_m, int half_sel) {
-        bool valid = (row_m < count) && (n_blk_col < inter_dim);
-        float w = valid ? sm->s_wt[row_m] : 0.0f;
-        float v[8];
-        float amax = 0.0f;
+        const uint8_t* w1_base;
+        const uint8_t* w1_sc_base;
+        const uint8_t* w3_base;
+        const uint8_t* w3_sc_base;
+        if (stage_bank_base != nullptr) {
+            int slot = 0;
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            float y0 = valid ? swiglu_f32(g[ni][half_sel], u[ni][half_sel], w) : 0.0f;
-            float y1 = valid ? swiglu_f32(g[ni][half_sel + 1], u[ni][half_sel + 1], w) : 0.0f;
-            v[ni * 2] = y0;
-            v[ni * 2 + 1] = y1;
-            amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+            for (int i = 0; i < 16; ++i) {
+                if (e == se_map.se[i]) slot = i;
+            }
+            const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
+            w1_base = eb + PREFILL_EXP_W1_OFF;
+            w1_sc_base = eb + PREFILL_EXP_W1_SC_OFF;
+            w3_base = eb + PREFILL_EXP_W3_OFF;
+            w3_sc_base = eb + PREFILL_EXP_W3_SC_OFF;
+        } else {
+            DsMxfp4ExpertPtrs ep = experts[e];
+            w1_base = ep.w1;
+            w1_sc_base = ep.w1_scale;
+            w3_base = ep.w3;
+            w3_sc_base = ep.w3_scale;
         }
-        // All 4 lanes (c=0..3) in same row_m hold the exact 32-element MXFP8 block!
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-        amax = fmaxf(amax, 1e-4f);
-        if (!valid) return;
 
-        float scaled = amax * (1.0f / 448.0f);
-        uint32_t bits = __float_as_uint(scaled);
-        int exp_u = static_cast<int>((bits >> 23) & 0xFFu) - 127;
-        if ((bits & 0x7FFFFFu) != 0) exp_u += 1;
-        uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
-        float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
+        if (tid < count) {
+            int packed = pairs[tid];
+            int tok = packed >> 8;
+            int sl = packed & 0xFF;
+            sm->s_tok[tid] = tok;
+            sm->s_slot[tid] = sl;
+            sm->s_wt[tid] = moe_weights[static_cast<size_t>(tok) * topk + sl];
+        }
+        // Only zero padded A rows within active warps (`count .. align16(count)`).
+        {
+            int active_rows = (count + 15) & ~15;
+            uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            for (int stg = 0; stg < SM120_STAGES; ++stg) {
+                if (a_row0 >= count && a_row0 < active_rows) {
+                    *reinterpret_cast<uint4*>(&sm->s_a[stg][a_row0][a_col16]) = z4;
+                }
+                if (a_row0 + 32 >= count && a_row0 + 32 < active_rows) {
+                    *reinterpret_cast<uint4*>(&sm->s_a[stg][a_row0 + 32][a_col16]) = z4;
+                }
+            }
+            if (tid >= count && tid < active_rows) {
+                sm->s_a_sf[0][tid] = 0x7f7f7f7fu;
+                sm->s_a_sf[1][tid] = 0x7f7f7f7fu;
+            }
+        }
+        __syncthreads();
 
-        size_t row_idx = static_cast<size_t>(sm->s_tok[row_m]) * topk + sm->s_slot[row_m];
-        uint8_t* dst_fp8 = out_act_fp8 + row_idx * inter_dim + n_blk_col;
+        const uint8_t* w1_row_p = (gn_b < inter_dim) ? (w1_base + static_cast<size_t>(gn_b) * k_half) : nullptr;
+        const uint8_t* w3_row_p = (gn_b < inter_dim) ? (w3_base + static_cast<size_t>(gn_b) * k_half) : nullptr;
+        const uint8_t* w1_sc_p = (tid < 64 && gn_sf < inter_dim) ? (w1_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
+        const uint8_t* w3_sc_p = (tid < 64 && gn_sf < inter_dim) ? (w3_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
+
+        auto issue_tile = [&](int tile, int stg) {
+            int k_off = tile << 7;
+            int kb_off = tile << 2;
+            int kh_off = tile << 6;
+            if (a_row0 < count) {
+                cp_async_16(&sm->s_a[stg][a_row0][a_col16],
+                            a_fp8 + static_cast<size_t>(sm->s_tok[a_row0]) * k + k_off + a_col16);
+            }
+            if (a_row0 + 32 < count) {
+                cp_async_16(&sm->s_a[stg][a_row0 + 32][a_col16],
+                            a_fp8 + static_cast<size_t>(sm->s_tok[a_row0 + 32]) * k + k_off + a_col16);
+            }
+            if (w1_row_p != nullptr) {
+                cp_async_16(&sm->s_b1[stg][b_row][b_col16], w1_row_p + kh_off + b_col16);
+                cp_async_16(&sm->s_b3[stg][b_row][b_col16], w3_row_p + kh_off + b_col16);
+            }
+            // Asynchronous 4-byte scale copies BEFORE commit -> zero DRAM stall on Warps 0-1!
+            if (tid < count) {
+                cp_async_ca_4(&sm->s_a_sf[stg][tid],
+                              a_sf + static_cast<size_t>(sm->s_tok[tid]) * k_blocks + kb_off);
+            }
+            if (w1_sc_p != nullptr) {
+                cp_async_ca_4(&sm->s_b1_sf[stg][tid], w1_sc_p + kb_off);
+                cp_async_ca_4(&sm->s_b3_sf[stg][tid], w3_sc_p + kb_off);
+            }
+            cp_async_commit();
+        };
+
+        issue_tile(0, 0);
+        cp_async_wait<0>();
+        __syncthreads();
+
+        float g[4][4] = {};
+        float u[4][4] = {};
+        const bool warp_active = (wm * 16 < count);
+
+        for (int t = 0; t < num_tiles_k; ++t) {
+            int stg = t & 1;
+            if (t + 1 < num_tiles_k) {
+                issue_tile(t + 1, stg ^ 1);
+            }
+            if (warp_active) {
+                uint32_t sfa = (c_in_r == 0) ? sm->s_a_sf[stg][m0]
+                             : ((c_in_r == 1) ? sm->s_a_sf[stg][m1] : 0x7f7f7f7fu);
+                uint32_t sfb1[4], sfb3[4];
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            uint16_t q2 = __nv_cvt_float2_to_fp8x2(
-                make_float2(v[ni * 2] * inv_s, v[ni * 2 + 1] * inv_s), __NV_SATFINITE, __NV_E4M3);
-            *reinterpret_cast<uint16_t*>(dst_fp8 + ni * 8 + c_in_r * 2) = q2;
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nr = n_base + ni * 8 + r_in_w;
+                    sfb1[ni] = (c_in_r == 0) ? sm->s_b1_sf[stg][nr] : 0x7f7f7f7fu;
+                    sfb3[ni] = (c_in_r == 0) ? sm->s_b3_sf[stg][nr] : 0x7f7f7f7fu;
+                }
+                auto step_kb = [&](auto kb_tag) {
+                    constexpr int KB = decltype(kb_tag)::value;
+                    int ka = KB * 32;
+                    int kb = KB * 16;
+                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + c_in_r * 4]);
+                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + c_in_r * 4]);
+                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + 16 + c_in_r * 4]);
+                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + 16 + c_in_r * 4]);
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        int nr = n_base + ni * 8 + r_in_w;
+                        uint32_t b1_0 = unpack_4xe2m1_u32_sel(
+                            *reinterpret_cast<const uint32_t*>(&sm->s_b1[stg][nr][kb + b_word_off]), b_perm_sel);
+                        uint32_t b1_1 = unpack_4xe2m1_u32_sel(
+                            *reinterpret_cast<const uint32_t*>(&sm->s_b1[stg][nr][kb + 8 + b_word_off]), b_perm_sel);
+                        mma_m16n8k32_mxf8_mxf4_ue8m0<KB>(
+                            g[ni][0], g[ni][1], g[ni][2], g[ni][3],
+                            a0, a1, a2, a3, b1_0, b1_1, sfa, sfb1[ni]);
+                        uint32_t b3_0 = unpack_4xe2m1_u32_sel(
+                            *reinterpret_cast<const uint32_t*>(&sm->s_b3[stg][nr][kb + b_word_off]), b_perm_sel);
+                        uint32_t b3_1 = unpack_4xe2m1_u32_sel(
+                            *reinterpret_cast<const uint32_t*>(&sm->s_b3[stg][nr][kb + 8 + b_word_off]), b_perm_sel);
+                        mma_m16n8k32_mxf8_mxf4_ue8m0<KB>(
+                            u[ni][0], u[ni][1], u[ni][2], u[ni][3],
+                            a0, a1, a2, a3, b3_0, b3_1, sfa, sfb3[ni]);
+                    }
+                };
+                step_kb(std::integral_constant<int, 0>{});
+                step_kb(std::integral_constant<int, 1>{});
+                step_kb(std::integral_constant<int, 2>{});
+                step_kb(std::integral_constant<int, 3>{});
+            }
+            if (t + 1 < num_tiles_k) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
         }
-        if (c_in_r == 0) {
-            out_act_sf[row_idx * inter_blks + blk_idx] = ue8m0;
+
+        if (warp_active) {
+            auto swiglu_f32 = [&](float gv, float uv, float w) -> float {
+                if (swiglu_limit > 0.0f) {
+                    gv = fminf(gv, swiglu_limit);
+                    uv = fminf(fmaxf(uv, -swiglu_limit), swiglu_limit);
+                }
+                return (gv / (1.0f + expf(-gv))) * uv * w;
+            };
+
+            auto quant_store_row = [&](int row_m, int half_sel) {
+                bool valid = (row_m < count) && (n_blk_col < inter_dim);
+                float w = valid ? sm->s_wt[row_m] : 0.0f;
+                float v[8];
+                float amax = 0.0f;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    float y0 = valid ? swiglu_f32(g[ni][half_sel], u[ni][half_sel], w) : 0.0f;
+                    float y1 = valid ? swiglu_f32(g[ni][half_sel + 1], u[ni][half_sel + 1], w) : 0.0f;
+                    v[ni * 2] = y0;
+                    v[ni * 2 + 1] = y1;
+                    amax = fmaxf(amax, fmaxf(fabsf(y0), fabsf(y1)));
+                }
+                // All 4 lanes (c=0..3) in same row_m hold the exact 32-element MXFP8 block!
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
+                amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
+                amax = fmaxf(amax, 1e-4f);
+
+                float scaled = amax * (1.0f / 448.0f);
+                uint32_t bits = __float_as_uint(scaled);
+                int exp_u = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+                if ((bits & 0x7FFFFFu) != 0) exp_u += 1;
+                uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
+                float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
+
+                uint16_t q[4];
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    q[ni] = __nv_cvt_float2_to_fp8x2(
+                        make_float2(v[ni * 2] * inv_s, v[ni * 2 + 1] * inv_s), __NV_SATFINITE, __NV_E4M3);
+                }
+                // 4x4 register transpose across lanes c=0..3 so all 4 lanes issue ONE coalesced 32B sector store!
+                uint32_t w0 = static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
+                uint32_t w1 = static_cast<uint32_t>(q[2]) | (static_cast<uint32_t>(q[3]) << 16);
+                uint32_t a0 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + 0);
+                uint32_t a1 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + 1);
+                uint32_t a2 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + 2);
+                uint32_t a3 = __shfl_sync(0xFFFFFFFFu, w0, base_lane + 3);
+                uint32_t b0 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + 0);
+                uint32_t b1 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + 1);
+                uint32_t b2 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + 2);
+                uint32_t b3 = __shfl_sync(0xFFFFFFFFu, w1, base_lane + 3);
+                if (!valid) return;
+
+                uint32_t x0 = (c_in_r < 2) ? a0 : b0;
+                uint32_t x1 = (c_in_r < 2) ? a1 : b1;
+                uint32_t x2 = (c_in_r < 2) ? a2 : b2;
+                uint32_t x3 = (c_in_r < 2) ? a3 : b3;
+                uint32_t sh = (c_in_r & 1) ? 16u : 0u;
+                uint2 out8;
+                out8.x = ((x0 >> sh) & 0xFFFFu) | (((x1 >> sh) & 0xFFFFu) << 16);
+                out8.y = ((x2 >> sh) & 0xFFFFu) | (((x3 >> sh) & 0xFFFFu) << 16);
+
+                size_t row_idx = static_cast<size_t>(sm->s_tok[row_m]) * topk + sm->s_slot[row_m];
+                uint8_t* dst_fp8 = out_act_fp8 + row_idx * inter_dim + n_blk_col;
+                *reinterpret_cast<uint2*>(dst_fp8 + c_in_r * 8) = out8;
+                if (c_in_r == 0) {
+                    out_act_sf[row_idx * inter_blks + blk_idx] = ue8m0;
+                }
+            };
+            quant_store_row(m0, 0);
+            quant_store_row(m1, 2);
         }
-    };
-    quant_store_row(m0, 0);
-    quant_store_row(m1, 2);
+        if (g_idx + static_cast<int>(gridDim.y) < num_tiles) {
+            __syncthreads();
+        }
+    }
 }
 
 __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
@@ -3140,11 +3188,8 @@ __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
     int topk,
     int hidden_dim,
     int inter_dim) {
-    int g_idx = tile_start + blockIdx.y;
     int num_tiles = (tile_end_override > 0) ? tile_end_override : group_ws[0];
-    if (g_idx >= num_tiles) return;
-    int count = group_ws[1 + 2 * MAX_PREFILL_TILES + g_idx];
-    if (count <= 0) return;
+    if (tile_start + static_cast<int>(blockIdx.y) >= num_tiles) return;
 
     int block_n = blockIdx.x * 64;
     if (block_n >= hidden_dim) return;
@@ -3156,54 +3201,11 @@ __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
     int wn = warp & 1;
     int r_in_w = lane >> 2;
     int c_in_r = lane & 3;
-
-    int e = group_ws[1 + g_idx];
-    int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
-    const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
-
-    const uint8_t* w2_base;
-    const uint8_t* w2_sc_base;
-    if (stage_bank_base != nullptr) {
-        int slot = 0;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-            if (e == se_map.se[i]) slot = i;
-        }
-        const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
-        w2_base = eb + PREFILL_EXP_W2_OFF;
-        w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
-    } else {
-        DsMxfp4ExpertPtrs ep = experts[e];
-        w2_base = ep.w2;
-        w2_sc_base = ep.w2_scale;
-    }
+    int b_word_off = (c_in_r & 2) << 1;
+    uint32_t b_perm_sel = (c_in_r & 1) ? 0x3322u : 0x1100u;
 
     extern __shared__ uint8_t dyn_smem[];
     auto* sm = reinterpret_cast<Sm120W2Smem*>(dyn_smem);
-
-    if (tid < count) {
-        int packed = pairs[tid];
-        sm->s_tok[tid] = packed >> 8;
-        sm->s_slot[tid] = packed & 0xFF;
-    }
-    {
-        int ar = tid >> 3;
-        int ac16 = (tid & 7) << 4;
-        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-        for (int stg = 0; stg < SM120_STAGES; ++stg) {
-            if (ar >= count) {
-                *reinterpret_cast<uint4*>(&sm->s_a[stg][ar][ac16]) = z4;
-            }
-            if (ar + 32 >= count) {
-                *reinterpret_cast<uint4*>(&sm->s_a[stg][ar + 32][ac16]) = z4;
-            }
-            if (tid < 64) {
-                sm->s_a_sf[stg][tid] = 0x7f7f7f7fu;
-                sm->s_b_sf[stg][tid] = 0x7f7f7f7fu;
-            }
-        }
-    }
-    __syncthreads();
 
     int k_blocks = inter_dim >> 5;
     int num_tiles_k = inter_dim >> 7;
@@ -3214,104 +3216,171 @@ __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
     int b_row = tid >> 2;
     int b_col16 = (tid & 3) << 4;
     int gn_b = block_n + b_row;
-    const uint8_t* w2_row_p = (gn_b < hidden_dim) ? (w2_base + static_cast<size_t>(gn_b) * k_half) : nullptr;
     int gn_sf = block_n + tid;
-    const uint8_t* w2_sc_p = (tid < 64 && gn_sf < hidden_dim) ? (w2_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
-
-    auto issue_tile = [&](int tile, int stg) {
-        int k_off = tile << 7;
-        int kb_off = tile << 2;
-        int kh_off = tile << 6;
-        if (a_row0 < count) {
-            size_t ridx = static_cast<size_t>(sm->s_tok[a_row0]) * topk + sm->s_slot[a_row0];
-            cp_async_16(&sm->s_a[stg][a_row0][a_col16], act_fp8 + ridx * inter_dim + k_off + a_col16);
-        }
-        if (a_row0 + 32 < count) {
-            size_t ridx = static_cast<size_t>(sm->s_tok[a_row0 + 32]) * topk + sm->s_slot[a_row0 + 32];
-            cp_async_16(&sm->s_a[stg][a_row0 + 32][a_col16], act_fp8 + ridx * inter_dim + k_off + a_col16);
-        }
-        if (w2_row_p != nullptr) {
-            cp_async_16(&sm->s_b[stg][b_row][b_col16], w2_row_p + kh_off + b_col16);
-        }
-        cp_async_commit();
-        if (tid < count) {
-            size_t ridx = static_cast<size_t>(sm->s_tok[tid]) * topk + sm->s_slot[tid];
-            sm->s_a_sf[stg][tid] = *reinterpret_cast<const uint32_t*>(act_sf + ridx * k_blocks + kb_off);
-        }
-        if (w2_sc_p != nullptr) {
-            sm->s_b_sf[stg][tid] = *reinterpret_cast<const uint32_t*>(w2_sc_p + kb_off);
-        }
-    };
-
-    issue_tile(0, 0);
-    cp_async_wait<0>();
-    __syncthreads();
-
-    float o[4][4] = {};
-    const bool warp_active = (wm * 16 < count);
     const int m0 = wm * 16 + r_in_w;
     const int m1 = m0 + 8;
     const int n_base = wn * 32;
 
-    for (int t = 0; t < num_tiles_k; ++t) {
-        int stg = t & 1;
-        if (t + 1 < num_tiles_k) {
-            issue_tile(t + 1, stg ^ 1);
-        }
-        if (warp_active) {
-            uint32_t sfa = (c_in_r == 0) ? sm->s_a_sf[stg][m0]
-                         : ((c_in_r == 1) ? sm->s_a_sf[stg][m1] : 0x7f7f7f7fu);
-            uint32_t sfb[4];
-#pragma unroll
-            for (int ni = 0; ni < 4; ++ni) {
-                int nr = n_base + ni * 8 + r_in_w;
-                sfb[ni] = (c_in_r == 0) ? sm->s_b_sf[stg][nr] : 0x7f7f7f7fu;
-            }
-            auto step_kb = [&](auto kb_tag) {
-                constexpr int KB = decltype(kb_tag)::value;
-                int ka = KB * 32;
-                int kb = KB * 16;
-                uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + c_in_r * 4]);
-                uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + c_in_r * 4]);
-                uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + 16 + c_in_r * 4]);
-                uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + 16 + c_in_r * 4]);
-#pragma unroll
-                for (int ni = 0; ni < 4; ++ni) {
-                    int nr = n_base + ni * 8 + r_in_w;
-                    uint32_t b0 = unpack_4xe2m1_to_mxf8f6f4(
-                        *reinterpret_cast<const uint16_t*>(&sm->s_b[stg][nr][kb + c_in_r * 2]));
-                    uint32_t b1 = unpack_4xe2m1_to_mxf8f6f4(
-                        *reinterpret_cast<const uint16_t*>(&sm->s_b[stg][nr][kb + 8 + c_in_r * 2]));
-                    mma_m16n8k32_mxf8_mxf4_ue8m0<KB>(
-                        o[ni][0], o[ni][1], o[ni][2], o[ni][3],
-                        a0, a1, a2, a3, b0, b1, sfa, sfb[ni]);
-                }
-            };
-            step_kb(std::integral_constant<int, 0>{});
-            step_kb(std::integral_constant<int, 1>{});
-            step_kb(std::integral_constant<int, 2>{});
-            step_kb(std::integral_constant<int, 3>{});
-        }
-        if (t + 1 < num_tiles_k) {
-            cp_async_wait<0>();
-            __syncthreads();
+    if (tid < 64) {
+        for (int stg = 0; stg < SM120_STAGES; ++stg) {
+            sm->s_a_sf[stg][tid] = 0x7f7f7f7fu;
+            sm->s_b_sf[stg][tid] = 0x7f7f7f7fu;
         }
     }
 
-    if (!warp_active) return;
+    for (int g_idx = tile_start + static_cast<int>(blockIdx.y);
+         g_idx < num_tiles;
+         g_idx += static_cast<int>(gridDim.y)) {
+        int count = group_ws[1 + 2 * MAX_PREFILL_TILES + g_idx];
+        if (count <= 0) continue;
 
-    auto accum_row = [&](int row_m, int half_sel) {
-        if (row_m >= count) return;
-        float* dst = sub_out_f32 + static_cast<size_t>(sm->s_tok[row_m]) * hidden_dim;
+        int e = group_ws[1 + g_idx];
+        int offset = group_ws[1 + MAX_PREFILL_TILES + g_idx];
+        const int32_t* pairs = group_ws + 1 + 3 * MAX_PREFILL_TILES + offset;
+
+        const uint8_t* w2_base;
+        const uint8_t* w2_sc_base;
+        if (stage_bank_base != nullptr) {
+            int slot = 0;
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni) {
-            int col0 = block_n + n_base + ni * 8 + c_in_r * 2;
-            if (col0 < hidden_dim) atomicAdd(dst + col0, o[ni][half_sel]);
-            if (col0 + 1 < hidden_dim) atomicAdd(dst + col0 + 1, o[ni][half_sel + 1]);
+            for (int i = 0; i < 16; ++i) {
+                if (e == se_map.se[i]) slot = i;
+            }
+            const uint8_t* eb = stage_bank_base + static_cast<size_t>(slot) * PREFILL_EXP_STRIDE;
+            w2_base = eb + PREFILL_EXP_W2_OFF;
+            w2_sc_base = eb + PREFILL_EXP_W2_SC_OFF;
+        } else {
+            DsMxfp4ExpertPtrs ep = experts[e];
+            w2_base = ep.w2;
+            w2_sc_base = ep.w2_scale;
         }
-    };
-    accum_row(m0, 0);
-    accum_row(m1, 2);
+
+        if (tid < count) {
+            int packed = pairs[tid];
+            sm->s_tok[tid] = packed >> 8;
+            sm->s_slot[tid] = packed & 0xFF;
+        }
+        {
+            int active_rows = (count + 15) & ~15;
+            uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+            for (int stg = 0; stg < SM120_STAGES; ++stg) {
+                if (a_row0 >= count && a_row0 < active_rows) {
+                    *reinterpret_cast<uint4*>(&sm->s_a[stg][a_row0][a_col16]) = z4;
+                }
+                if (a_row0 + 32 >= count && a_row0 + 32 < active_rows) {
+                    *reinterpret_cast<uint4*>(&sm->s_a[stg][a_row0 + 32][a_col16]) = z4;
+                }
+            }
+            if (tid >= count && tid < active_rows) {
+                sm->s_a_sf[0][tid] = 0x7f7f7f7fu;
+                sm->s_a_sf[1][tid] = 0x7f7f7f7fu;
+            }
+        }
+        __syncthreads();
+
+        const uint8_t* w2_row_p = (gn_b < hidden_dim) ? (w2_base + static_cast<size_t>(gn_b) * k_half) : nullptr;
+        const uint8_t* w2_sc_p = (tid < 64 && gn_sf < hidden_dim) ? (w2_sc_base + static_cast<size_t>(gn_sf) * k_blocks) : nullptr;
+
+        auto issue_tile = [&](int tile, int stg) {
+            int k_off = tile << 7;
+            int kb_off = tile << 2;
+            int kh_off = tile << 6;
+            if (a_row0 < count) {
+                size_t ridx = static_cast<size_t>(sm->s_tok[a_row0]) * topk + sm->s_slot[a_row0];
+                cp_async_16(&sm->s_a[stg][a_row0][a_col16], act_fp8 + ridx * inter_dim + k_off + a_col16);
+            }
+            if (a_row0 + 32 < count) {
+                size_t ridx = static_cast<size_t>(sm->s_tok[a_row0 + 32]) * topk + sm->s_slot[a_row0 + 32];
+                cp_async_16(&sm->s_a[stg][a_row0 + 32][a_col16], act_fp8 + ridx * inter_dim + k_off + a_col16);
+            }
+            if (w2_row_p != nullptr) {
+                cp_async_16(&sm->s_b[stg][b_row][b_col16], w2_row_p + kh_off + b_col16);
+            }
+            if (tid < count) {
+                size_t ridx = static_cast<size_t>(sm->s_tok[tid]) * topk + sm->s_slot[tid];
+                cp_async_ca_4(&sm->s_a_sf[stg][tid], act_sf + ridx * k_blocks + kb_off);
+            }
+            if (w2_sc_p != nullptr) {
+                cp_async_ca_4(&sm->s_b_sf[stg][tid], w2_sc_p + kb_off);
+            }
+            cp_async_commit();
+        };
+
+        issue_tile(0, 0);
+        cp_async_wait<0>();
+        __syncthreads();
+
+        float o[4][4] = {};
+        const bool warp_active = (wm * 16 < count);
+
+        for (int t = 0; t < num_tiles_k; ++t) {
+            int stg = t & 1;
+            if (t + 1 < num_tiles_k) {
+                issue_tile(t + 1, stg ^ 1);
+            }
+            if (warp_active) {
+                uint32_t sfa = (c_in_r == 0) ? sm->s_a_sf[stg][m0]
+                             : ((c_in_r == 1) ? sm->s_a_sf[stg][m1] : 0x7f7f7f7fu);
+                uint32_t sfb[4];
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int nr = n_base + ni * 8 + r_in_w;
+                    sfb[ni] = (c_in_r == 0) ? sm->s_b_sf[stg][nr] : 0x7f7f7f7fu;
+                }
+                auto step_kb = [&](auto kb_tag) {
+                    constexpr int KB = decltype(kb_tag)::value;
+                    int ka = KB * 32;
+                    int kb = KB * 16;
+                    uint32_t a0 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + c_in_r * 4]);
+                    uint32_t a1 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + c_in_r * 4]);
+                    uint32_t a2 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m0][ka + 16 + c_in_r * 4]);
+                    uint32_t a3 = *reinterpret_cast<const uint32_t*>(&sm->s_a[stg][m1][ka + 16 + c_in_r * 4]);
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        int nr = n_base + ni * 8 + r_in_w;
+                        uint32_t b0 = unpack_4xe2m1_u32_sel(
+                            *reinterpret_cast<const uint32_t*>(&sm->s_b[stg][nr][kb + b_word_off]), b_perm_sel);
+                        uint32_t b1 = unpack_4xe2m1_u32_sel(
+                            *reinterpret_cast<const uint32_t*>(&sm->s_b[stg][nr][kb + 8 + b_word_off]), b_perm_sel);
+                        mma_m16n8k32_mxf8_mxf4_ue8m0<KB>(
+                            o[ni][0], o[ni][1], o[ni][2], o[ni][3],
+                            a0, a1, a2, a3, b0, b1, sfa, sfb[ni]);
+                    }
+                };
+                step_kb(std::integral_constant<int, 0>{});
+                step_kb(std::integral_constant<int, 1>{});
+                step_kb(std::integral_constant<int, 2>{});
+                step_kb(std::integral_constant<int, 3>{});
+            }
+            if (t + 1 < num_tiles_k) {
+                cp_async_wait<0>();
+                __syncthreads();
+            }
+        }
+
+        if (warp_active) {
+            auto accum_row = [&](int row_m, int half_sel) {
+                if (row_m >= count) return;
+                float* dst = sub_out_f32 + static_cast<size_t>(sm->s_tok[row_m]) * hidden_dim;
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    int col0 = block_n + n_base + ni * 8 + c_in_r * 2;
+                    if (col0 + 1 < hidden_dim) {
+                        asm volatile("red.global.add.noftz.v2.f32 [%0], {%1, %2};"
+                                     :: "l"(dst + col0), "f"(o[ni][half_sel]), "f"(o[ni][half_sel + 1])
+                                     : "memory");
+                    } else if (col0 < hidden_dim) {
+                        atomicAdd(dst + col0, o[ni][half_sel]);
+                    }
+                }
+            };
+            accum_row(m0, 0);
+            accum_row(m1, 2);
+        }
+        if (g_idx + static_cast<int>(gridDim.y) < num_tiles) {
+            __syncthreads();
+        }
+    }
 }
 
 static inline bool use_sm120_mxfp4_prefill() {
@@ -5888,11 +5957,13 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
             moe_indices, d_cur, group_ws + 1 + 3 * MAX_PREFILL_TILES, m, topk, n_loaded_experts);
 
         int max_tiles = min(m * topk, min(n_loaded_experts + (m * topk) / SM120_TILE_MAX, MAX_PREFILL_TILES));
+        // Persistent grid-stride cap eliminates ~75% of empty EP=4 CTA launches while supporting any num_tiles!
+        int grid_y = min(max_tiles, (m <= 512) ? 128 : 288);
         uint8_t* act_fp8 = reinterpret_cast<uint8_t*>(moe_act_f16_ws);
         uint8_t* act_sf  = act_fp8 + static_cast<size_t>(m) * topk * inter_dim;
         DsStageExperts16 empty_se;
         for (int i = 0; i < 16; ++i) empty_se.se[i] = -1;
-        dim3 g1((inter_dim + 63) / 64, max_tiles);
+        dim3 g1((inter_dim + 63) / 64, grid_y);
         moe_prefill_w13_swiglu_sm120_kernel<<<g1, 256, sizeof(Sm120W13Smem), st>>>(
             a_fp8, a_sf, experts, nullptr, empty_se, moe_weights, group_ws,
             act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
@@ -5900,7 +5971,7 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
         if (zero_sub_out != 0) {
             cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
         }
-        dim3 g2((hidden_dim + 63) / 64, max_tiles);
+        dim3 g2((hidden_dim + 63) / 64, grid_y);
         moe_prefill_w2_sm120_kernel<<<g2, 256, sizeof(Sm120W2Smem), st>>>(
             act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
             0, 0, topk, hidden_dim, inter_dim);
