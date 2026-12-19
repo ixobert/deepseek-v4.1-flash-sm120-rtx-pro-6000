@@ -213,6 +213,12 @@ int ds_bf16_to_f32(
     int n_elems,
     ds_stream_t stream);
 
+int ds_add_bf16_to_f32_inplace(
+    const uint16_t* src_bf16,
+    float* dst_f32,
+    int n_elems,
+    ds_stream_t stream);
+
 int ds_hc_post_add_moe_partials_batch_bf16(
     const uint16_t* sub_out,
     const float* moe_w2_partial_f32,

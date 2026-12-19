@@ -1892,56 +1892,9 @@ impl Gb300ModelRunner {
                         },
                         "prefill_mb_hc_post_attn_pre_ffn_norm",
                     )?;
-                    // Shared expert -> `sub_out_s` -> `sub_out_f32_s`
-                    check_cuda(
-                        // SAFETY: reads prequant aux FP8 written immediately above on `cs`.
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                layer.shared_w13.weight.as_ptr(),
-                                layer.shared_w13.scale_swizzled.as_ptr(),
-                                prefill.ffn_gate.as_ptr().cast_mut(),
-                                sm,
-                                count_i32(layer.shared_w13.n),
-                                count_i32(layer.shared_w13.k),
-                                cs_raw,
-                            )
-                        },
-                        "prefill_mb_shared_w13",
-                    )?;
-                    check_cuda(
-                        // SAFETY: live scratch on `cs`.
-                        unsafe {
-                            ffi::ds_swiglu_stacked_mxfp8_aux(
-                                prefill.ffn_gate.as_ptr(),
-                                sm,
-                                count_i32(layer.shared_w2.k),
-                                ds41::SWIGLU_LIMIT,
-                                cs_raw,
-                            )
-                        },
-                        "prefill_mb_shared_swiglu",
-                    )?;
-                    check_cuda(
-                        // SAFETY: `sub_out_s` is free after `hc_post_attn`, disjoint from other half!
-                        unsafe {
-                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
-                                layer.shared_w2.weight.as_ptr(),
-                                layer.shared_w2.scale_swizzled.as_ptr(),
-                                sub_out_s,
-                                sm,
-                                count_i32(layer.shared_w2.n),
-                                count_i32(layer.shared_w2.k),
-                                cs_raw,
-                            )
-                        },
-                        "prefill_mb_shared_w2",
-                    )?;
-                    check_cuda(
-                        // SAFETY: converts disjoint `sub_out_s` -> `sub_out_f32_s` on `cs`.
-                        unsafe { ffi::ds_bf16_to_f32(sub_out_s, sub_out_f32_s, sm * d, cs_raw) },
-                        "prefill_mb_shared_to_f32",
-                    )?;
-                    // Router gate + TopK for this half
+                    // Router gate projection on `cs` BEFORE forking shared-FFN cuBLASLt onto `aux_stream`
+                    // (keeps single-stream cuBLASLt handle sequencing while overlapping shared_w13/swiglu/w2
+                    // with routed MoE `gate_topk + quant + hist_tiles + scatter + w13/w2`!).
                     check_cuda(
                         // SAFETY: live scratch on `cs`.
                         unsafe {
@@ -1957,6 +1910,54 @@ impl Gb300ModelRunner {
                         },
                         "prefill_mb_moe_gate_proj",
                     )?;
+                    self.ev_fork_shared.record(cs)?;
+                    self.ev_fork_shared.wait_on(&self.aux_stream)?;
+                    // Shared expert on `aux_stream` -> `sub_out_s` (disjoint from routed MoE `sub_out_f32_s`!)
+                    check_cuda(
+                        // SAFETY: reads prequant aux FP8 written immediately above; `aux_stream` owns `act_fp8_aux`/`ffn_gate`.
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                layer.shared_w13.weight.as_ptr(),
+                                layer.shared_w13.scale_swizzled.as_ptr(),
+                                prefill.ffn_gate.as_ptr().cast_mut(),
+                                sm,
+                                count_i32(layer.shared_w13.n),
+                                count_i32(layer.shared_w13.k),
+                                aux,
+                            )
+                        },
+                        "prefill_mb_shared_w13",
+                    )?;
+                    check_cuda(
+                        // SAFETY: live scratch on `aux_stream`.
+                        unsafe {
+                            ffi::ds_swiglu_stacked_mxfp8_aux(
+                                prefill.ffn_gate.as_ptr(),
+                                sm,
+                                count_i32(layer.shared_w2.k),
+                                ds41::SWIGLU_LIMIT,
+                                aux,
+                            )
+                        },
+                        "prefill_mb_shared_swiglu",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `sub_out_s` is free after `hc_post_attn`, disjoint from other half & MoE!
+                        unsafe {
+                            ffi::ds_cublaslt_mxfp8_gemm_bf16_prequant_aux(
+                                layer.shared_w2.weight.as_ptr(),
+                                layer.shared_w2.scale_swizzled.as_ptr(),
+                                sub_out_s,
+                                sm,
+                                count_i32(layer.shared_w2.n),
+                                count_i32(layer.shared_w2.k),
+                                aux,
+                            )
+                        },
+                        "prefill_mb_shared_w2",
+                    )?;
+                    self.ev_join_ffn.record(&self.aux_stream)?;
+                    // Router TopK + Routed MXFP4 MoE on `cs` concurrently with shared FFN on `aux_stream`!
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -2015,7 +2016,7 @@ impl Gb300ModelRunner {
                                 prefill.moe_group_ws.as_ptr().cast_mut(),
                                 prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                                 std::ptr::null_mut(),
-                                0, // `sub_out_f32_s` already holds shared_w2 in FP32!
+                                1, // Zero `sub_out_f32_s`; shared_w2 BF16 is merged right after join!
                                 sm,
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 count_i32(layer.n_routed_experts),
@@ -2026,6 +2027,14 @@ impl Gb300ModelRunner {
                             )
                         },
                         "prefill_mb_moe_hbm",
+                    )?;
+                    self.ev_join_ffn.wait_on(cs)?;
+                    check_cuda(
+                        // SAFETY: merges disjoint `sub_out_s` (shared_w2 BF16) into `sub_out_f32_s` in exact FP32!
+                        unsafe {
+                            ffi::ds_add_bf16_to_f32_inplace(sub_out_s, sub_out_f32_s, sm * d, cs_raw)
+                        },
+                        "prefill_mb_shared_add_f32",
                     )?;
                     self.ev_mb_ffn_ready[half_idx].record(cs)?;
                     Ok(())

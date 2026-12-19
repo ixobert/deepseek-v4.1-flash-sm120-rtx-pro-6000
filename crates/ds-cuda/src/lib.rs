@@ -425,6 +425,13 @@ pub mod ffi {
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Adds BF16 elements in-place into FP32 accumulator (used to merge overlapped shared FFN into MoE FP32 output).
+        pub fn ds_add_bf16_to_f32_inplace(
+            src_bf16: *const u16,
+            dst_f32: *mut f32,
+            n_elems: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Same post/mix/reduce fusion for `[n_tokens, topk]` batched `MoE` partials.
         pub fn ds_hc_post_add_moe_partials_batch_bf16(
             sub_out: *const u16,
