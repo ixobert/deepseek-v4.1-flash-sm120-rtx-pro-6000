@@ -237,6 +237,8 @@ impl Gb300ModelRunner {
             "dspark_l0_pre_attn_norm",
         )?;
 
+        let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
+        let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
             let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
             let mega_lid = count_i32(ds41::NUM_HIDDEN_LAYERS + m_lid);
@@ -333,10 +335,10 @@ impl Gb300ModelRunner {
                         rope_ptr,
                         dsp.d_draft_pos.as_ptr(),
                         count_i32(b),
-                        count_i32(ds41::NUM_ATTENTION_HEADS),
+                        count_i32(local_heads),
                         count_i32(ds41::HEAD_DIM),
                         count_i32(ds41::QK_ROPE_HEAD_DIM),
-                        count_i32(ds41::O_GROUPS),
+                        count_i32(local_o_groups),
                         count_i32(WINDOW_RING_CAP),
                         0, // comp_kv_seq = dsp.self_kv directly!
                         count_i32(ds41::SLIDING_WINDOW + block),
@@ -400,9 +402,9 @@ impl Gb300ModelRunner {
                         layer.wo_a.scale_swizzled.as_ptr(),
                         self.scratch.o_lora.as_ptr().cast_mut(),
                         count_i32(b),
-                        count_i32(ds41::O_GROUPS),
+                        count_i32(local_o_groups),
                         count_i32(ds41::O_LORA_RANK),
-                        count_i32(ds41::NUM_ATTENTION_HEADS * ds41::HEAD_DIM / ds41::O_GROUPS),
+                        count_i32(local_heads * ds41::HEAD_DIM / local_o_groups),
                         s,
                     )
                 },
@@ -426,6 +428,22 @@ impl Gb300ModelRunner {
                 },
                 "dspark_wo_b",
             )?;
+            if self.tp.world_size > 1 {
+                check_cuda(
+                    // SAFETY: TP=4 sharded DSpark attention AllReduce (`[b, HIDDEN_SIZE]` BF16).
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16(
+                            count_i32(self.tp.rank),
+                            self.scratch.sub_out.as_ptr(),
+                            std::ptr::null(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "dspark_tp_allreduce_attn",
+                )?;
+            }
             self.ev_join_attn.wait_on(stream)?;
 
             // Fused hc_post_attn + hc_pre_ffn_norm (+ write moe_f16 + act_fp8_aux for shared_w13_aux!)
@@ -483,7 +501,7 @@ impl Gb300ModelRunner {
                     ffi::ds_swiglu_stacked_mxfp8_aux(
                         self.scratch.ffn_gate.as_ptr(),
                         count_i32(b),
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(layer.shared_w2.k),
                         ds41::SWIGLU_LIMIT,
                         self.aux_stream.raw(),
                     )
@@ -652,41 +670,56 @@ impl Gb300ModelRunner {
                 },
                 "dspark_moe_forward",
             )?;
+            self.ev_join_ffn.wait_on(stream)?;
             if self.tp.world_size > 1 {
                 if b <= 32 {
                     check_cuda(
-                        // SAFETY: fuses zero-atomic EP-owned DSpark partials into Two-Shot FP32 P2P AllReduce!
+                        // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + EP-owned DSpark partials
+                        // into ONE BF16 P2P AllReduce (2x less PCIe traffic & 3x fewer barriers at B=5!).
                         unsafe {
-                            ffi::ds_p2p_allreduce_f32_moe_partials(
+                            ffi::ds_p2p_allreduce_bf16_moe_partials(
                                 count_i32(self.tp.rank),
+                                self.scratch.sub_out.as_ptr(),
                                 self.scratch.moe_w2_partial_f32.as_ptr(),
                                 self.scratch.moe_indices.as_ptr(),
-                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
                                 count_i32(b),
                                 d,
                                 count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                                 s,
                             )
                         },
-                        "dspark_ep_allreduce_f32_partials",
+                        "dspark_tp_allreduce_ffn_moe_partials",
                     )?;
                 } else {
                     check_cuda(
-                        // SAFETY: reduces `[b, HIDDEN_SIZE]` FP32 EP routed outputs across all TP ranks in place.
+                        // SAFETY: combines local `shared_w2` (`sub_out`) + local EP routed MoE (`sub_out_f32`).
                         unsafe {
-                            ffi::ds_p2p_allreduce_f32(
-                                count_i32(self.tp.rank),
+                            ffi::ds_add_f32_to_bf16_inplace(
+                                self.scratch.sub_out.as_ptr().cast_mut(),
                                 self.scratch.sub_out_f32.as_ptr(),
-                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
                                 count_i32(b * ds41::HIDDEN_SIZE),
                                 s,
                             )
                         },
-                        "dspark_ep_allreduce_f32",
+                        "dspark_tp_combine_shared_and_moe",
+                    )?;
+                    check_cuda(
+                        // SAFETY: reduces `[b, HIDDEN_SIZE]` BF16 FFN outputs across all TP ranks in place.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                count_i32(self.tp.rank),
+                                self.scratch.sub_out.as_ptr(),
+                                std::ptr::null(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                count_i32(b * ds41::HIDDEN_SIZE),
+                                s,
+                            )
+                        },
+                        "dspark_tp_allreduce_ffn",
                     )?;
                 }
             }
-            self.ev_join_ffn.wait_on(stream)?;
 
             let is_last = m_lid + 1 == dsp.layers.len();
             let norm_w = if is_last {
@@ -695,14 +728,16 @@ impl Gb300ModelRunner {
                 dsp.layers[m_lid + 1].attn_norm.as_ptr()
             };
             let out_extra = if is_last { 0 } else { 2 };
-            let (hc_f32_ptr, hc_add_mode, hc_topk_p) = if self.tp.world_size > 1 || b > 32 {
-                (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
-            } else {
+            let (hc_f32_ptr, hc_add_mode, hc_topk_p) = if self.tp.world_size > 1 {
+                (std::ptr::null_mut(), 0, 0)
+            } else if b <= 32 {
                 (
                     self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                     2,
                     count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                 )
+            } else {
+                (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
             };
             check_cuda(
                 // SAFETY: `ds_hc_post_pre_rmsnorm_5120_bf16` runs on the step stream over buffers whose

@@ -2187,11 +2187,10 @@ pub const DSPARK_BATCH_MAX_STREAMS: usize = 16;
 /// Maximum total stashed draft logit rows across one batched DSpark step (`5 * 5 = 25`).
 pub const DSPARK_BATCH_MAX_DRAFT_LOGITS: usize = 25;
 
-/// Default runtime cap on batched DSpark streams (`B = 2..=10`). Empirically on 4x RTX PRO 6000
-/// (`c16_6k`), plain `B = 11..16` on the fused `B <= 16` megakernel (`613.6` agg / `52.6` stream)
-/// beats `k = 1` DSpark (`607.2` / `48.4`, which pays 3 sequential draft chunks = 7.3 ms).
-/// Override with `DS_DSPARK_BATCH_MAX_STREAMS=16` to opt into `k = 1` for `B = 11..16`.
-pub const DEFAULT_DSPARK_BATCH_MAX_STREAMS: usize = 10;
+/// Default runtime cap on batched DSpark streams (`B = 2..=16`). With the lifted `B <= 32`
+/// megakernel, step-major `nb*ks` DSpark LM head compaction, batched Markov/rejection sampling,
+/// and TP=4 sharded DSpark MTP layers, `k = 1` batched DSpark beats plain decode all the way to C=16!
+pub const DEFAULT_DSPARK_BATCH_MAX_STREAMS: usize = 16;
 
 /// Runtime cap on batched DSpark streams (`DS_DSPARK_BATCH_MAX_STREAMS`, default `10`,
 /// clamped to `1..=DSPARK_BATCH_MAX_STREAMS`) for lossless A/B benchmarking.
@@ -2223,8 +2222,8 @@ pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize>
     if max_batch >= 32 {
         match nb {
             2 => Some(5),
-            3 => Some(4),
-            4 => Some(3),
+            3 => Some(5),
+            4 => Some(5),
             5 => Some(5),
             6 => Some(4),
             7..=8 => Some(3),
@@ -3270,20 +3269,22 @@ impl DsparkState {
                 )?,
                 wkv: load_fp8_hbm(store, &format!("{p}.attn.wkv"), stream)?,
                 q_norm: load_u16_hbm(store, &format!("{p}.attn.q_norm.weight"), stream)?,
-                wq_b: load_fp8_hbm(store, &format!("{p}.attn.wq_b"), stream)?,
+                wq_b: load_fp8_hbm_row_shard(store, &format!("{p}.attn.wq_b"), tp.rank, tp.world_size, stream)?,
                 kv_norm: load_u16_hbm(store, &format!("{p}.attn.kv_norm.weight"), stream)?,
-                attn_sink: load_f32_hbm(store, &format!("{p}.attn.attn_sink"), stream)?,
-                wo_a: load_fp8_hbm(store, &format!("{p}.attn.wo_a"), stream)?,
-                wo_b: load_fp8_hbm(store, &format!("{p}.attn.wo_b"), stream)?,
+                attn_sink: load_f32_hbm_shard(store, &format!("{p}.attn.attn_sink"), tp.rank, tp.world_size, stream)?,
+                wo_a: load_fp8_hbm_row_shard(store, &format!("{p}.attn.wo_a"), tp.rank, tp.world_size, stream)?,
+                wo_b: load_fp8_hbm_col_shard(store, &format!("{p}.attn.wo_b"), tp.rank, tp.world_size, stream)?,
                 gate_weight: load_u16_hbm(store, &format!("{p}.ffn.gate.weight"), stream)?,
                 gate_bias: load_f32_hbm(store, &format!("{p}.ffn.gate.bias"), stream)?,
-                shared_w13: load_stacked_fp8_w13_hbm(
+                shared_w13: load_stacked_fp8_w13_hbm_row_shard(
                     store,
                     &format!("{p}.ffn.shared_experts.w1"),
                     &format!("{p}.ffn.shared_experts.w3"),
+                    tp.rank,
+                    tp.world_size,
                     stream,
                 )?,
-                shared_w2: load_fp8_hbm(store, &format!("{p}.ffn.shared_experts.w2"), stream)?,
+                shared_w2: load_fp8_hbm_col_shard(store, &format!("{p}.ffn.shared_experts.w2"), tp.rank, tp.world_size, stream)?,
                 hbm_expert_slab: hbm_slab,
                 uva_expert_slab: uva_slab,
                 expert_ptr_table,
