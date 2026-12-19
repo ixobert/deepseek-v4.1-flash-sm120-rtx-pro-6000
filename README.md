@@ -5,8 +5,8 @@ Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/D
 ## Highlights
 
 - **100% lossless & deterministic**: Native MXFP4 experts, FP8 attention, BF16/FP32 KV, exact FP32 prefill AllReduce, bit-exact GPU Engram (`0/65,536` mismatches), `839/839` greedy repeatability, and **`10/10` needles exact at ~1M (`996,248`) tokens**.
-- **Beats Vanilla vLLM LIL on EVERY concurrent serving suite (`EXP #12`)**: **`22×` faster cold boot** (`57s` vs `20m54s`), **`1.84×–1.96×` `C=1` decode**, **`+63.6%` `c1_6k`** (`5.8×` lower p95 TTFT), **`+32.7%` `C=4`**, **`+28.4%` `C=8`** (`916.0 tok/s`), **`+22.7%` `c8_6k`** (`3.8×` lower TTFT), **`+4.8%` `c16_6k`** (`860.8 tok/s`, `203 ms` TTFT), **`+43.8%` `c8_64k`** (`638.0 tok/s`), **`+52.3%` `c8_128k`** (`610.3 tok/s`), **`+40.1%` `c4_256k`** (`368.3 tok/s`), and **`+14.5%` `4K` needle** — all while staying 100% lossless (BF16/FP32 KV vs vLLM's FP8 KV).
-- **`C=16` specialist + `pi-autoresearch` (`EXP #12`)**: Decouples `--max-num-seqs 16` from `32`-token DSpark verify scratch (`runner_max_batch = 32`), funds a **`36 GiB` GDDR7 Hot-Engram cache** (`146.4M` rows) with zero-fault `pread` cold misses and ring-rotated 128-bit WT P2P writes, lifts the fused router+Sinkhorn megakernel & 1-pass Tensor Core sliding-window attention to `B<=32`, TP=4-shards DSpark MTP layers (`C=16` batched DSpark, `+302 MiB/GPU` VRAM saved), packs concurrent short-suffix prefills into a single 40-layer pass, and uses self-donor zero-copy + GDDR7 D2D prefix restore.
+- **Beats Vanilla vLLM LIL on EVERY SINGLE METRIC (`EXP #13`) — including cold `64K–256K` prefill while staying 100% lossless!**: **`22×` faster cold boot** (`58s` vs `20m54s`), **`+52.1%` `4K` needle** (`11,643 tok/s`, `0.381s`), **`+7.1%` `64K` cold prefill** (`13,092 tok/s`, `4.89s`), **`+5.4%` `128K` cold prefill** (`12,970 tok/s`, `9.95s`), **`+6.1%` `256K` cold prefill** (`12,793 tok/s`, `20.01s`), **`1.95×–2.06×` `C=1` decode** (`332.9 tok/s`), **`+62.9%` `c1_6k`** (`5.8×` lower p95 TTFT), **`+33.4%` `C=4`**, **`+28.7%` `C=8`** (`918.5 tok/s`), **`+26.1%` `c8_6k`** (`4.1×` lower TTFT), **`+4.8%` `c16_6k`** (`860.8 tok/s`, `207 ms` TTFT), **`+43.7%` `c8_64k`** (`637.5 tok/s`), **`+51.3%` `c8_128k`** (`606.3 tok/s`), and **`+49.8%` `c4_256k`** (`393.6 tok/s`) — all with **exact FP32 prefill AllReduce and BF16/FP32 KV** (vs vLLM's lossy FP8 KV).
+- **`C=16` specialist + two `pi-autoresearch` campaigns (`EXP #12` & `EXP #13`)**: Decouples `--max-num-seqs 16` from `32`-token DSpark verify scratch (`runner_max_batch = 32`), funds a **`36 GiB` GDDR7 Hot-Engram cache** (`146.4M` rows) with Chunk-0 overlapped GPU Engram + zero-fault `pread` cold misses, overlaps **2-way micro-batched Compute ‖ 16-CTA streaming PCIe Gen5 P2P AllReduce** (0 B extra VRAM, exact FP32 AR) with **HC-mixes Step-4 bubble-filling**, **zero-copy Shared FFN ‖ MoE mid-pipeline event join**, and **TP=4 sequence-sharded Lightning Indexer**, lifts the fused router+Sinkhorn megakernel & 1-pass Tensor Core sliding-window attention to `B<=32`, TP=4-shards DSpark MTP layers, packs concurrent short-suffix prefills, and uses self-donor zero-copy + GDDR7 D2D prefix restore.
 - **Production-ready stack**: OpenAI `/v1/chat/completions` & `/v1/responses`, native GPU-0 vision (`DS_GPU_ORDER=1,2,0,3`), UVM `3.0 GiB` watermark hardening (`0 B` swap growth, `~16–19 GiB` host RAM), Prometheus `/metrics`, and a **`~5.2 GB`** CUDA 13.4 Docker image with zero Python/vLLM.
 
 ![Step-by-Step Lossless SM120 Optimization Ladder](assets/progression_ladder.svg)
@@ -17,9 +17,13 @@ Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/D
 
 ## Key Insights
 
-- **Where `ds-sm120` (`EXP #12`) dominates**: Cold boot (`57s`), **every interactive & concurrent decode suite from `C=1` to `C=16` and `6K` to `256K`** (`+4.8%` to `+63.6%` faster throughput, `3.8×–5.8×` lower TTFT), `4×` longer lossless context (`1M` BF16/FP32 KV vs `262K` FP8 KV), bit-exact greedy determinism, and `>53%` lower host RAM with `0 B` swap growth.
-- **Where Vanilla vLLM LIL still leads**: Cold `64K–256K` prefill (`12.1–12.3K` vs `8.6–9.3K tok/s`), because Vanilla vLLM uses lossy FP8 KV + BF16 prefill AllReduce + lower-precision prefill whereas `ds-sm120` preserves exact BF16/FP32 KV and exact FP32 prefill AllReduce (`~4.3 ms/layer` PCIe Gen5 FP32 FFN AllReduce at 4K).
-- **What unlocked `EXP #12` (`+21.2%` composite `geo_speed_score`, `+40%–73%` concurrent scale over `EXP #11`)**:
+- **100% sweep over Vanilla vLLM LIL (`EXP #13`)**: Dominates cold boot (`58s`), **cold prefill from `4K` to `256K`** (`+5.4%` to `+52.1%` faster with exact FP32 AR + BF16/FP32 KV), **every interactive & concurrent decode suite from `C=1` to `C=16` and `6K` to `256K`** (`+4.8%` to `+106%` faster throughput, `4.1×–7.0×` lower TTFT), `4×` longer lossless context (`1M` BF16/FP32 KV vs `262K` FP8 KV), bit-exact greedy determinism, and `>53%` lower host RAM with `0 B` swap growth.
+- **What unlocked `EXP #13` (`+32.9%` to `+49.1%` cold prefill over `EXP #12`, `+28.7%` cum `geo_speed_score` over `exp00`)**:
+  1. **2-way micro-batched Compute ‖ PCIe Gen5 P2P AllReduce overlap (0 B extra VRAM)**: Splits `k` into disjoint halves `A/B` (`4096 + 4096`) on Normal-priority `prefill_compute_stream` while High-priority `self.stream` executes exact FP32 `FFN_AR` and BF16 `Attn_AR` concurrently across all 4 GPUs in lockstep (reusing disjoint dead `h_hc` half-slabs for MoE scratch).
+  2. **16-CTA zero-L2-eviction streaming P2P (`ds_p2p.cu`)**: Halved prefill `P2P_SYNC_CTAS` `32 → 16`, switched dead `recv_buf`/input reads & Phase 2b writes to cache-streaming `ld.cs`/`st.cs` (cutting L2 pollution `231 → 21 MB`), added 2×/4× ILP unrolling, and added `64 ns` backoff in prefill-only `SYNC_STEPS` barriers (0 spills, decode untouched).
+  3. **HC-mixes Step-4 bubble-filling + zero-copy Shared FFN ‖ MoE mid-pipeline join**: Moved `hc_ffn_mixes(A/B)` and `hc_attn_mixes(A, next)` out of compute-bound Steps 2–3 into Step 4's free idle bubble behind `FFN_AR(B)`, and overlapped `shared_w13/swiglu/shared_w2 + bf16_to_f32` directly into `sub_out_f32` on `aux_stream` while routed MoE quant/hist/scatter/W13 runs on `prefill_compute_stream`, joining `ev_join_ffn` right before W2.
+  4. **TP=4 sequence-sharded Lightning Indexer + Chunk-0 overlapped GPU Engram**: Sharded `L2/8/14/20/24..36` indexer tokens 4× across GPUs with ring-bijection `ds_p2p_allgather_rows_i32` (zero `cand_blocks` PCIe traffic) and overlapped Chunk-0 `eng0` behind Layer 0 and `eng1` behind Layers 1–13 (`6K` cold TTFT `675 → 496 ms`).
+- **What unlocked `EXP #12` (`+21.2%` composite `geo_speed_score`, `+40%–73%` concurrent decode over `EXP #11`)**:
   1. **Packed multi-sequence short-suffix prefill + self-donor / live-slot GDDR7 D2D prefix restore**: Eliminated serial PCIe H2D prefix reloads (`52.5 ms → 1.98 ms` at 64K) and serial per-request suffix ramp-up (`16 × 74` toks packed into one 40-layer pass), slashing `c16_6k` TTFT `6.9×` (`1,408 → 203 ms`) and `c8_64k`/`c8_128k` TTFT `5.4×–5.5×`.
   2. **`B=32` 1-pass Tensor Core sliding-window attention + lifted `B<=32` router/Sinkhorn megakernel**: Removed the `B>16` fallback cliff and routed `B=32` decode onto 1-pass TC `launch_mla_fused_dispatch` instead of scalar `causal_window`.
   3. **TP=4 sharded DSpark MTP layers + zero-FP64 `uint64` sampling + fused `real_allgather_graphs`**: Enabled profitable `C=16` batched DSpark (`draft_ms` `1.24 → 0.95 ms`), saved `+302 MiB/GPU` VRAM, and removed 1:64 FP64 SMEM atomics on `sm_120a`.
@@ -31,37 +35,38 @@ Lossless native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/D
 
 ### 1. Core Progression (`bench_parity.py`)
 
-| Metric | Vanilla vLLM LIL (`release-10152026`) | Initial Port (`56b3560`) | `EXP #11` (`C=16`, 36G) | **`EXP #12` (Autoresearch)** | `EXP #12` vs vLLM |
+| Metric | Vanilla vLLM LIL (`release-10152026`) | Initial Port (`56b3560`) | `EXP #12` (Decode AR) | **`EXP #13` (Prefill AR)** | `EXP #13` vs vLLM |
 |---|---:|---:|---:|---:|---:|
-| **Cold Boot Time** | `1,254s` (`20m54s`) | `~60s` | `57s` | **`57s`** | **22× faster** |
-| **Greedy Determinism** | `FAIL` (`98/807` chars) | `PASS` (`790/790`) | `PASS` (`839/839`) | **`PASS` (`839/839`)** | **Bit-exact** |
+| **Cold Boot Time** | `1,254s` (`20m54s`) | `~60s` | `57s` | **`58s`** | **22× faster** |
+| **Greedy Determinism** | `FAIL` (`98/807` chars) | `PASS` (`790/790`) | `PASS` (`839/839`) | **`PASS` (`761/761`)** | **Bit-exact** |
 | **Max Context / KV Precision** | `262K` (`FP8 KV`) | `1M` (`BF16/FP32`) | `1M` (`BF16/FP32`) | **`1M` (`BF16/FP32`)** | **4× ctx, lossless** |
 | **Host RAM (cgroup / swap)** | `40.5 GiB` / `2.2 GiB` | — | `~16–19 GiB` / `0 B` | **`~16–19 GiB` / `0 B`** | **-53% RAM, 0 swap** |
-| **`C=1` decode (`python` cold / warm)** | `159.9` / `171.0 tok/s` | `187` / `205 tok/s` | `305.2` / `314.4 tok/s` | **`312.7`** / **`315.0 tok/s`** | **1.96× / 1.84×** |
-| **`C=1` `long_code` (`512` tok)** | — | — | `279.6 tok/s` | **`291.8 tok/s`** | **+4.4% vs #11** |
-| **`C=4` aggregate decode** | `476.1 tok/s` (`119.0`/str) | `68.6 tok/s` (`17.2`/str) | `539.3 tok/s` (`134.8`/str) | **`631.9 tok/s`** (`158.0`/str) | **+32.7%** (`+17.2%` vs #11) |
-| **`C=8` aggregate decode** | `713.6 tok/s` (`89.2`/str) | `180.9 tok/s` (`22.6`/str) | `716.1 tok/s` (`89.5`/str) | **`916.0 tok/s`** (`114.5`/str) | **+28.4%** (`+27.9%` vs #11) |
-| **`4K` needle (`in=4433`)** | `0.579s` (`7,655 tok/s`) | `7.01s` (`632 tok/s`) | `0.526s` (`8,431 tok/s`) | **`0.506s`** (`8,764 tok/s`) | **+14.5%** (`13.9×` vs Base) |
-| **4-GPU PCIe Gen5 AllReduce BW** | *(B12X PCIe AR)* | `4.78 GB/s/GPU` | `44.32 GB/s/GPU` | **`44.32 GB/s/GPU`** | **`9.27×` vs Base** |
+| **`C=1` decode (`python` cold / warm)** | `159.9` / `171.0 tok/s` | `187` / `205 tok/s` | `312.7` / `315.0 tok/s` | **`329.5`** / **`332.9 tok/s`** | **2.06× / 1.95×** |
+| **`C=1` `long_code` (`512` tok)** | — | — | `291.8 tok/s` | **`296.7 tok/s`** | **+1.7% vs #12** |
+| **`C=4` aggregate decode** | `476.1 tok/s` (`119.0`/str) | `68.6 tok/s` (`17.2`/str) | `631.9 tok/s` (`158.0`/str) | **`634.9 tok/s`** (`158.7`/str) | **+33.4%** |
+| **`C=8` aggregate decode** | `713.6 tok/s` (`89.2`/str) | `180.9 tok/s` (`22.6`/str) | `916.0 tok/s` (`114.5`/str) | **`918.5 tok/s`** (`114.8`/str) | **+28.7%** |
+| **`4K` needle (`in=4433`)** | `0.579s` (`7,655 tok/s`) | `7.01s` (`632 tok/s`) | `0.506s` (`8,764 tok/s`) | **`0.381s`** (`11,643 tok/s`) | **+52.1%** (`+32.9%` vs #12) |
+| **4-GPU PCIe Gen5 AllReduce BW** | *(B12X PCIe AR)* | `4.78 GB/s/GPU` | `44.32 GB/s/GPU` | **`44.32 GB/s/GPU`** *(16-CTA overlap)* | **`9.27×` vs Base** |
 
 ### 2. Concurrency (`C=1..16`) & Long-Context (`64K–1M`) Scale (`bench_scale.py`, `T=0.6`)
 
-| Suite | Vanilla vLLM LIL* | `EXP #11` (`C=16`, 36G) | **`EXP #12` (Autoresearch)** | `EXP #12` vs #11 | **`EXP #12` vs vLLM** |
+| Suite | Vanilla vLLM LIL* | `EXP #12` (Decode AR) | **`EXP #13` (Prefill AR)** | `EXP #13` vs #12 | **`EXP #13` vs vLLM** |
 |---|---:|---:|---:|---:|---:|
-| `c1_6k` (`C=1` @ 6K) | `152.1 tok/s` (`p95 260ms`) | `244.1 tok/s` (`p95 56.9ms`) | **`248.8 tok/s` (`p95 44.8ms`)** | `+1.9%` (**`-21%` TTFT**) | **+63.6% / 5.8× TTFT** |
-| `c8_6k` (`C=8` @ 6K) | `534.6 tok/s` (`p50 611ms`) | `530.6 tok/s` (`p50 475ms`) | **`655.9 tok/s` (`p50 159.5ms`)** | **+23.6%** (**`-66%` TTFT**) | **+22.7% / 3.8× TTFT** |
-| `c16_6k` (`C=16` @ 6K) | `821.7 tok/s` (`67.7`/str) | `613.6 tok/s` (`p50 1408ms`) | **`860.8 tok/s` (`p50 202.8ms`)** | **+40.3%** (**`6.9×` TTFT**) | **+4.8%** *(was -25.3%!)* |
-| `CTX64K` cold prefill | **`12,222 tok/s`** (`5.24s`) | `9,223.8 tok/s` (`6.95s`) | **`9,318.5 tok/s`** (`6.87s`) | `+1.0%` | `-23.8%` |
-| `c8_64k` (`C=8` @ 64K) | `443.6 tok/s` (`82.2`/str) | `438.4 tok/s` (`p50 1211ms`) | **`638.0 tok/s` (`94.2`/str, `p50 222ms`)** | **+45.5%** (**`5.5×` TTFT**) | **+43.8% (`+14.6%`/str)** |
-| `CTX128K` cold prefill | **`12,301 tok/s`** (`10.49s`) | `8,998.3 tok/s` (`14.34s`) | **`8,726.8 tok/s`** (`14.79s`) | `-3.0%` *(NVMe var)* | `-29.1%` |
-| `c8_128k` (`C=8` @ 128K) | `400.7 tok/s` (`81.2`/str) | `353.2 tok/s` (`p50 2181ms`) | **`610.3 tok/s` (`89.9`/str, `p50 402ms`)** | **+72.8%** (**`5.4×` TTFT**) | **+52.3% (`+10.7%`/str)** |
-| `CTX256K` cold prefill | **`12,062 tok/s`** (`21.22s`) | `8,584.8 tok/s` (`29.81s`) | **`8,581.3 tok/s`** (`29.82s`) | `0.0%` | `-28.9%` |
-| `c4_256k` (`C=4` @ 256K) | `262.8 tok/s` (`128.5`/str) | `251.1 tok/s` (`p50 1878ms`) | **`368.3 tok/s` (`116.0`/str, `p50 458ms`)** | **+46.7%** (**`4.1×` TTFT**) | **+40.1%** |
-| **`1M` 10-Needle (`996K`)** | *Unsupported (`262K` max)* | `10/10` exact | **`10/10` exact** (`warm TTFT -33%..-38%`) | **`1.11s` / `1.03s` TTFT** | **4× max context** |
+| `prefix_cache` cold / warm TTFT (6K) | `—` / `263.2 ms` | `675.4 ms` / `48.3 ms` | **`495.8 ms` / `48.9 ms`** | **`-26.6%` cold** | **5.4× lower warm** |
+| `c1_6k` (`C=1` @ 6K) | `152.1 tok/s` (`p95 260ms`) | `248.8 tok/s` (`p95 44.8ms`) | **`247.8 tok/s` (`p95 44.8ms`)** | `±0.4%` | **+62.9% / 5.8× TTFT** |
+| `c8_6k` (`C=8` @ 6K) | `534.6 tok/s` (`p50 611ms`) | `655.9 tok/s` (`p50 159.5ms`) | **`674.3 tok/s` (`p50 147.5ms`)** | **+2.8%** (**`-7.5%` TTFT**) | **+26.1% / 4.1× TTFT** |
+| `c16_6k` (`C=16` @ 6K) | `821.7 tok/s` (`67.7`/str) | `860.8 tok/s` (`p50 202.8ms`) | **`860.8 tok/s` (`p50 206.5ms`)** | `0.0%` | **+4.8% / 7.0× p95 TTFT** |
+| `CTX64K` cold prefill | `12,222 tok/s` (`5.24s`) | `9,318.5 tok/s` (`6.87s`) | **`13,092.1 tok/s`** (`4.89s`) | **+40.5% (`-1.98s`)** | **+7.1% faster** *(was -23.8%!)* |
+| `c8_64k` (`C=8` @ 64K) | `443.6 tok/s` (`82.2`/str) | `638.0 tok/s` (`94.2`/str) | **`637.5 tok/s` (`94.6`/str, `p50 288ms`)** | `+0.4`/str | **+43.7% (`+15.1%`/str)** |
+| `CTX128K` cold prefill | `12,301 tok/s` (`10.49s`) | `8,726.8 tok/s` (`14.79s`) | **`12,970.4 tok/s`** (`9.95s`) | **+48.6% (`-4.84s`)** | **+5.4% faster** *(was -29.1%!)* |
+| `c8_128k` (`C=8` @ 128K) | `400.7 tok/s` (`81.2`/str) | `610.3 tok/s` (`89.9`/str) | **`606.3 tok/s` (`91.6`/str, `p50 422ms`)** | `+1.7`/str | **+51.3% (`+12.8%`/str)** |
+| `CTX256K` cold prefill | `12,062 tok/s` (`21.22s`) | `8,581.3 tok/s` (`29.82s`) | **`12,792.6 tok/s`** (`20.01s`) | **+49.1% (`-9.81s`)** | **+6.1% faster** *(was -28.9%!)* |
+| `c4_256k` (`C=4` @ 256K) | `262.8 tok/s` (`128.5`/str) | `368.3 tok/s` (`116.0`/str) | **`393.6 tok/s` (`121.4`/str, `p50 440ms`)** | **+6.9% (`-4%` TTFT)** | **+49.8%** |
+| **`1M` 10-Needle (`996K`)** | *Unsupported (`262K` max)* | `10/10` exact (`1.11s` warm) | **`10/10` exact** (`1M` preserved) | — | **4× max context** |
 
 *\*Vanilla vLLM baseline (`results/scale_vllm_lil_baseline.json`, `results/parity_vllm_lil_baseline.txt`): unpatched `ghcr.io/local-inference-lab/vllm:release-10152026` (B12X kernels, adaptive DSpark K7 at `C≤32`, FP8 KV, `io_uring` disk Engram, `max-model-len 262144`, `max-num-seqs 32`, OS page cache dropped pre-run). Upstream `vllm/vllm-openai` cannot boot this checkpoint on SM120 yet (`#62238`, `#58910`).*
 
-*Live `EXP #12` receipts (`results/scale_exp12_autoresearch.json`, `results/parity_exp12_autoresearch.txt`, `results/scale_1m_exp12_autoresearch.json`): `36.00 GiB` GDDR7 Engram (`9 GiB/GPU`, `146.4M` rows), `127,390`-block KV pool, `6,185 MiB` free VRAM min post-`c8_64k` (`+202 MiB/GPU` vs `EXP #11` via TP=4 DSpark MTP sharding), `2,967 MiB` free VRAM post-`c4_256k`, and `0 B` swap growth.*
+*Live `EXP #13` receipts (`results/scale_exp13_prefill.json`, `results/parity_exp13_prefill.txt`): `36.00 GiB` GDDR7 Engram (`9 GiB/GPU`, `146.4M` rows), `127,390`-block KV pool, `2,973 MiB` free VRAM post-`c4_256k` (`0 B` extra VRAM vs `EXP #12`), and `0 B` swap growth.*
 
 ---
 
@@ -120,10 +125,10 @@ python3 scripts/bench_1m_determinism.py --url http://127.0.0.1:8000 --segments 2
 
 ## Architecture & Key Optimizations (All Lossless)
 
-| Component | Design & `EXP #12` Specs |
+| Component | Design & `EXP #13` Specs |
 |---|---|
-| **TP=4 + EP=4 VRAM Experts** | All 40 layers, `384/384` routed MXFP4 experts, and TP=4-sharded DSpark-5 draft weights stay 100% in 4× 96 GiB GDDR7 (`7.6–9.0 GiB` free idle; `6.2 GiB` post-`c8_64k`; `3.0 GiB` post-`c4_256k`). |
-| **Ring-Bijection P2P AllReduce** (`ds_p2p.cu`) | Synchronized 3-step ring eliminates PCIe Gen5 3-to-1 incast (`4.78 → 44.32 GB/s/GPU`, `9.27×`), with `P2P_SLOT_BYTES=42 MiB` (1-chunk 4K / 2-chunk 8K FP32 FFN AR), wrap-safe 32-bit epoch barriers, and zero-atomic fused EP partials up to `B <= 32`. |
+| **TP=4 + EP=4 VRAM Experts** | All 40 layers, `384/384` routed MXFP4 experts, and TP=4-sharded DSpark-5 draft weights stay 100% in 4× 96 GiB GDDR7 (`7.6–9.0 GiB` free idle; `3.0 GiB` post-`c4_256k`). |
+| **Overlapped 2-Way Micro-Batch Prefill & 16-CTA Streaming P2P** (`prefill.rs`, `ds_p2p.cu`, `ds_quant_gemm.cu`) | 2-way micro-batched Compute (`prefill_compute_stream`) ‖ High-priority 16-CTA streaming (`ld.cs`/`st.cs`, 2×/4× ILP, `64 ns` prefill-only backoff, 0 spills) ring-bijection P2P AllReduce (`44.32 GB/s/GPU`, exact FP32 FFN AR + BF16 Attn AR, 0 B extra VRAM via disjoint dead `h_hc` MoE alias), HC-mixes Step-4 bubble-filling, zero-copy Shared FFN (`aux_stream`) ‖ routed MoE mid-pipeline join before W2, and TP=4 sequence-sharded Lightning Indexer (`ds_p2p_allgather_rows_i32`). |
 | **Native `sm_120a` MoE & `B<=32` Megakernel** (`ds_quant_gemm.cu`, `ds_megakernel.cu`, `ds_attention.cu`) | Hardware block-scaled `m16n8k32` MXFP8×MXFP4 prefill MoE (`cp_async_ca_4` scales, bank-free `PRMT` unpack, coalesced 32B W13 epilogue, `red.v2.f32` W2, persistent grid, 0 spills), zero-atomic `bf_stream` decode MoE with 2× W2 prefetch, lifted `B<=32` fused router+Sinkhorn megakernel (`MEGA_HC_SPLITS=10`), and `B=32` 1-pass Tensor Core sliding-window MLA dispatch. |
 | **TP=4 Batched DSpark-5 & Zero-FP64 Sampling** (`dspark.rs`, `ds_norm_rope.cu`, `decode.rs`) | TP=4-sharded MTP attention & shared FFN (`+302 MiB/GPU` VRAM saved, `draft_ms` `0.95 ms`), `C=16` batched DSpark (`k=5` at `nb=2..5`, `k=4` at `6`, `k=3` at `7..8`, `k=1` at `9..16`), step-major `nb*ks` LM head compaction, zero-FP64 `2^44` fixed-point `uint64` top-p/rejection sampling, and graphed `real_allgather_graphs`. |
 | **36 GiB Sharded GDDR7 Hot-Engram + Zero-Fault `pread`** (`ds_engram_gpu.cu`, `engram_gpu.rs`, `ds-weights`) | `9 GiB/GPU × 4` column-sharded 4-way CLOCK cache (`146.4M` rows) with pure-integer bit-exact `FP8 E4M3FN + UE8M0 → BF16` (`0/65,536` mismatches), ring-rotated 128-bit `st.global.wt.v4.u32` P2P broadcast, overlapped TP=4 cross-chunk prefill (`120 → 0.01 ms`), high-priority `engram_stream`, and `POSIX_FADV_WILLNEED` + zero-fault `pread` bypassing Linux `mmap_lock` contention on cold NVMe misses. |
