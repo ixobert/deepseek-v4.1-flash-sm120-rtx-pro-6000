@@ -588,8 +588,8 @@ __global__ void moe_gate_topk_and_group_384_6_kernel(
     __syncthreads();
 
     int32_t* u_exp = group_ws + 1;
-    int32_t* u_cnt = group_ws + 1 + 128;
-    int32_t* u_pairs = group_ws + 1 + 256;
+    int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+    int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
 
     if (fast_384) {
         for (int e = threadIdx.x; e < 384; e += blockDim.x) {
@@ -857,8 +857,8 @@ __global__ void moe_gate_topk_and_group_kernel(
     __syncthreads();
 
     int32_t* u_exp = group_ws + 1;
-    int32_t* u_cnt = group_ws + 1 + 64;
-    int32_t* u_pairs = group_ws + 1 + 128;
+    int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+    int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
     for (int g = threadIdx.x; g < num_u; g += blockDim.x) {
         int src = s_order[g];
         u_exp[g] = s_exp[src];

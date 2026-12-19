@@ -100,7 +100,7 @@ __device__ __forceinline__ void cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 }
 
-static constexpr int MAX_MOE_GROUPS = 128;
+static constexpr int MAX_MOE_GROUPS = DS_MOE_GROUP_WS_STRIDE;
 static constexpr int MAX_TOKS_PER_GROUP = 16;
 
 template <int M_CONST>
@@ -5616,7 +5616,9 @@ int ds_moe_grouped_mxfp4_forward(
             moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
         }
 
-        int max_groups = min(m * topk, min(n_loaded_experts, MAX_MOE_GROUPS));
+        int max_groups = min(
+            m * topk,
+            min(n_loaded_experts + (m * topk) / MAX_TOKS_PER_GROUP, MAX_MOE_GROUPS));
         if (moe_indices != nullptr) {
             moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
         }
@@ -5652,7 +5654,9 @@ int ds_moe_grouped_mxfp4_forward(
         int n8 = a_elems >> 3;
         moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
 
-        int max_groups = min(m * topk, min(n_loaded_experts, MAX_MOE_GROUPS));
+        int max_groups = min(
+            m * topk,
+            min(n_loaded_experts + (m * topk) / MAX_TOKS_PER_GROUP, MAX_MOE_GROUPS));
         moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
         // UVA-first single-wave launch: blockIdx.x = n_block, blockIdx.y = g_idx (cold UVA first!)
         dim3 g1((inter_dim * 2 + 63) / 64, max_groups);

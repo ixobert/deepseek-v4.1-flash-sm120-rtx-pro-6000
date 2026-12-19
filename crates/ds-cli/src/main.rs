@@ -2022,8 +2022,8 @@ fn run_turn_local(
 ) -> Result<TurnResult> {
     arena.reset();
     let req = local_responses_request(history, opts);
-    let (prompt_str, thinking_enabled) = format_deepseek_v41_prompt(&req, arena);
-    let prompt_tokens = tokenizer.encode(prompt_str.as_str())?;
+    let (prompt, thinking_enabled) = format_deepseek_v41_prompt(&req, arena);
+    let prompt_tokens = tokenizer.encode_prompt(&prompt)?;
     let prompt_len = prompt_tokens.len();
     let max_tokens = opts
         .max_tokens

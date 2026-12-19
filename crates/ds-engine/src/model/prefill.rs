@@ -123,6 +123,10 @@ impl Gb300ModelRunner {
             )?;
             return Ok((if is_final { Some(tok) } else { None }, final_hist));
         }
+        ensure!(
+            !has_img,
+            "multimodal prefill requires PrefillScratch (image spans cannot use small-chunk fallback)"
+        );
         let seed_dspark =
             is_final || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
         ensure!(k <= 16, "prefill chunk {k} > 16 without PrefillScratch");
@@ -1768,7 +1772,9 @@ impl Gb300ModelRunner {
                     )]
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        if let Some(ref bias_vl) = layer.gate_bias_vl {
+                        if !in_bank.in_flight_images.is_empty()
+                            && let Some(ref bias_vl) = layer.gate_bias_vl
+                        {
                             ffi::ds_moe_gate_topk_vl(
                                 prefill.gate_logits.as_ptr(),
                                 layer.gate_bias.as_ptr(),
@@ -1783,7 +1789,7 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 ds41::ROUTED_SCALING_FACTOR,
                                 ds41::IMAGE_TOKEN_ID,
-                                5,
+                                1,
                                 s,
                             )
                         } else {

@@ -281,6 +281,32 @@ fn find_structural_param_end(p_body: &str) -> (usize, usize) {
     (p_body.trim_end().len(), p_body.len())
 }
 
+fn find_param_header_end(p_rest: &str) -> Option<usize> {
+    // Bound the search strictly before any newline or closing/next parameter tag so a parameter
+    // omitting `string="..."` can never swallow a subsequent parameter's header.
+    let limit = [
+        p_rest.find('\n'),
+        p_rest.find(DSML_PARAM_END),
+        p_rest.find(DSML_PARAM_START),
+    ]
+    .into_iter()
+    .flatten()
+    .min()
+    .unwrap_or(p_rest.len());
+    let head = &p_rest[..limit];
+    let mut best: Option<usize> = None;
+    for pat in ["string=\"true\"", "string=\"false\""] {
+        if let Some(pos) = head.find(pat) {
+            let after_pat = pos + pat.len();
+            if let Some(rel_gt) = head[after_pat..].find('>') {
+                let gt_pos = after_pat + rel_gt;
+                best = Some(best.map_or(gt_pos, |b| b.min(gt_pos)));
+            }
+        }
+    }
+    best.or_else(|| head.find('>'))
+}
+
 fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
     let start = block.find(DSML_INVOKE_START)?;
     let rest = &block[start + DSML_INVOKE_START.len()..];
@@ -292,7 +318,7 @@ fn parse_dsml_invoke(block: &str) -> Option<(String, String)> {
     let mut args = Map::new();
     while let Some(p_start) = body.find(DSML_PARAM_START) {
         let p_rest = &body[p_start + DSML_PARAM_START.len()..];
-        let p_gt = p_rest.find('>')?;
+        let p_gt = find_param_header_end(p_rest)?;
         let p_header = &p_rest[..p_gt];
         let p_body = &p_rest[p_gt + 1..];
         let (val_end, next_off) = find_structural_param_end(p_body);
@@ -613,4 +639,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_dsml_invoke_handles_gt_inside_param_name_and_namespaces() {
+        let stream = "<｜DSML｜ calls>\n\
+<｜DSML｜ invoke name=\"db::query\">\n\
+<｜DSML｜ parameter name=\"a>b\" string=\"true\">hello>world</｜DSML｜ parameter>\n\
+<｜DSML｜ parameter name=\"no_str_attr\">plain</｜DSML｜ parameter>\n\
+<｜DSML｜ parameter name=\"limit\" string=\"false\" >42</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n\
+</｜DSML｜ calls>";
+        let mut parser = DeepSeekV41OutputParser::new(Thinking::Off);
+        let mut events = Vec::new();
+        parser.push(stream, &mut events);
+        parser.finish(&mut events);
+        let calls: Vec<(String, String)> = events
+            .into_iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ToolCall { name, arguments, call_id: _ } => Some((name, arguments)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "expected exactly 1 parsed tool call");
+        assert_eq!(calls[0].0, "db::query", "namespaced tool name preserved");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&calls[0].1).expect("valid parsed args json");
+        assert_eq!(parsed["a>b"], "hello>world", "gt inside param name preserved");
+        assert_eq!(
+            parsed["no_str_attr"], "plain",
+            "param without string attr must not swallow next param"
+        );
+        assert_eq!(parsed["limit"], 42, "typed numeric param with space before gt parsed");
+    }
 }

@@ -375,8 +375,8 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             }
 
             int32_t* u_exp = group_ws + 1;
-            int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
-            int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
+            int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+            int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
             int n_hbm = n_heavy + n_one;
             // All-UVA-in-Wave-0 ordering: g=0 is UVA#0, g=1 is HBM#0 (keeps 8 TB/s HBM busy at t=0),
             // g=2..n_uva are remaining UVA#1..n_uva-1 (all C2C reads start in Wave 0!), then remaining HBM.
@@ -722,8 +722,8 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_16(
             }
 
             int32_t* u_exp = group_ws + 1;
-            int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
-            int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
+            int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+            int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
             int n_hbm = n_heavy + n_one;
             int n_triples = min(n_uva, n_hbm >> 1);
             int triple_len = n_triples * 3;
@@ -1255,8 +1255,8 @@ __global__ void __launch_bounds__(256, 4) dspark_router_128_3_megakernel(
             group_ws[0] = num_u;
         }
         int32_t* u_exp = group_ws + 1;
-        int32_t* u_cnt = group_ws + 1 + MEGA_MAX_GROUPS;
-        int32_t* u_pairs = group_ws + 1 + 2 * MEGA_MAX_GROUPS;
+        int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+        int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
         if (tid < num_u) {
             int e;
             if (tid < n_uva) {

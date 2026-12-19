@@ -181,14 +181,26 @@ fn validate_sampling(req: &ResponsesRequest) -> std::result::Result<(f32, f32), 
 }
 
 /// Format the request prompt inside a pooled arena and tokenize it into native `DeepSeek` tokens.
+///
+/// Rejects literal `<｜deepseek_image｜>` placeholders inside text fields and uses
+/// [`DeepSeekTokenizer::encode_prompt`] so untrusted user/tool text cannot inject control tokens.
 fn tokenize_prompt(
     state: &AppState,
     req: &ResponsesRequest,
 ) -> std::result::Result<(Vec<u32>, bool), HttpResponse> {
+    if let Err(msg) = req.validate_no_literal_image_tokens() {
+        return Err(error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some("input"),
+            "invalid_image",
+        ));
+    }
     // Direct hardcoded DeepSeek-V4.1 formatting inside a pooled BumpArena (zero global heap churn!)
     let arena = state.arenas.checkout();
     let (prompt, thinking) = format_deepseek_v41_prompt(req, &arena);
-    match state.tokenizer.encode(prompt.as_str()) {
+    match state.tokenizer.encode_prompt(&prompt) {
         Ok(ids) => Ok((ids, thinking)),
         Err(e) => Err(error_response(
             500,
@@ -1420,7 +1432,17 @@ mod tests {
             "version": "1.0",
             "truncation": null,
             "padding": null,
-            "added_tokens": [],
+            "added_tokens": [
+                {"id": 100, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 101, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 102, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 103, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 104, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 105, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 106, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 107, "content": "｜DSML｜", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+                {"id": 108, "content": "<｜deepseek_image｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+            ],
             "normalizer": null,
             "pre_tokenizer": {"type": "Whitespace"},
             "post_processor": null,

@@ -200,7 +200,11 @@ pub fn decode_image_url(url: &str) -> Result<Vec<u8>> {
             .context("invalid base64 in data: image URL");
     }
     if url.starts_with("http://") || url.starts_with("https://") {
-        let resp = ureq::get(url)
+        let agent = ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(30))
+            .build();
+        let resp = agent
+            .get(url)
             .call()
             .with_context(|| format!("failed to fetch image URL: {url}"))?;
         let mut bytes = Vec::new();
@@ -233,9 +237,9 @@ pub fn preprocess_image_bytes(bytes: &[u8]) -> Result<PreparedImage> {
     let orig_width = usize::try_from(orig_w).expect("image width fits usize");
     let orig_height = usize::try_from(orig_h).expect("image height fits usize");
     let scale = (px(best_w) / px(orig_width)).min(px(best_h) / px(orig_height));
-    let new_w = px_u32((px(orig_width) * scale).round()).clamp(1, dim_u32(best_w));
-    let new_h = px_u32((px(orig_height) * scale).round()).clamp(1, dim_u32(best_h));
-    let resized = image::imageops::resize(&rgb, new_w, new_h, FilterType::Triangle);
+    let new_w = px_u32((px(orig_width) * scale).round_ties_even()).clamp(1, dim_u32(best_w));
+    let new_h = px_u32((px(orig_height) * scale).round_ties_even()).clamp(1, dim_u32(best_h));
+    let resized = image::imageops::resize(&rgb, new_w, new_h, FilterType::CatmullRom);
 
     let mut canvas = RgbImage::from_pixel(dim_u32(best_w), dim_u32(best_h), Rgb([127, 127, 127]));
     let off_x = (dim_u32(best_w) - new_w) / 2;

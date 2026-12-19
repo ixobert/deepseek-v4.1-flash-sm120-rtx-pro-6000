@@ -731,7 +731,7 @@ impl ScratchBuffers {
             moe_act: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * inter)?,
             sub_out_f32: DeviceBuf::alloc(max_batch * d)?,
             moe_w2_partial_f32: DeviceBuf::alloc(max_batch * ds41::NUM_EXPERTS_PER_TOK * d)?,
-            moe_group_ws: DeviceBuf::alloc(4096)?,
+            moe_group_ws: DeviceBuf::alloc(8192)?,
             expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
                 num_layers * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,

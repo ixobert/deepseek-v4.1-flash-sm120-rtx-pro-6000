@@ -103,7 +103,7 @@ pub mod ds41 {
     pub const FP8_BLOCK_SIZE: usize = 32;
     /// Block size of MXFP4 block-scaled expert weights (elements per E8M0 scale).
     pub const FP4_BLOCK_SIZE: usize = 32;
-    /// Block size of the compressed KV MXFP4 cache (elements per E8M0 scale).
+    /// Block size of the compressed KV FP4 cache (elements per E4M3 scale).
     pub const COMPRESSED_KV_FP4_BLOCK_SIZE: usize = 16;
 
     /// Backbone layers owning a compressed MLA KV source.
@@ -189,7 +189,7 @@ pub mod ds41 {
     pub const EOS_TOKEN_ID: u32 = 1;
     /// Padd token id.
     pub const PAD_TOKEN_ID: u32 = 2;
-    /// System-message decollator token id.
+    /// System-message decollator token id (`<｜System｜>`, intentionally shares ID `128799` with `dspark_noise_token_id` in the checkpoint tokenizer).
     pub const SYSTEM_TOKEN_ID: u32 = 128_799;
     /// User-message decollator token id.
     pub const USER_TOKEN_ID: u32 = 128_803;
@@ -223,6 +223,44 @@ pub struct ModelConfig {
     pub quantization_config: QuantizationConfig,
     /// Text backbone architecture.
     pub text_config: TextConfig,
+    /// Optional native vision encoder architecture (present on VL checkpoints).
+    #[serde(default)]
+    pub vision_config: Option<VisionConfig>,
+}
+
+/// Vision tower configuration parsed from checkpoint `config.json`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct VisionConfig {
+    /// Number of ViT transformer layers.
+    #[serde(default)]
+    pub num_hidden_layers: Option<usize>,
+    /// ViT hidden width.
+    #[serde(default)]
+    pub hidden_size: Option<usize>,
+    /// ViT attention head count.
+    #[serde(default)]
+    pub num_attention_heads: Option<usize>,
+    /// ViT MLP intermediate width.
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    /// Square patch edge length in pixels.
+    #[serde(default)]
+    pub patch_size: Option<usize>,
+    /// Spatial downsample ratio of the aligner.
+    #[serde(default)]
+    pub downsample_ratio: Option<usize>,
+    /// Maximum LLM tokens per image.
+    #[serde(default)]
+    pub max_n_token: Option<usize>,
+    /// Minimum pixels before upscaling.
+    #[serde(default)]
+    pub min_pixels: Option<usize>,
+    /// Optional max width/height aspect ratio cap.
+    #[serde(default)]
+    pub max_wh_ratio: Option<usize>,
+    /// Vision 2D RoPE base theta.
+    #[serde(default)]
+    pub rope_theta: Option<f32>,
 }
 
 /// Checkpoint quantation metadata; this provider never re-quantizes.

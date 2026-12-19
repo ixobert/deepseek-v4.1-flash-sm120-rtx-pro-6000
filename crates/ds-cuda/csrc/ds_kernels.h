@@ -9,6 +9,14 @@ extern "C" {
 
 typedef void* ds_stream_t;
 
+// Shared MoE grouped-routing workspace stride (`group_ws` layout ABI):
+//   group_ws[0]                              = num_u
+//   group_ws[1 .. 1 + STRIDE]                = u_exp
+//   group_ws[1 + STRIDE .. 1 + 2*STRIDE]     = u_cnt
+//   group_ws[1 + 2*STRIDE .. 1 + 18*STRIDE]  = u_pairs [STRIDE][16]
+// Total required workspace size: 1 + 18 * 384 = 6913 i32s (allocated as 8192).
+#define DS_MOE_GROUP_WS_STRIDE 384
+
 // Device & memory management (SM120 Blackwell)
 int ds_cuda_init_gb300(int* out_device_id, size_t* out_free_bytes, size_t* out_total_bytes);
 int ds_cuda_mem_info(size_t* out_free_bytes, size_t* out_total_bytes);

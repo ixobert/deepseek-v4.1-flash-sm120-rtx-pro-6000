@@ -162,26 +162,150 @@ impl ResponsesRequest {
         Ok(None)
     }
 
-    /// Collect all `input_image` / `image_url` strings in reading order across message items
-    /// whose roles are emitted by `template.rs` (`user`, `system`, `developer`, `assistant`).
-    pub fn collect_image_urls(&self) -> Vec<String> {
-        let mut urls = Vec::new();
-        if let ResponsesInput::Items(items) = &self.input {
-            for item in items {
-                if let ResponseInputItem::Message { role, content } = item
-                    && matches!(role.as_str(), "user" | "system" | "developer" | "assistant")
-                    && let ResponseMessageContent::Parts(parts) = content
-                {
-                    for p in parts {
-                        if let Some(u) = p.image_url_str() {
-                            urls.push(u.to_owned());
+    /// Reject literal `<｜deepseek_image｜>` placeholders inside user/system/developer/tool/assistant text fields.
+    ///
+    /// Matches official `encoding.py:_validate_no_image_sp_tokens`: image placeholders may only be
+    /// synthesized from structured image content blocks.
+    ///
+    /// # Errors
+    /// Returns an error message when any text field contains a literal `<｜deepseek_image｜>`.
+    pub fn validate_no_literal_image_tokens(&self) -> Result<(), String> {
+        const IMG_PH: &str = "<｜deepseek_image｜>";
+        if self.instructions.as_deref().is_some_and(|s| s.contains(IMG_PH)) {
+            return Err("literal image placeholder '<｜deepseek_image｜>' is not allowed in instructions".to_string());
+        }
+        match &self.input {
+            ResponsesInput::Text(s) => {
+                if s.contains(IMG_PH) {
+                    return Err("literal image placeholder '<｜deepseek_image｜>' is not allowed in input text".to_string());
+                }
+            }
+            ResponsesInput::Items(items) => {
+                for item in items {
+                    match item {
+                        ResponseInputItem::Message { content, .. } => {
+                            let bad = match content {
+                                ResponseMessageContent::Text(s) => s.contains(IMG_PH),
+                                ResponseMessageContent::Parts(parts) => parts
+                                    .iter()
+                                    .any(|p| p.text().is_some_and(|t| t.contains(IMG_PH))),
+                            };
+                            if bad {
+                                return Err("literal image placeholder '<｜deepseek_image｜>' is not allowed in message text".to_string());
+                            }
+                        }
+                        ResponseInputItem::FunctionCallOutput { output, .. } => {
+                            let bad = match output {
+                                ResponseToolOutput::Text(s) => s.contains(IMG_PH),
+                                ResponseToolOutput::Parts(parts) => parts
+                                    .iter()
+                                    .any(|p| p.text().is_some_and(|t| t.contains(IMG_PH))),
+                            };
+                            if bad {
+                                return Err("literal image placeholder '<｜deepseek_image｜>' is not allowed in tool output text".to_string());
+                            }
+                        }
+                        ResponseInputItem::Reasoning { content, summary, .. } => {
+                            if content.iter().chain(summary.iter()).any(|p| p.text.contains(IMG_PH)) {
+                                return Err("literal image placeholder '<｜deepseek_image｜>' is not allowed in reasoning text".to_string());
+                            }
+                        }
+                        ResponseInputItem::FunctionCall { name, arguments, .. } => {
+                            if name.contains(IMG_PH) || arguments.contains(IMG_PH) {
+                                return Err("literal image placeholder '<｜deepseek_image｜>' is not allowed in function call fields".to_string());
+                            }
                         }
                     }
                 }
             }
         }
+        Ok(())
+    }
+
+    /// Collect all `input_image` / `image_url` strings in final prompt reading order across
+    /// message items (`user`, `system`, `developer`, `assistant`) and `function_call_output`
+    /// tool results (respecting `normalized_input_order` so parallel tool outputs align 1:1
+    /// with rendered `<｜deepseek_image｜>` placeholders).
+    pub fn collect_image_urls(&self) -> Vec<String> {
+        let mut urls = Vec::new();
+        if let ResponsesInput::Items(items) = &self.input {
+            for idx in normalized_input_order(items) {
+                match &items[idx] {
+                    ResponseInputItem::Message { role, content }
+                        if matches!(role.as_str(), "user" | "system" | "developer" | "assistant") =>
+                    {
+                        if let ResponseMessageContent::Parts(parts) = content {
+                            for p in parts {
+                                if let Some(u) = p.image_url_str() {
+                                    urls.push(u.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    ResponseInputItem::FunctionCallOutput { output, .. } => {
+                        if let ResponseToolOutput::Parts(parts) = output {
+                            for p in parts {
+                                if let Some(u) = p.image_url_str() {
+                                    urls.push(u.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
         urls
     }
+}
+
+/// Return the normalized index order of `items`, stably sorting contiguous runs of
+/// `FunctionCallOutput` items to match the preceding assistant turn's `FunctionCall` `call_id`
+/// order (matching official `encoding.py:sort_tool_results_by_call_order`).
+pub fn normalized_input_order(items: &[ResponseInputItem]) -> Vec<usize> {
+    let is_assistant_item = |item: &ResponseInputItem| match item {
+        ResponseInputItem::Reasoning { .. } | ResponseInputItem::FunctionCall { .. } => true,
+        ResponseInputItem::Message { role, .. } => role == "assistant",
+        ResponseInputItem::FunctionCallOutput { .. } => false,
+    };
+
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    let mut last_call_order: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < items.len() {
+        if is_assistant_item(&items[i]) {
+            last_call_order.clear();
+            while i < items.len() && is_assistant_item(&items[i]) {
+                if let ResponseInputItem::FunctionCall { call_id, .. } = &items[i] {
+                    last_call_order.push(call_id.as_str());
+                }
+                i += 1;
+            }
+        } else if matches!(items[i], ResponseInputItem::FunctionCallOutput { .. }) {
+            let run_start = i;
+            while i < items.len()
+                && matches!(items[i], ResponseInputItem::FunctionCallOutput { .. })
+            {
+                i += 1;
+            }
+            if !last_call_order.is_empty() && i - run_start > 1 {
+                order[run_start..i].sort_by_key(|&idx| {
+                    if let ResponseInputItem::FunctionCallOutput { call_id, .. } = &items[idx] {
+                        last_call_order
+                            .iter()
+                            .position(|&cid| cid == call_id.as_str())
+                            .unwrap_or(usize::MAX)
+                    } else {
+                        usize::MAX
+                    }
+                });
+            }
+        } else {
+            last_call_order.clear();
+            i += 1;
+        }
+    }
+    order
 }
 
 #[derive(Debug, Clone)]
@@ -337,11 +461,14 @@ impl ResponseMessageContent {
                 let mut wrote = false;
                 for p in parts {
                     if p.image_url_str().is_some() {
+                        if wrote {
+                            out.write_str("\n\n")?;
+                        }
                         out.write_str("<｜deepseek_image｜>")?;
                         wrote = true;
                     } else if let Some(t) = p.text() {
                         if wrote {
-                            out.write_str("\n")?;
+                            out.write_str("\n\n")?;
                         }
                         out.write_str(t)?;
                         wrote = true;
@@ -406,12 +533,20 @@ impl ResponseToolOutput {
         match self {
             Self::Text(s) => out.write_str(s),
             Self::Parts(parts) => {
-                for (i, p) in parts.iter().enumerate() {
-                    if i > 0 {
-                        out.write_str("\n")?;
-                    }
-                    if let Some(t) = p.text() {
+                let mut wrote = false;
+                for p in parts {
+                    if p.image_url_str().is_some() {
+                        if wrote {
+                            out.write_str("\n\n")?;
+                        }
+                        out.write_str("<｜deepseek_image｜>")?;
+                        wrote = true;
+                    } else if let Some(t) = p.text() {
+                        if wrote {
+                            out.write_str("\n\n")?;
+                        }
                         out.write_str(t)?;
+                        wrote = true;
                     }
                 }
                 Ok(())
@@ -485,6 +620,47 @@ pub struct ResponsesReasoning {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+/// DeepSeek-V4.1 tool namespace: either a bare string or `{ name, description }`.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "matches official DeepSeek-V4.1 encoding.py namespace schema (string or {name, description} object)"
+)]
+pub enum ToolNamespace {
+    /// Bare namespace name string.
+    Name(String),
+    /// Namespace object with name and optional description prepended to the tool description.
+    Detailed {
+        /// Namespace name.
+        name: String,
+        /// Optional namespace description.
+        #[serde(default)]
+        description: Option<String>,
+    },
+}
+
+impl ToolNamespace {
+    /// Namespace name if non-empty.
+    pub fn name(&self) -> Option<&str> {
+        let s = match self {
+            Self::Name(s) => s.as_str(),
+            Self::Detailed { name, .. } => name.as_str(),
+        };
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Optional namespace description if non-empty.
+    pub fn description(&self) -> Option<&str> {
+        match self {
+            Self::Name(_) => None,
+            Self::Detailed { description, .. } => {
+                description.as_deref().filter(|s| !s.is_empty())
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 /// `ResponseTool` payload.
 pub struct ResponseTool {
     #[serde(rename = "type")]
@@ -493,6 +669,9 @@ pub struct ResponseTool {
     #[serde(default)]
     /// Optional name.
     pub name: Option<String>,
+    #[serde(default)]
+    /// Optional namespace (DeepSeek-V4.1 namespaced tool support).
+    pub namespace: Option<ToolNamespace>,
     #[serde(default)]
     /// Optional description.
     pub description: Option<String>,
@@ -510,6 +689,9 @@ pub struct LegacyFunctionDef {
     /// Name.
     pub name: String,
     #[serde(default)]
+    /// Optional namespace.
+    pub namespace: Option<ToolNamespace>,
+    #[serde(default)]
     /// Optional description.
     pub description: Option<String>,
     #[serde(default)]
@@ -523,6 +705,24 @@ impl ResponseTool {
         self.name
             .as_deref()
             .or_else(|| self.function.as_ref().map(|f| f.name.as_str()))
+    }
+
+    /// Resolved namespace metadata (top-level `namespace` takes precedence over `function.namespace`).
+    pub fn resolved_namespace_meta(&self) -> Option<&ToolNamespace> {
+        self.namespace
+            .as_ref()
+            .or_else(|| self.function.as_ref().and_then(|f| f.namespace.as_ref()))
+    }
+
+    /// Resolved namespace name.
+    pub fn resolved_namespace(&self) -> Option<&str> {
+        self.resolved_namespace_meta().and_then(ToolNamespace::name)
+    }
+
+    /// Resolved namespace description (if object-form namespace had a description).
+    pub fn resolved_namespace_description(&self) -> Option<&str> {
+        self.resolved_namespace_meta()
+            .and_then(ToolNamespace::description)
     }
 
     /// Resolved description.

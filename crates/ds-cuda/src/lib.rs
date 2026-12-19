@@ -3407,7 +3407,7 @@ mod tests {
         let mut act_dev = DeviceBuf::<u16>::alloc(topk * inter).unwrap();
         let mut out_f32_dev = DeviceBuf::<f32>::alloc(hidden).unwrap();
         let mut partial_dev = DeviceBuf::<f32>::alloc(topk * hidden).unwrap();
-        let mut group_ws_dev = DeviceBuf::<i32>::alloc(4096).unwrap();
+        let mut group_ws_dev = DeviceBuf::<i32>::alloc(8192).unwrap();
 
         // Null partial buffer must fail cleanly with cudaErrorInvalidValue for M=1.
                       // SAFETY: the buffers, events and streams below are owned by this test body, stay live for
