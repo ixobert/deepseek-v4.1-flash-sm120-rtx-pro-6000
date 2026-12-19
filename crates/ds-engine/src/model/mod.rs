@@ -830,6 +830,8 @@ pub struct PrefillInputBank {
     pub engram_emb_dev: Option<[DeviceBuf<u16>; 2]>,
     /// Event signalled once this bank's staged input has been consumed.
     pub done_ev: CudaEvent,
+    /// Event signalled right after Layer 14 finishes reading `engram_emb_dev` (25 layers earlier than `done_ev`).
+    pub engram_done_ev: CudaEvent,
     /// Reports whether this bank currently holds an in-flight prefill.
     pub in_flight: bool,
     /// `EncodedImage` UVA handles retained until `done_ev`/`stream` sync completes (CRIT-2).
@@ -851,6 +853,7 @@ impl PrefillInputBank {
             engram_emb_uva,
             engram_emb_dev: None,
             done_ev: CudaEvent::new()?,
+            engram_done_ev: CudaEvent::new()?,
             in_flight: false,
             in_flight_images: Vec::new(),
         })
@@ -4275,7 +4278,7 @@ impl Gb300ModelRunner {
         let mut prefill_done_ev = [0usize; 2];
         if let Some(ref ps) = self.prefill_scratch {
             for (bi, bank) in ps.input_banks.iter().enumerate() {
-                prefill_done_ev[bi] = ptr_usize(bank.done_ev.raw());
+                prefill_done_ev[bi] = ptr_usize(bank.engram_done_ev.raw());
                 if let Some(ref dev) = bank.engram_emb_dev {
                     prefill_dev[bi] = [ptr_usize(dev[0].as_ptr()), ptr_usize(dev[1].as_ptr())];
                 }

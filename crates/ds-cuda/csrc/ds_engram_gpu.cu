@@ -85,7 +85,21 @@ __device__ __forceinline__ uint16_t dequant_fp8_ue8m0_to_bf16_exact(uint8_t w, u
     return static_cast<uint16_t>(sign | q);
 }
 
-// Insert `n_misses` rows into local GDDR7 cache slabs (1 warp = 32 threads per row).
+__device__ __forceinline__ void st_global_wt_v4(uint4* ptr, uint4 v) {
+    asm volatile("st.global.wt.v4.u32 [%0], {%1, %2, %3, %4};"
+                 :: "l"(ptr), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                 : "memory");
+}
+
+__device__ __forceinline__ uint32_t dequant_pair_u32(uint32_t word, int byte_shift, uint8_t s_byte) {
+    uint8_t w0 = static_cast<uint8_t>((word >> byte_shift) & 0xFFu);
+    uint8_t w1 = static_cast<uint8_t>((word >> (byte_shift + 8)) & 0xFFu);
+    uint16_t b0 = dequant_fp8_ue8m0_to_bf16_exact(w0, s_byte);
+    uint16_t b1 = dequant_fp8_ue8m0_to_bf16_exact(w1, s_byte);
+    return static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+}
+
+// Insert `n_misses` rows into local GDDR7 cache slabs (4 warps = 128 threads = 4 rows per block).
 __global__ void engram_cache_insert_kernel(
     uint8_t* __restrict__ cache_weights,
     uint8_t* __restrict__ cache_scales,
@@ -93,19 +107,20 @@ __global__ void engram_cache_insert_kernel(
     const uint8_t* __restrict__ miss_weights,
     const uint8_t* __restrict__ miss_scales,
     int n_misses) {
-    int idx = static_cast<int>(blockIdx.x);
+    int warp_id = static_cast<int>(threadIdx.x >> 5);
+    int lane = static_cast<int>(threadIdx.x & 31);
+    int idx = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (idx >= n_misses) return;
 
-    int tid = static_cast<int>(threadIdx.x);
     uint64_t slot = static_cast<uint64_t>(miss_slots[idx]);
     uint64_t src_idx = static_cast<uint64_t>(idx);
 
-    if (tid < 16) {
-        // 16 threads x 16 bytes = 256 bytes coalesced copy
+    if (lane < 16) {
+        // 16 lanes x 16 bytes = 256 bytes coalesced copy
         const uint4* src = reinterpret_cast<const uint4*>(miss_weights + src_idx * kHeadDim);
         uint4* dst = reinterpret_cast<uint4*>(cache_weights + slot * kHeadDim);
-        dst[tid] = src[tid];
-    } else if (tid == 16) {
+        dst[lane] = src[lane];
+    } else if (lane == 16) {
         const uint2* src_s = reinterpret_cast<const uint2*>(miss_scales + src_idx * kScaleBytes);
         uint2* dst_s = reinterpret_cast<uint2*>(cache_scales + slot * kScaleBytes);
         dst_s[0] = src_s[0];
@@ -113,8 +128,10 @@ __global__ void engram_cache_insert_kernel(
 }
 
 // Gather `n_ops` cached rows from local GDDR7, dequantize FP8+UE8M0 -> BF16 bit-exact,
-// and write the 512-byte row to up to 4 target device pointers (local + P2P).
-// 1 block = 128 threads = 1 row (each thread produces 2 adjacent BF16 elements = 4 bytes -> 100% coalesced).
+// and write the 512-byte row to up to 4 target device pointers (dst0 = local GDDR7,
+// dst1..dst3 = ring-rotated remote P2P BARs to eliminate 3-to-1 PCIe Gen5 incast).
+// 1 block = 128 threads = 4 warps = 4 rows; 1 warp = 32 lanes, each lane handles 8 consecutive
+// FP8 elements sharing 1 UE8M0 scale -> 128-bit `uint4` (16 B) store -> 512 B coalesced burst!
 __global__ void engram_cache_gather_dequant_bf16_kernel(
     const uint8_t* __restrict__ cache_weights,
     const uint8_t* __restrict__ cache_scales,
@@ -126,37 +143,46 @@ __global__ void engram_cache_gather_dequant_bf16_kernel(
     uint16_t* dst3,
     int world_size,
     int n_ops) {
-    int op = static_cast<int>(blockIdx.x);
+    int warp_id = static_cast<int>(threadIdx.x >> 5);
+    int lane = static_cast<int>(threadIdx.x & 31);
+    int op = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (op >= n_ops) return;
 
-    int tid = static_cast<int>(threadIdx.x);  // 0..127 -> elements (2*tid, 2*tid+1)
     uint64_t slot = static_cast<uint64_t>(cache_slots[op]);
     uint64_t out_row = static_cast<uint64_t>(out_rows[op]);
 
-    const uint16_t* w_pair_ptr =
-        reinterpret_cast<const uint16_t*>(cache_weights + slot * kHeadDim);
-    uint16_t w_pair = w_pair_ptr[tid];
-    uint8_t w0 = static_cast<uint8_t>(w_pair & 0xFFu);
-    uint8_t w1 = static_cast<uint8_t>(w_pair >> 8);
-    int blk = tid >> 4;  // (2*tid) / 32 = tid / 16 in 0..7
-    uint8_t s_byte = cache_scales[slot * kScaleBytes + blk];
+    // 32 lanes x 8 B = 256 B coalesced read of all 256 FP8 weights.
+    const uint2 w8 = reinterpret_cast<const uint2*>(cache_weights + slot * kHeadDim)[lane];
 
-    uint16_t b0 = dequant_fp8_ue8m0_to_bf16_exact(w0, s_byte);
-    uint16_t b1 = dequant_fp8_ue8m0_to_bf16_exact(w1, s_byte);
-    uint32_t packed = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+    // Single 8-byte scale load in lane 0, broadcast across the warp.
+    uint2 s8 = (lane == 0)
+        ? *reinterpret_cast<const uint2*>(cache_scales + slot * kScaleBytes)
+        : make_uint2(0u, 0u);
+    s8.x = __shfl_sync(0xFFFFFFFFu, s8.x, 0);
+    s8.y = __shfl_sync(0xFFFFFFFFu, s8.y, 0);
+    int blk = lane >> 2;  // 8 elements/lane / 32 elements/scale_block = lane / 4 in 0..7
+    uint32_t s_word = (blk < 4) ? s8.x : s8.y;
+    uint8_t s_byte = static_cast<uint8_t>((s_word >> ((blk & 3) * 8)) & 0xFFu);
 
-    uint64_t u32_off = out_row * (kHeadDim / 2) + static_cast<uint64_t>(tid);
+    uint4 out_v;
+    out_v.x = dequant_pair_u32(w8.x, 0, s_byte);
+    out_v.y = dequant_pair_u32(w8.x, 16, s_byte);
+    out_v.z = dequant_pair_u32(w8.y, 0, s_byte);
+    out_v.w = dequant_pair_u32(w8.y, 16, s_byte);
+
+    uint64_t v4_off = out_row * (kHeadDim / 8) + static_cast<uint64_t>(lane);
     if (world_size >= 1 && dst0 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst0)[u32_off] = packed;
+        // Local rank target: keep cached in L2 for low-latency decode `engram.wkv` reads.
+        reinterpret_cast<uint4*>(dst0)[v4_off] = out_v;
     }
     if (world_size >= 2 && dst1 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst1)[u32_off] = packed;
+        st_global_wt_v4(reinterpret_cast<uint4*>(dst1) + v4_off, out_v);
     }
     if (world_size >= 3 && dst2 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst2)[u32_off] = packed;
+        st_global_wt_v4(reinterpret_cast<uint4*>(dst2) + v4_off, out_v);
     }
     if (world_size >= 4 && dst3 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst3)[u32_off] = packed;
+        st_global_wt_v4(reinterpret_cast<uint4*>(dst3) + v4_off, out_v);
     }
 }
 
@@ -171,37 +197,43 @@ __global__ void engram_bypass_dequant_bf16_kernel(
     uint16_t* dst3,
     int world_size,
     int n_ops) {
-    int op = static_cast<int>(blockIdx.x);
+    int warp_id = static_cast<int>(threadIdx.x >> 5);
+    int lane = static_cast<int>(threadIdx.x & 31);
+    int op = static_cast<int>(blockIdx.x) * 4 + warp_id;
     if (op >= n_ops) return;
 
-    int tid = static_cast<int>(threadIdx.x);
     uint64_t src_row = static_cast<uint64_t>(op);
     uint64_t out_row = static_cast<uint64_t>(out_rows[op]);
 
-    const uint16_t* w_pair_ptr =
-        reinterpret_cast<const uint16_t*>(bypass_weights + src_row * kHeadDim);
-    uint16_t w_pair = w_pair_ptr[tid];
-    uint8_t w0 = static_cast<uint8_t>(w_pair & 0xFFu);
-    uint8_t w1 = static_cast<uint8_t>(w_pair >> 8);
-    int blk = tid >> 4;
-    uint8_t s_byte = bypass_scales[src_row * kScaleBytes + blk];
+    const uint2 w8 = reinterpret_cast<const uint2*>(bypass_weights + src_row * kHeadDim)[lane];
 
-    uint16_t b0 = dequant_fp8_ue8m0_to_bf16_exact(w0, s_byte);
-    uint16_t b1 = dequant_fp8_ue8m0_to_bf16_exact(w1, s_byte);
-    uint32_t packed = static_cast<uint32_t>(b0) | (static_cast<uint32_t>(b1) << 16);
+    uint2 s8 = (lane == 0)
+        ? *reinterpret_cast<const uint2*>(bypass_scales + src_row * kScaleBytes)
+        : make_uint2(0u, 0u);
+    s8.x = __shfl_sync(0xFFFFFFFFu, s8.x, 0);
+    s8.y = __shfl_sync(0xFFFFFFFFu, s8.y, 0);
+    int blk = lane >> 2;
+    uint32_t s_word = (blk < 4) ? s8.x : s8.y;
+    uint8_t s_byte = static_cast<uint8_t>((s_word >> ((blk & 3) * 8)) & 0xFFu);
 
-    uint64_t u32_off = out_row * (kHeadDim / 2) + static_cast<uint64_t>(tid);
+    uint4 out_v;
+    out_v.x = dequant_pair_u32(w8.x, 0, s_byte);
+    out_v.y = dequant_pair_u32(w8.x, 16, s_byte);
+    out_v.z = dequant_pair_u32(w8.y, 0, s_byte);
+    out_v.w = dequant_pair_u32(w8.y, 16, s_byte);
+
+    uint64_t v4_off = out_row * (kHeadDim / 8) + static_cast<uint64_t>(lane);
     if (world_size >= 1 && dst0 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst0)[u32_off] = packed;
+        reinterpret_cast<uint4*>(dst0)[v4_off] = out_v;
     }
     if (world_size >= 2 && dst1 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst1)[u32_off] = packed;
+        st_global_wt_v4(reinterpret_cast<uint4*>(dst1) + v4_off, out_v);
     }
     if (world_size >= 3 && dst2 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst2)[u32_off] = packed;
+        st_global_wt_v4(reinterpret_cast<uint4*>(dst2) + v4_off, out_v);
     }
     if (world_size >= 4 && dst3 != nullptr) {
-        reinterpret_cast<uint32_t*>(dst3)[u32_off] = packed;
+        st_global_wt_v4(reinterpret_cast<uint4*>(dst3) + v4_off, out_v);
     }
 }
 
@@ -218,7 +250,8 @@ int ds_engram_cache_insert(
     int n_misses,
     ds_stream_t stream) {
     if (n_misses <= 0) return 0;
-    engram_cache_insert_kernel<<<dim3(static_cast<uint32_t>(n_misses)), dim3(32), 0,
+    uint32_t grid = static_cast<uint32_t>((n_misses + 3) / 4);
+    engram_cache_insert_kernel<<<dim3(grid), dim3(128), 0,
                                  reinterpret_cast<cudaStream_t>(stream)>>>(
         cache_weights, cache_scales, miss_slots, miss_weights, miss_scales, n_misses);
     return static_cast<int>(cudaGetLastError());
@@ -237,7 +270,8 @@ int ds_engram_cache_gather_dequant_bf16(
     int n_ops,
     ds_stream_t stream) {
     if (n_ops <= 0) return 0;
-    engram_cache_gather_dequant_bf16_kernel<<<dim3(static_cast<uint32_t>(n_ops)), dim3(128), 0,
+    uint32_t grid = static_cast<uint32_t>((n_ops + 3) / 4);
+    engram_cache_gather_dequant_bf16_kernel<<<dim3(grid), dim3(128), 0,
                                               reinterpret_cast<cudaStream_t>(stream)>>>(
         cache_weights, cache_scales, cache_slots, out_rows, dst0, dst1, dst2, dst3, world_size,
         n_ops);
@@ -256,7 +290,8 @@ int ds_engram_bypass_dequant_bf16(
     int n_ops,
     ds_stream_t stream) {
     if (n_ops <= 0) return 0;
-    engram_bypass_dequant_bf16_kernel<<<dim3(static_cast<uint32_t>(n_ops)), dim3(128), 0,
+    uint32_t grid = static_cast<uint32_t>((n_ops + 3) / 4);
+    engram_bypass_dequant_bf16_kernel<<<dim3(grid), dim3(128), 0,
                                         reinterpret_cast<cudaStream_t>(stream)>>>(
         bypass_weights, bypass_scales, out_rows, dst0, dst1, dst2, dst3, world_size, n_ops);
     return static_cast<int>(cudaGetLastError());

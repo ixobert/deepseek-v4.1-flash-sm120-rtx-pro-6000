@@ -233,53 +233,96 @@ impl Gb300ModelRunner {
             let k = tokens.len();
 
             let mut gpu_engram_bank: Option<usize> = None;
+            let mut gpu_next_plan: Option<(usize, &[u32], [i64; 3], u64)> = None;
             let pregathered: Option<Arc<[Vec<u16>; 2]>> =
                 if let (Some(ptrs), Some(hasher)) = (self.engram_table_ptrs, self.engram_hasher.as_deref()) {
-                    let mut hists = Vec::with_capacity(k);
-                    let mut cur_h = init_hist;
-                    for &tid in tokens {
-                        hists.push(cur_h);
-                        let cid = hasher.compress_id(tid);
-                        cur_h = [cur_h[1], cur_h[2], cid];
-                    }
                     if self.engram_gpu_active && self.engram_gpu_coordinator.is_some() {
-                        let bank_idx = self
-                            .prefill_scratch
-                            .as_ref()
-                            .expect("prefill_scratch checked Some")
-                            .input_bank_idx;
-                        let coord = self
-                            .engram_gpu_coordinator
-                            .as_mut()
-                            .expect("checked Some above");
-                        // Ensure all ranks have finished reading `bank_idx` from any prior async chunk.
-                        coord.sync_prefill_bank_all_ranks(bank_idx)?;
-                        for eng_idx in 0..2 {
-                            let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
-                            )]
-                            // SAFETY: `self.store` owns the immutable mmap backing these views.
-                            let (w_bytes, s_bytes) = unsafe {
-                                (
-                                    std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
-                                    std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
-                                )
-                            };
-                            coord.populate_prefill_layer(
-                                bank_idx,
-                                eng_idx,
-                                tokens,
-                                &hists,
-                                hasher,
-                                w_bytes,
-                                s_bytes,
-                            )?;
+                        let cur_hash = hash_prefill_tokens(tokens);
+                        let (max_m, pref_hit) = {
+                            let ps = self
+                                .prefill_scratch
+                                .as_mut()
+                                .expect("prefill_scratch checked Some");
+                            let hit = ps.prefetched_engram.take().filter(|pref| {
+                                !self.in_warmup
+                                    && !self.is_probe_mode
+                                    && pref.seq_slot == seq_slot
+                                    && pref.start_pos == start_pos
+                                    && pref.len == k
+                                    && pref.init_hist == init_hist
+                                    && pref.tokens_hash == cur_hash
+                            });
+                            (ps.max_m, hit)
+                        };
+                        let (bank_idx, end_hist) = if let Some(pref) = pref_hit {
+                            // Cross-chunk GPU Engram prefetch HIT: bank is already populated on all 4 GPUs!
+                            let mut ch = init_hist;
+                            for &tid in &tokens[k.saturating_sub(3)..] {
+                                let cid = hasher.compress_id(tid);
+                                ch = [ch[1], ch[2], cid];
+                            }
+                            (pref.bank_idx, ch)
+                        } else {
+                            let mut hists = Vec::with_capacity(k);
+                            let mut cur_h = init_hist;
+                            for &tid in tokens {
+                                hists.push(cur_h);
+                                let cid = hasher.compress_id(tid);
+                                cur_h = [cur_h[1], cur_h[2], cid];
+                            }
+                            let b_idx = self
+                                .prefill_scratch
+                                .as_ref()
+                                .expect("prefill_scratch checked Some")
+                                .input_bank_idx;
+                            let coord = self
+                                .engram_gpu_coordinator
+                                .as_mut()
+                                .expect("checked Some above");
+                            // Ensure all ranks have finished Layer-14 reads of `b_idx` from any prior chunk.
+                            coord.sync_prefill_bank_all_ranks(b_idx)?;
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                                )]
+                                // SAFETY: `self.store` owns the immutable mmap backing these views.
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                    )
+                                };
+                                coord.populate_prefill_layer(
+                                    b_idx,
+                                    eng_idx,
+                                    tokens,
+                                    &hists,
+                                    hasher,
+                                    w_bytes,
+                                    s_bytes,
+                                )?;
+                            }
+                            (b_idx, cur_h)
+                        };
+                        if !self.in_warmup && !self.is_probe_mode && !is_final
+                            && let Some(nt) = next_tokens
+                            && nt.len() >= 64
+                            && nt.len() <= max_m
+                        {
+                            gpu_next_plan = Some((bank_idx ^ 1, nt, end_hist, hash_prefill_tokens(nt)));
                         }
                         gpu_engram_bank = Some(bank_idx);
                         None
                     } else {
+                        let mut hists = Vec::with_capacity(k);
+                        let mut cur_h = init_hist;
+                        for &tid in tokens {
+                            hists.push(cur_h);
+                            let cid = hasher.compress_id(tid);
+                            cur_h = [cur_h[1], cur_h[2], cid];
+                        }
                         let elems = k * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
                         let mut v0 = vec![0u16; elems];
                         let mut v1 = vec![0u16; elems];
@@ -318,46 +361,136 @@ impl Gb300ModelRunner {
             let t_after_eng = if prof { Some(Instant::now()) } else { None };
             let rng_snap = *rng_state;
             let in_warmup = self.in_warmup;
-            if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealPrefillLarge {
+            let bg_gpu_engram = if let (Some(plan), Some(ptrs), Some(hasher)) =
+                (gpu_next_plan, self.engram_table_ptrs, self.engram_hasher.clone())
+            {
+                self.engram_gpu_coordinator
+                    .take()
+                    .map(|coord| (coord, plan, ptrs, hasher))
+            } else {
+                None
+            };
+            let mut bg_gpu_coord_ret: Option<super::engram_gpu::GpuEngramCoordinator> = None;
+            let bg_gpu_prefetched_ok = std::sync::atomic::AtomicBool::new(false);
+
+            let out = std::thread::scope(|scope| {
+                let bg_handle = bg_gpu_engram.map(|(mut coord, (nb_idx, nt, init_nh, _), ptrs, hasher)| {
+                    let ok_ref = &bg_gpu_prefetched_ok;
+                    scope.spawn(move || {
+                        let ok = (|| -> Result<()> {
+                            coord.sync_prefill_bank_all_ranks(nb_idx)?;
+                            let nk = nt.len();
+                            let mut nhists = Vec::with_capacity(nk);
+                            let mut ch = init_nh;
+                            for &tid in nt {
+                                nhists.push(ch);
+                                let cid = hasher.compress_id(tid);
+                                ch = [ch[1], ch[2], cid];
+                            }
+                            for eng_idx in 0..2 {
+                                let (w_addr, w_len, s_addr, s_len) = ptrs[eng_idx];
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "forming immutable weight and scale byte views over the store-owned mmap for one layer"
+                                )]
+                                // SAFETY: `self.store` owns the immutable mmap backing these views.
+                                let (w_bytes, s_bytes) = unsafe {
+                                    (
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(w_addr), w_len),
+                                        std::slice::from_raw_parts(addr_ptr::<u8>(s_addr), s_len),
+                                    )
+                                };
+                                coord.populate_prefill_layer(
+                                    nb_idx,
+                                    eng_idx,
+                                    nt,
+                                    &nhists,
+                                    &hasher,
+                                    w_bytes,
+                                    s_bytes,
+                                )?;
+                            }
+                            Ok(())
+                        })()
+                        .is_ok();
+                        if ok {
+                            ok_ref.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        coord
+                    })
+                });
+
+                if let Some(ref followers) = self.tp_followers {
+                    if let Err(e) = followers.send_all(|| tp4::TpCmd::ForwardRealPrefillLarge {
+                        seq_slot,
+                        start_pos,
+                        tokens: tokens.to_vec(),
+                        init_hist,
+                        temperature,
+                        top_p,
+                        is_final,
+                        prompt_len,
+                        shared_target,
+                        rng_state: rng_snap,
+                        in_warmup,
+                        pregathered_engram: pregathered.clone(),
+                        gpu_engram_bank,
+                        encoded_images: encoded_images.map(<[crate::vision::EncodedImage]>::to_vec),
+                    }) {
+                        if let Some(h) = bg_handle
+                            && let Ok(c) = h.join()
+                        {
+                            bg_gpu_coord_ret = Some(c);
+                        }
+                        return Err(e);
+                    }
+                }
+                let res = self.forward_real_prefill_large_impl(
                     seq_slot,
                     start_pos,
-                    tokens: tokens.to_vec(),
+                    tokens,
+                    None,
                     init_hist,
                     temperature,
                     top_p,
                     is_final,
                     prompt_len,
                     shared_target,
-                    rng_state: rng_snap,
-                    in_warmup,
-                    pregathered_engram: pregathered.clone(),
+                    encoded_images,
+                    rng_state,
+                    pregathered.as_deref(),
                     gpu_engram_bank,
-                    encoded_images: encoded_images.map(<[crate::vision::EncodedImage]>::to_vec),
-                })?;
+                );
+                let step_out = if let Some(ref followers) = self.tp_followers {
+                    let f_res = followers.wait_all();
+                    res.and_then(|v| f_res.map(|()| v))
+                } else {
+                    res
+                };
+                if let Some(h) = bg_handle
+                    && let Ok(c) = h.join()
+                {
+                    bg_gpu_coord_ret = Some(c);
+                }
+                step_out
+            });
+            if let Some(coord) = bg_gpu_coord_ret {
+                self.engram_gpu_coordinator = Some(coord);
             }
-            let res = self.forward_real_prefill_large_impl(
-                seq_slot,
-                start_pos,
-                tokens,
-                None,
-                init_hist,
-                temperature,
-                top_p,
-                is_final,
-                prompt_len,
-                shared_target,
-                encoded_images,
-                rng_state,
-                pregathered.as_deref(),
-                gpu_engram_bank,
-            );
-            let out = if let Some(ref followers) = self.tp_followers {
-                let f_res = followers.wait_all();
-                res.and_then(|v| f_res.map(|()| v))
-            } else {
-                res
-            };
+            if out.is_ok()
+                && bg_gpu_prefetched_ok.load(std::sync::atomic::Ordering::Acquire)
+                && let Some((nb_idx, nt, end_hist, n_hash)) = gpu_next_plan
+                && let Some(ref mut ps) = self.prefill_scratch
+            {
+                ps.prefetched_engram = Some(PrefetchedEngram {
+                    bank_idx: nb_idx,
+                    seq_slot,
+                    start_pos: start_pos + k,
+                    len: nt.len(),
+                    init_hist: end_hist,
+                    tokens_hash: n_hash,
+                });
+            }
             if let (Some(t0), Some(te)) = (t_pf0, t_after_eng) {
                 tracing::info!(
                     k,
@@ -640,21 +773,48 @@ impl Gb300ModelRunner {
             Ok(())
         };
 
-        // 2. Execute all 40 layers while a scoped background thread runs 72-core Grace NEON Engram
-        //    gathers for Layer 1 (eng_idx=0) and Layer 14 (eng_idx=1) completely off the Layer 0/1
-        //    GPU submission critical path!
+        // 2. Execute all 40 layers while scoped background threads overlap:
+        //    (a) CPU Engram gather/prefetch (when GPU Engram cache is inactive), and
+        //    (b) rank-0 `WinBlockBouncePool::drain_bank` on the idle alternate bank (`bi ^ 1`, or
+        //        both banks when this chunk does not capture blocks) so 335 MiB THP alloc + copy
+        //        never stalls Layer 0 on subsequent chunks!
         flight.set_subop(FlightSubop::GpuExec);
-        let prefill = self
-            .prefill_scratch
-            .as_ref()
-            .expect("prefill_scratch checked Some");
-        let in_bank = &prefill.input_banks[in_bank_idx];
         let win_bounce_win_ptr: *mut u16 = wb_bank_idx
             .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].window_kv.as_ptr().cast_mut()))
             .unwrap_or(std::ptr::null_mut());
         let win_bounce_mtp_ptr: *mut u16 = wb_bank_idx
             .and_then(|bi| self.win_bounce.as_ref().map(|p| p.banks[bi].mtp_window_kv.as_ptr().cast_mut()))
             .unwrap_or(std::ptr::null_mut());
+        let bg_win_drain_mode: Option<usize> = self.win_bounce.as_ref().and_then(|pool| {
+            if let Some(bi) = wb_bank_idx {
+                let other = bi ^ 1;
+                if pool.banks[other].dma_in_flight || !pool.banks[other].pending.is_empty() {
+                    Some(other)
+                } else {
+                    None
+                }
+            } else if pool.banks.iter().any(|b| b.dma_in_flight || !b.pending.is_empty()) {
+                Some(usize::MAX)
+            } else {
+                None
+            }
+        });
+        let mut bg_win_state = if bg_win_drain_mode.is_some() {
+            Some((
+                self.win_bounce.take().expect("win_bounce checked Some"),
+                std::mem::take(&mut self.slot_win_blocks),
+            ))
+        } else {
+            None
+        };
+        let mut bg_win_res: Result<()> = Ok(());
+
+        let scope_res = {
+        let prefill = self
+            .prefill_scratch
+            .as_ref()
+            .expect("prefill_scratch checked Some");
+        let in_bank = &prefill.input_banks[in_bank_idx];
         let s = self.stream.raw();
         let aux = self.aux_stream.raw();
         let swap_s = self.swap_stream.raw();
@@ -676,6 +836,18 @@ impl Gb300ModelRunner {
 
         let hists_sl = &hists[..k];
         std::thread::scope(|scope| -> Result<()> {
+            let bg_win_res_ref = &mut bg_win_res;
+            if let (Some(mode), Some((pool, slot_win_blocks))) =
+                (bg_win_drain_mode, bg_win_state.as_mut())
+            {
+                scope.spawn(move || {
+                    *bg_win_res_ref = if mode == usize::MAX {
+                        pool.drain_all(slot_win_blocks)
+                    } else {
+                        pool.drain_bank(mode, slot_win_blocks)
+                    };
+                });
+            }
             if let (Some(ptrs), Some(hasher)) = (engram_table_ptrs, engram_hasher)
                 && (!cur_engram_done || next_prefetch_plan.is_some()) {
                     let ready_ref = &engram_ready;
@@ -893,6 +1065,11 @@ impl Gb300ModelRunner {
                         "prefill_engram_gate",
                     )?;
                     so += sub_m;
+                }
+                if eng.layer_hash_idx == 1 {
+                    // Layer 14 is the final consumer of `engram_emb_dev`; signal 25 layers early so
+                    // cross-chunk GPU Engram prefetch can immediately reuse this bank on the next chunk!
+                    in_bank.engram_done_ev.record(&self.stream)?;
                 }
             }
 
@@ -2120,7 +2297,25 @@ impl Gb300ModelRunner {
             }
             }
             Ok(())
-        })?;
+        })
+        };
+        if let Some((pool, slot_win_blocks)) = bg_win_state {
+            self.win_bounce = Some(pool);
+            self.slot_win_blocks = slot_win_blocks;
+        }
+        scope_res?;
+        bg_win_res?;
+
+        let prefill = self
+            .prefill_scratch
+            .as_ref()
+            .expect("prefill_scratch checked Some");
+        let in_bank = &prefill.input_banks[in_bank_idx];
+        let s = self.stream.raw();
+        let d_u = ds41::HIDDEN_SIZE;
+        let d = count_i32(d_u);
+        let max_b = self.scratch.max_batch;
+        let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
 
         // 3. Final-token-only LM head (skipped completely on intermediate chunks!)
         if is_final

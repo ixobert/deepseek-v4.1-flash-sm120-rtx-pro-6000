@@ -290,6 +290,19 @@ struct ShardClockDir {
     pending_reads: Vec<(u32, u32)>,
 }
 
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn prefetch_read_t0<T>(ptr: *const T) {
+    // SAFETY: `_mm_prefetch` is a non-faulting architectural cache hint.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(ptr.cast());
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline]
+fn prefetch_read_t0<T>(_ptr: *const T) {}
+
 impl ShardClockDir {
     fn new(num_sets: usize) -> Self {
         Self {
@@ -362,6 +375,20 @@ impl ShardClockDir {
         self.pending_reads.clear();
 
         for tok in 0..n_tokens {
+            // Prefetch 543 MiB tag table + pinned_ways 2 tokens (12 shard ops) ahead to hide DRAM latency.
+            if tok + 2 < n_tokens {
+                let pf_base = (tok + 2) * ds41::ENGRAM_HASH_COLS;
+                let mut pf_col = shard_rank;
+                while pf_col < ds41::ENGRAM_HASH_COLS {
+                    let pf_row = hashes[pf_base + pf_col];
+                    if pf_row < max_rows && pf_row <= MAX_TAG_ROW_ID {
+                        let pf_set = self.set_index(pf_row);
+                        prefetch_read_t0(self.tags.as_ptr().wrapping_add(pf_set * WAYS));
+                        prefetch_read_t0(self.pinned_ways.as_ptr().wrapping_add(pf_set));
+                    }
+                    pf_col += world_size;
+                }
+            }
             let tok_base = tok * ds41::ENGRAM_HASH_COLS;
             let mut col = shard_rank;
             while col < ds41::ENGRAM_HASH_COLS {
@@ -826,9 +853,15 @@ impl GpuEngramCoordinator {
                             "ds_engram_cache_insert",
                         )?;
                     }
+                    // Rotate destination ranks per shard (`dst0 = local rank r`, `dst1..3 = (r+1..3)%ws`)
+                    // so every GPU writes a distinct P2P peer at every step -> zero 3-to-1 PCIe Gen5 incast!
+                    let mut rot_dsts = [std::ptr::null_mut::<u16>(); 4];
+                    for step in 0..ws {
+                        rot_dsts[step] = dsts[(r + step) % ws];
+                    }
                     if cnt.n_gather > 0 {
                         launched[r] = true;
-                        // SAFETY: `cache_weights`/`cache_scales` live on `sh.device_id` and `dsts[0..ws]`
+                        // SAFETY: `cache_weights`/`cache_scales` live on `sh.device_id` and `rot_dsts[0..ws]`
                         // are P2P-accessible GDDR7 buffers with disjoint columns per shard `r`.
                         check_cuda(
                             unsafe {
@@ -837,10 +870,10 @@ impl GpuEngramCoordinator {
                                     cs.cast_const(),
                                     addr_ptr::<u32>(sh.stage_cache_slots),
                                     addr_ptr::<u32>(sh.stage_out_rows),
-                                    dsts[0],
-                                    dsts[1],
-                                    dsts[2],
-                                    dsts[3],
+                                    rot_dsts[0],
+                                    rot_dsts[1],
+                                    rot_dsts[2],
+                                    rot_dsts[3],
                                     count_i32(ws),
                                     count_i32(cnt.n_gather),
                                     stream,
@@ -866,10 +899,10 @@ impl GpuEngramCoordinator {
                                     bw_ptr.add(b_start * HEAD_DIM),
                                     bs_ptr.add(b_start * SCALE_BYTES),
                                     br_ptr.add(b_start),
-                                    dsts[0],
-                                    dsts[1],
-                                    dsts[2],
-                                    dsts[3],
+                                    rot_dsts[0],
+                                    rot_dsts[1],
+                                    rot_dsts[2],
+                                    rot_dsts[3],
                                     count_i32(ws),
                                     count_i32(cnt.n_bypass),
                                     stream,
