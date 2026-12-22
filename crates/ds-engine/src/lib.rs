@@ -18,8 +18,8 @@ pub use kv_cache::{KV_BLOCK_TOKENS, PagedKvAllocator, PrefixHash};
 pub use metrics::EngineMetrics;
 pub use model::{GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS};
 pub use scheduler::{
-    EngineHandle, EngineMode, GenerationRequest, RequestStats, StreamEvent,
-    actual_max_context_tokens, available_output_tokens, validate_admission_bounds,
+    EngineHandle, EngineMode, GenerationRequest, ReadoutOutput, ReadoutSpec, RequestStats,
+    StreamEvent, actual_max_context_tokens, available_output_tokens, validate_admission_bounds,
 };
 pub use trace_dump::{
     StepTraceEvent, TraceToggleResult, active_trace_dir, is_trace_active, record_engine_step,

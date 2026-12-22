@@ -118,6 +118,29 @@ impl DeepSeekTokenizer {
         Ok(enc.get_ids().to_vec())
     }
 
+    /// Encode untrusted user/state text with `added_tokens` stripped so literal control strings
+    /// like `<｜Assistant｜>` or `</think>` cannot inject special control token IDs.
+    ///
+    /// # Errors
+    /// Returns an error if the underlying plain tokenizer fails to encode the text.
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>> {
+        let enc = self
+            .plain
+            .encode(text, false)
+            .map_err(|e| anyhow!("plain tokenize failed: {e}"))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Look up the exact token ID of a special control token (such as `<｜Assistant｜>`,
+    /// `<think>`, or `</think>`).
+    #[must_use]
+    pub fn special_token_id(&self, token: &str) -> Option<u32> {
+        self.special_ids
+            .get(token)
+            .copied()
+            .or_else(|| self.inner.token_to_id(token))
+    }
+
     /// Encode a structured [`FormattedPrompt`] matching official `encoding.py:tokenize_prompt`.
     ///
     /// Only template-emitted `special_spans` (plus assistant grounding markers) resolve to special

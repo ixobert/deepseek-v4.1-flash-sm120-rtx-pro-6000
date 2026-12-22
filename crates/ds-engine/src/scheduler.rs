@@ -46,7 +46,7 @@ use crate::metrics::{EngineMetrics, RequestCompletion};
 use crate::nums::{count_i32, idx_usize, size_f64, total_u64, wide_f64};
 use crate::model::{
     DsparkBatchItem, GB300_ACTUAL_MAX_CONTEXT_TOKENS, Gb300ModelRunner, MAX_RUNNER_TOKENS,
-    init_rng_state,
+    ReadoutBufferSource, ReadoutHiddenCapture, init_rng_state,
 };
 
 static NEXT_UNSEEDED_RNG: AtomicU64 = AtomicU64::new(0xD1B5_4A32_D192_ED03u64);
@@ -274,17 +274,62 @@ pub struct RequestStats {
     pub seed_ms: f64,
 }
 
+/// Requested single-pass prefill readout (zero generated tokens).
+#[derive(Debug, Clone)]
+pub struct ReadoutSpec {
+    /// Vocabulary token IDs whose final-position FP32 logits are extracted after prefill.
+    pub token_ids: Vec<u32>,
+    /// When `true`, also return the final-position pre-`lm_head` normalized hidden vector (`5,120` f32s).
+    pub capture_hidden: bool,
+}
+
+/// Output of a zero-token prefill readout pass.
+#[derive(Debug, Clone)]
+pub struct ReadoutOutput {
+    /// FP32 logits aligned 1:1 with [`ReadoutSpec::token_ids`].
+    pub token_logits: Vec<f32>,
+    /// Optional pre-`lm_head` normalized hidden state (`5,120` f32s) for HDM routing/data collection.
+    pub hidden_state: Option<Vec<f32>>,
+    /// Prompt tokens processed for this readout.
+    pub prompt_tokens: usize,
+    /// Prompt tokens served from the prefix cache.
+    pub cached_tokens: usize,
+}
+
 struct PendingJob {
     req: GenerationRequest,
     image_keys: Vec<crate::vision::ImageSpanKey>,
     tx: flume::Sender<StreamEvent>,
+    readout_spec: Option<ReadoutSpec>,
+    readout_tx: Option<flume::Sender<std::result::Result<ReadoutOutput, String>>>,
+    stop_token_ids: Vec<u32>,
     queued_at: Instant,
+}
+
+impl PendingJob {
+    fn is_cancelled(&self) -> bool {
+        match self.readout_tx {
+            Some(ref rtx) => rtx.is_disconnected(),
+            None => self.tx.is_disconnected(),
+        }
+    }
+
+    fn send_error(&self, msg: String) {
+        if let Some(ref rtx) = self.readout_tx {
+            let _ = rtx.send(Err(msg));
+        } else {
+            let _ = self.tx.send(StreamEvent::Error(msg));
+        }
+    }
 }
 
 struct ActiveSeq {
     req: GenerationRequest,
     image_keys: Vec<crate::vision::ImageSpanKey>,
     tx: flume::Sender<StreamEvent>,
+    readout_spec: Option<ReadoutSpec>,
+    readout_tx: Option<flume::Sender<std::result::Result<ReadoutOutput, String>>>,
+    stop_token_ids: Vec<u32>,
     kv_blocks: Vec<usize>,
     reserved_decode_blocks: usize,
     cached_tokens: usize,
@@ -305,6 +350,23 @@ struct ActiveSeq {
     images_encoded_done: bool,
     prefix_checked: bool,
     constraint: Option<crate::structured::StructuredConstraint>,
+}
+
+impl ActiveSeq {
+    fn is_cancelled(&self) -> bool {
+        match self.readout_tx {
+            Some(ref rtx) => rtx.is_disconnected(),
+            None => self.tx.is_disconnected(),
+        }
+    }
+
+    fn send_error(&self, msg: String) {
+        if let Some(ref rtx) = self.readout_tx {
+            let _ = rtx.send(Err(msg));
+        } else {
+            let _ = self.tx.send(StreamEvent::Error(msg));
+        }
+    }
 }
 
 struct EngineCore {
@@ -852,6 +914,9 @@ impl EngineHandle {
                                             || rem > ds_config::ds41::SLIDING_WINDOW
                                             || !s.req.images.is_empty()
                                             || s.req.structured_output.is_some()
+                                            || s.readout_spec
+                                                .as_ref()
+                                                .is_some_and(|rs| rs.capture_hidden)
                                         {
                                             continue;
                                         }
@@ -885,9 +950,9 @@ impl EngineHandle {
                                                 .collect();
                                         match r.forward_real_prefill_packed_batch(&items) {
                                             Ok(batch_out) => {
-                                                // Reverse order so `active.remove(idx)` never invalidates earlier indices.
-                                                for (&idx, (pred_tok, new_hist, new_rng)) in
-                                                    packed_idxs.iter().zip(batch_out).rev()
+                                                // Reverse order so `active.swap_remove(idx)` never invalidates earlier indices.
+                                                for (row_i, (&idx, (pred_tok, new_hist, new_rng))) in
+                                                    packed_idxs.iter().zip(batch_out).enumerate().rev()
                                                 {
                                                     let slot_u = active[idx].seq_slot;
                                                     let plen = active[idx].req.prompt_tokens.len();
@@ -899,20 +964,42 @@ impl EngineHandle {
                                                     metrics_thread.add_prompt_tokens(rem, 0);
                                                     slot_dspark_synced[slot_u] =
                                                         r.is_slot_mtp_synced_at(slot_u, plen);
-                                                    emit_gb300_tokens_and_retire(
-                                                        &mut active,
-                                                        idx,
-                                                        &[pred_tok],
-                                                        &mut kv,
-                                                        &mut free_slots,
-                                                        &mut reserved_decode_blocks,
-                                                        &slot_dspark_steps,
-                                                        &slot_dspark_drafts,
-                                                        &slot_dspark_accepted,
-                                                        &slot_dspark_us,
-                                                        &stats_tx_thread,
-                                                        &metrics_thread,
-                                                    );
+                                                    if let Some(ref spec) = active[idx].readout_spec {
+                                                        let readout_res = r
+                                                            .extract_readout(
+                                                                row_i,
+                                                                ReadoutBufferSource::LargePrefill,
+                                                                &spec.token_ids,
+                                                                ReadoutHiddenCapture::Skip,
+                                                            )
+                                                            .map_err(|e| format!("{e:#}"));
+                                                        retire_readout_seq(
+                                                            &mut active,
+                                                            idx,
+                                                            readout_res,
+                                                            &mut kv,
+                                                            &mut free_slots,
+                                                            &mut reserved_decode_blocks,
+                                                            Some(&stats_tx_thread),
+                                                            Some(&metrics_thread),
+                                                            ReadoutCompletionPath::Live,
+                                                        );
+                                                    } else {
+                                                        emit_gb300_tokens_and_retire(
+                                                            &mut active,
+                                                            idx,
+                                                            &[pred_tok],
+                                                            &mut kv,
+                                                            &mut free_slots,
+                                                            &mut reserved_decode_blocks,
+                                                            &slot_dspark_steps,
+                                                            &slot_dspark_drafts,
+                                                            &slot_dspark_accepted,
+                                                            &slot_dspark_us,
+                                                            &stats_tx_thread,
+                                                            &metrics_thread,
+                                                        );
+                                                    }
                                                 }
                                             }
                                             Err(e) => {
@@ -931,7 +1018,7 @@ impl EngineHandle {
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
                                                     free_slots.insert(seq.seq_slot);
-                                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                    seq.send_error(msg.clone());
                                                 }
                                             }
                                         }
@@ -976,7 +1063,7 @@ impl EngineHandle {
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
                                             free_slots.insert(seq.seq_slot);
-                                            let _ = seq.tx.send(StreamEvent::Error(msg));
+                                            seq.send_error(msg);
                                             continue;
                                         }
                                     }
@@ -1047,6 +1134,17 @@ impl EngineHandle {
                                 } else {
                                     Some(seq.encoded_images.as_slice())
                                 };
+                                let readout_source = r.prefill_readout_source(cur, k, enc_imgs);
+                                if is_final
+                                    && let Some(ref spec) = seq.readout_spec
+                                {
+                                    let hidden_cap = if spec.capture_hidden {
+                                        ReadoutHiddenCapture::Capture
+                                    } else {
+                                        ReadoutHiddenCapture::Skip
+                                    };
+                                    r.arm_readout_capture(hidden_cap);
+                                }
                                 let res = r.forward_real_prefill_chunk(
                                     slot,
                                     cur,
@@ -1208,31 +1306,63 @@ impl EngineHandle {
                                         if is_final {
                                             // Release pooled pinned vision staging buffers immediately once prefill finishes (H3).
                                             active[p_idx].encoded_images.clear();
-                                            let pred_tok = pred_tok_opt.expect(
-                                                "final prefill chunk must return predicted token",
-                                            );
-                                            if let Some(ref mut c) = active[p_idx].constraint {
-                                                let _ = c.on_token(pred_tok);
-                                            }
                                             slot_dspark_synced[slot_u] =
                                                 r.is_slot_mtp_synced_at(slot_u, plen);
-                                            emit_gb300_tokens_and_retire(
-                                                &mut active,
-                                                p_idx,
-                                                &[pred_tok],
-                                                &mut kv,
-                                                &mut free_slots,
-                                                &mut reserved_decode_blocks,
-                                                &slot_dspark_steps,
-                                                &slot_dspark_drafts,
-                                                &slot_dspark_accepted,
-                                                &slot_dspark_us,
-                                                &stats_tx_thread,
-                                                &metrics_thread,
-                                            );
+                                            if let Some(ref spec) = active[p_idx].readout_spec {
+                                                let row_idx = match readout_source {
+                                                    ReadoutBufferSource::LargePrefill => 0,
+                                                    ReadoutBufferSource::SmallChunk => k - 1,
+                                                };
+                                                let hidden_cap = if spec.capture_hidden {
+                                                    ReadoutHiddenCapture::Capture
+                                                } else {
+                                                    ReadoutHiddenCapture::Skip
+                                                };
+                                                let readout_res = r
+                                                    .extract_readout(
+                                                        row_idx,
+                                                        readout_source,
+                                                        &spec.token_ids,
+                                                        hidden_cap,
+                                                    )
+                                                    .map_err(|e| format!("{e:#}"));
+                                                retire_readout_seq(
+                                                    &mut active,
+                                                    p_idx,
+                                                    readout_res,
+                                                    &mut kv,
+                                                    &mut free_slots,
+                                                    &mut reserved_decode_blocks,
+                                                    Some(&stats_tx_thread),
+                                                    Some(&metrics_thread),
+                                                    ReadoutCompletionPath::Live,
+                                                );
+                                            } else {
+                                                let pred_tok = pred_tok_opt.expect(
+                                                    "final prefill chunk must return predicted token",
+                                                );
+                                                if let Some(ref mut c) = active[p_idx].constraint {
+                                                    let _ = c.on_token(pred_tok);
+                                                }
+                                                emit_gb300_tokens_and_retire(
+                                                    &mut active,
+                                                    p_idx,
+                                                    &[pred_tok],
+                                                    &mut kv,
+                                                    &mut free_slots,
+                                                    &mut reserved_decode_blocks,
+                                                    &slot_dspark_steps,
+                                                    &slot_dspark_drafts,
+                                                    &slot_dspark_accepted,
+                                                    &slot_dspark_us,
+                                                    &stats_tx_thread,
+                                                    &metrics_thread,
+                                                );
+                                            }
                                         }
                                     }
                                     Err(e) => {
+                                        r.clear_readout_capture();
                                         let _ = r.flush_async_prefill();
                                         let msg = format!("{e:#}");
                                         error!(error = %msg, "GPU chunked prefill failed");
@@ -1248,7 +1378,7 @@ impl EngineHandle {
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
                                             free_slots.insert(seq.seq_slot);
-                                            let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                            seq.send_error(msg.clone());
                                         }
                                     }
                                 }
@@ -1901,6 +2031,20 @@ impl EngineHandle {
         &self,
         req: GenerationRequest,
     ) -> Result<flume::Receiver<StreamEvent>> {
+        self.submit_with_stop_tokens(req, Vec::new())
+    }
+
+    /// Queues `req` for the engine worker with extra stop token IDs (e.g. `</think>` for
+    /// slow-mode decision reasoning) and returns the stream of its events.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission rejection without queueing, or an error once the worker thread is gone.
+    pub fn submit_with_stop_tokens(
+        &self,
+        req: GenerationRequest,
+        stop_token_ids: Vec<u32>,
+    ) -> Result<flume::Receiver<StreamEvent>> {
         if let Err(msg) =
             self.validate_admission_bounds(req.prompt_tokens.len(), req.max_output_tokens)
         {
@@ -1917,10 +2061,61 @@ impl EngineHandle {
                 req,
                 image_keys,
                 tx,
+                readout_spec: None,
+                readout_tx: None,
+                stop_token_ids,
                 queued_at: Instant::now(),
             })
             .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
         Ok(rx)
+    }
+
+    /// Queues a single-pass zero-output-token prefill readout request for [`ReadoutSpec::token_ids`]
+    /// (and optional Layer-39 normalized hidden state) through the continuous-batching scheduler.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `prompt_tokens` or `spec.token_ids` is empty, if the prompt exceeds the context
+    /// window, or if the engine scheduler has shut down.
+    pub fn submit_readout(
+        &self,
+        mut req: GenerationRequest,
+        spec: ReadoutSpec,
+    ) -> Result<flume::Receiver<std::result::Result<ReadoutOutput, String>>> {
+        ensure!(
+            !req.prompt_tokens.is_empty(),
+            "decision readout requires a non-empty prompt"
+        );
+        ensure!(
+            !spec.token_ids.is_empty(),
+            "decision readout requires at least one candidate token ID"
+        );
+        req.max_output_tokens = 0;
+        req.temperature = 0.0;
+        req.top_p = 1.0;
+        req.structured_output = None;
+        if let Err(msg) = self.validate_admission_bounds(req.prompt_tokens.len(), 0) {
+            self.core.metrics.record_admission_rejection(&msg);
+            anyhow::bail!(msg);
+        }
+        let image_keys = crate::vision::image_span_keys(&req.images);
+        let (tx, _unused_stream_rx) = flume::bounded(1);
+        let (readout_tx, readout_rx) = flume::bounded(1);
+        self.core
+            .submit_tx
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("engine scheduler shut down"))?
+            .send(PendingJob {
+                req,
+                image_keys,
+                tx,
+                readout_spec: Some(spec),
+                readout_tx: Some(readout_tx),
+                stop_token_ids: Vec::new(),
+                queued_at: Instant::now(),
+            })
+            .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
+        Ok(readout_rx)
     }
 }
 
@@ -2053,7 +2248,7 @@ fn admit_waiting_sequences(
     // decode row (preventing e.g. probe pos=8192 from failing a batch or HOL blocking).
     let mut ready = VecDeque::with_capacity(waiting.len());
     while let Some(job) = waiting.pop_front() {
-        if job.tx.is_disconnected() {
+        if job.is_cancelled() {
             continue;
         }
         if let Err(msg) = validate_admission_bounds(
@@ -2061,10 +2256,10 @@ fn admit_waiting_sequences(
             job.req.prompt_tokens.len(),
             job.req.max_output_tokens,
         ) {
-            let _ = job.tx.send(StreamEvent::Error(msg));
+            job.send_error(msg);
             continue;
         }
-        if job.req.max_output_tokens == 0 {
+        if job.req.max_output_tokens == 0 && job.readout_spec.is_none() {
             let _ = job.tx.send(StreamEvent::Finished {
                 finish_reason: "length",
                 prompt_tokens: job.req.prompt_tokens.len(),
@@ -2073,22 +2268,26 @@ fn admit_waiting_sequences(
             });
             continue;
         }
-        let eff_out = effective_output_budget(mode, &job.req);
+        let eff_out = if job.readout_spec.is_some() {
+            0
+        } else {
+            effective_output_budget(mode, &job.req)
+        };
         let Some(total_tokens) = job.req.prompt_tokens.len().checked_add(eff_out) else {
-            let _ = job.tx.send(StreamEvent::Error(format!(
+            job.send_error(format!(
                 "context length overflow: prompt_tokens ({}) + max_output_tokens ({}) overflows usize",
                 job.req.prompt_tokens.len(),
                 eff_out
-            )));
+            ));
             continue;
         };
         let total_blocks = total_tokens.div_ceil(KV_BLOCK_TOKENS);
         if total_blocks > kv.num_blocks() {
-            let _ = job.tx.send(StreamEvent::Error(format!(
+            job.send_error(format!(
                 "KV cache capacity exceeded: request requires {total_blocks} blocks ({total_tokens} tokens) but pool has {} blocks ({} tokens)",
                 kv.num_blocks(),
                 kv.num_blocks().saturating_mul(KV_BLOCK_TOKENS)
-            )));
+            ));
             continue;
         }
         ready.push_back(job);
@@ -2101,11 +2300,15 @@ fn admit_waiting_sequences(
         let Some(job) = ready.pop_front() else {
             break;
         };
-        if job.tx.is_disconnected() {
+        if job.is_cancelled() {
             continue;
         }
 
-        let eff_out = effective_output_budget(mode, &job.req);
+        let eff_out = if job.readout_spec.is_some() {
+            0
+        } else {
+            effective_output_budget(mode, &job.req)
+        };
         let total_tokens = job.req.prompt_tokens.len().saturating_add(eff_out);
         let total_prompt_blocks = job.req.prompt_tokens.len().div_ceil(KV_BLOCK_TOKENS);
         let total_blocks = total_tokens.div_ceil(KV_BLOCK_TOKENS);
@@ -2122,9 +2325,9 @@ fn admit_waiting_sequences(
         if total_new_blocks_needed > available_free_blocks {
             kv.release_blocks(&blocks);
             if active.is_empty() {
-                let _ = job.tx.send(StreamEvent::Error(format!(
+                job.send_error(format!(
                     "KV cache pool exhausted: request needs {total_new_blocks_needed} new blocks, only {available_free_blocks} available"
-                )));
+                ));
                 continue;
             }
             deferred.push_back(job);
@@ -2157,9 +2360,7 @@ fn admit_waiting_sequences(
         if alloc_failed {
             kv.release_blocks(&blocks);
             if active.is_empty() {
-                let _ = job
-                    .tx
-                    .send(StreamEvent::Error("KV cache pool exhausted during admission".to_string()));
+                job.send_error("KV cache pool exhausted during admission".to_string());
                 continue;
             }
             deferred.push_back(job);
@@ -2174,7 +2375,9 @@ fn admit_waiting_sequences(
 
         *reserved_decode_blocks += decode_blocks_reserved;
         let last_tok = *job.req.prompt_tokens.first().unwrap_or(&ds41::BOS_TOKEN_ID);
-        let scripted = if matches!(mode, EngineMode::Mock | EngineMode::Gb300Probe) {
+        let scripted = if job.readout_spec.is_none()
+            && matches!(mode, EngineMode::Mock | EngineMode::Gb300Probe)
+        {
             Some(build_coding_agent_chunks(
                 MockScript::from_request(&job.req),
                 job.req.max_output_tokens,
@@ -2199,6 +2402,9 @@ fn admit_waiting_sequences(
             req: job.req,
             image_keys: job.image_keys,
             tx: job.tx,
+            readout_spec: job.readout_spec,
+            readout_tx: job.readout_tx,
+            stop_token_ids: job.stop_token_ids,
             kv_blocks: blocks,
             reserved_decode_blocks: decode_blocks_reserved,
             cached_tokens,
@@ -2224,7 +2430,7 @@ fn admit_waiting_sequences(
 }
 
 fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
-    waiting.retain(|job| !job.tx.is_disconnected());
+    waiting.retain(|job| !job.is_cancelled());
 }
 
 /// Read Linux cgroup v2 non-reclaimable memory (`anon + kernel + shmem`) vs `memory.max` and
@@ -2356,7 +2562,7 @@ fn prune_cancelled_active(
 ) {
     let mut i = 0usize;
     while i < active.len() {
-        if active[i].tx.is_disconnected() {
+        if active[i].is_cancelled() {
             let cancelled = active.swap_remove(i);
             if let Some(m) = metrics {
                 record_aborted_seq(
@@ -2397,6 +2603,52 @@ fn deliver_step_and_retire(
 ) {
     let now = Instant::now();
     for i in (0..active.len()).rev() {
+        if let Some(ref spec) = active[i].readout_spec {
+            let prompt_seed = active[i]
+                .req
+                .prompt_tokens
+                .iter()
+                .fold(0x811c_9dc5_u64, |acc, &t| {
+                    (acc ^ u64::from(t)).wrapping_mul(0x0100_0193)
+                });
+            let logits: Vec<f32> = spec
+                .token_ids
+                .iter()
+                .enumerate()
+                .map(|(k, &tid)| {
+                    let h = (prompt_seed ^ u64::from(tid).wrapping_mul(0x9e37_79b9))
+                        .wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                    let bucket = u32::try_from((h >> 56) & 0xff).unwrap_or(0);
+                    let frac = f64::from(bucket) / 255.0;
+                    // Deterministic bounded logit in [-1.5, 2.5], slight bump on index 0 for stable tests.
+                    let base = -1.5 + 3.5 * frac + if k == 0 { 0.5 } else { 0.0 };
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        clippy::as_conversions,
+                        reason = "bounded mock logit in [-1.5, 2.5] converts cleanly to f32"
+                    )]
+                    let v = base as f32;
+                    v
+                })
+                .collect();
+            let hidden = if spec.capture_hidden {
+                Some(vec![0.0_f32; ds41::HIDDEN_SIZE])
+            } else {
+                None
+            };
+            retire_readout_seq(
+                active,
+                i,
+                Ok((logits, hidden)),
+                kv,
+                free_slots,
+                reserved_decode_blocks,
+                stats_tx,
+                metrics,
+                ReadoutCompletionPath::Mock,
+            );
+            continue;
+        }
         let seq = &mut active[i];
         let mut finished_reason: Option<&'static str> = None;
         let mut generated_token = false;
@@ -2422,22 +2674,26 @@ fn deliver_step_and_retire(
                     .and_then(|t| t.encode(&chunk).ok())
                     .and_then(|v| v.first().copied())
                     .unwrap_or(100);
-                seq.last_token = tid;
-                seq.pos += 1;
-                seq.generated += 1;
-                generated_token = true;
-                if seq
-                    .tx
-                    .send(StreamEvent::Token {
-                        token_id: tid,
-                        text_override: Some(chunk),
-                    })
-                    .is_err()
-                {
-                    finished_reason = Some("cancelled");
-                }
-                if seq.generated >= seq.req.max_output_tokens {
-                    finished_reason = Some("length");
+                if !seq.req.ignore_eos && seq.stop_token_ids.contains(&tid) {
+                    finished_reason = Some("stop");
+                } else {
+                    seq.last_token = tid;
+                    seq.pos += 1;
+                    seq.generated += 1;
+                    generated_token = true;
+                    if seq
+                        .tx
+                        .send(StreamEvent::Token {
+                            token_id: tid,
+                            text_override: Some(chunk),
+                        })
+                        .is_err()
+                    {
+                        finished_reason = Some("cancelled");
+                    }
+                    if seq.generated >= seq.req.max_output_tokens {
+                        finished_reason = Some("length");
+                    }
                 }
             } else {
                 finished_reason = Some("stop");
@@ -2471,7 +2727,8 @@ fn deliver_step_and_retire(
                 seq.generated += 1;
                 generated_token = true;
 
-                let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
+                let is_eos = !seq.req.ignore_eos
+                    && (next_tok == ds41::EOS_TOKEN_ID || seq.stop_token_ids.contains(&next_tok));
                 if is_eos {
                     finished_reason = Some("stop");
                 } else {
@@ -2669,6 +2926,93 @@ fn compute_shared_prefix_target(
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadoutCompletionPath {
+    Live,
+    Mock,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retiring a readout sequence updates active list, KV pool, free slots, stats bus, and metrics together"
+)]
+fn retire_readout_seq(
+    active: &mut Vec<ActiveSeq>,
+    idx: usize,
+    readout_res: std::result::Result<(Vec<f32>, Option<Vec<f32>>), String>,
+    kv: &mut PagedKvAllocator,
+    free_slots: &mut BTreeSet<usize>,
+    reserved_decode_blocks: &mut usize,
+    stats_tx: Option<&StatsBus>,
+    metrics: Option<&EngineMetrics>,
+    path: ReadoutCompletionPath,
+) {
+    let done = active.swap_remove(idx);
+    let fin_now = Instant::now();
+    let e2e_secs = fin_now.saturating_duration_since(done.queued_at).as_secs_f64();
+    let elapsed_ms = fin_now.saturating_duration_since(done.started_at).as_secs_f64() * 1000.0;
+    let queue_secs = done
+        .started_at
+        .saturating_duration_since(done.queued_at)
+        .as_secs_f64();
+    let prefill_secs = fin_now.saturating_duration_since(done.started_at).as_secs_f64();
+    let ttft_secs = e2e_secs;
+    let finish_reason = if readout_res.is_ok() { "stop" } else { "error" };
+    let prompt_tokens = done.req.prompt_tokens.len();
+    let cached_tokens = done.cached_tokens;
+
+    if let Some(m) = metrics {
+        let comp = RequestCompletion {
+            prompt_tokens,
+            cached_tokens,
+            output_tokens: 0,
+            max_output_tokens: 0,
+            finish_reason,
+            queue_secs,
+            prefill_secs,
+            ttft_secs,
+            decode_secs: 0.0,
+            e2e_secs,
+            dspark_steps: 0,
+            dspark_draft_tokens: 0,
+            dspark_accepted: 0,
+        };
+        match path {
+            ReadoutCompletionPath::Live => m.record_request_finished_live(&comp),
+            ReadoutCompletionPath::Mock => m.record_request_finished(&comp),
+        }
+    }
+    if let Some(tx) = stats_tx {
+        tx.send(&RequestStats {
+            request_id: done.req.request_id.clone(),
+            prompt_tokens,
+            cached_tokens,
+            output_tokens: 0,
+            finish_reason,
+            elapsed_ms,
+            dspark_steps: 0,
+            dspark_accepted: 0,
+            avg_tok_per_step: 1.0,
+            draft_ms: 0.0,
+            verify_ms: 0.0,
+            seed_ms: 0.0,
+        });
+    }
+    kv.release_blocks(&done.kv_blocks);
+    *reserved_decode_blocks = reserved_decode_blocks.saturating_sub(done.reserved_decode_blocks);
+    free_slots.insert(done.seq_slot);
+
+    if let Some(rtx) = done.readout_tx {
+        let payload = readout_res.map(|(token_logits, hidden_state)| ReadoutOutput {
+            token_logits,
+            hidden_state,
+            prompt_tokens,
+            cached_tokens,
+        });
+        let _ = rtx.send(payload);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "retirement mutates active rows, KV blocks, free slots and stats in one pass by design"
@@ -2720,7 +3064,8 @@ fn emit_gb300_tokens_and_retire(
         seq.generated += 1;
         step_generated += 1;
         generated_any = true;
-        let is_eos = !seq.req.ignore_eos && next_tok == ds41::EOS_TOKEN_ID;
+        let is_eos = !seq.req.ignore_eos
+            && (next_tok == ds41::EOS_TOKEN_ID || seq.stop_token_ids.contains(&next_tok));
         if is_eos {
             finished_reason = Some("stop");
             break;
@@ -2979,6 +3324,9 @@ mod tests {
                 structured_output: None,
             },
             tx: active_tx,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
             kv_blocks: vec![b0, b1],
             reserved_decode_blocks: 1,
             cached_tokens: 0,
@@ -3022,6 +3370,9 @@ mod tests {
                 structured_output: None,
             },
             tx: wait_drop_tx,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
@@ -3041,6 +3392,9 @@ mod tests {
                 structured_output: None,
             },
             tx: wait_live_tx,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
@@ -3099,6 +3453,9 @@ mod tests {
                 structured_output: None,
                 },
                 tx: tx_a,
+                readout_spec: None,
+                readout_tx: None,
+                stop_token_ids: Vec::new(),
                 kv_blocks: vec![ba],
                 reserved_decode_blocks: 0,
                 cached_tokens: 0,
@@ -3138,6 +3495,9 @@ mod tests {
                 structured_output: None,
                 },
                 tx: tx_b,
+                readout_spec: None,
+                readout_tx: None,
+                stop_token_ids: Vec::new(),
                 kv_blocks: vec![bb],
                 reserved_decode_blocks: 0,
                 cached_tokens: 0,
@@ -3252,6 +3612,9 @@ mod tests {
                 structured_output: None,
                     },
                     tx,
+                    readout_spec: None,
+                    readout_tx: None,
+                    stop_token_ids: Vec::new(),
                     image_keys: Vec::new(),
                     queued_at: Instant::now(),
                 },
@@ -3394,6 +3757,9 @@ mod tests {
                 structured_output: None,
             },
             tx,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
             kv_blocks: vec![b0],
             reserved_decode_blocks: 0,
             cached_tokens: 0,
@@ -3462,6 +3828,9 @@ mod tests {
                 structured_output: None,
             },
             tx: tx_zero,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
@@ -3481,6 +3850,9 @@ mod tests {
                 structured_output: None,
             },
             tx: tx_peer,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
             queued_at: Instant::now(),
         });
@@ -3538,6 +3910,9 @@ mod tests {
                 structured_output: None,
                     },
                     tx,
+                    readout_spec: None,
+                    readout_tx: None,
+                    stop_token_ids: Vec::new(),
                     image_keys: Vec::new(),
                     queued_at: Instant::now(),
                 },
@@ -3609,6 +3984,9 @@ mod tests {
                     structured_output: None,
                 },
                 tx,
+                readout_spec: None,
+                readout_tx: None,
+                stop_token_ids: Vec::new(),
                 image_keys: Vec::new(),
                 queued_at: Instant::now(),
             });
@@ -3671,6 +4049,9 @@ mod tests {
                 },
                 image_keys: Vec::new(),
                 tx: tx_b,
+                readout_spec: None,
+                readout_tx: None,
+                stop_token_ids: Vec::new(),
                 kv_blocks: vec![bb],
                 reserved_decode_blocks: 1,
                 cached_tokens: 0,
@@ -3708,6 +4089,9 @@ mod tests {
                 },
                 image_keys: Vec::new(),
                 tx: tx_a,
+                readout_spec: None,
+                readout_tx: None,
+                stop_token_ids: Vec::new(),
                 kv_blocks: vec![ba],
                 reserved_decode_blocks: 0,
                 cached_tokens: 0,
@@ -3950,5 +4334,82 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
         }
+    }
+
+    #[test]
+    fn mock_submit_readout_returns_logits_and_optional_hidden() {
+        let engine = EngineHandle::spawn(EngineMode::Mock, &PathBuf::new(), 4, None)
+            .expect("spawn mock engine");
+        let rx = engine
+            .submit_readout(
+                GenerationRequest {
+                    request_id: "readout-1".into(),
+                    prompt_tokens: vec![1, 2, 3, 4, 5],
+                    max_output_tokens: 0,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: false,
+                    has_tools: false,
+                    thinking_enabled: false,
+                    images: Vec::new(),
+                    structured_output: None,
+                },
+                ReadoutSpec {
+                    token_ids: vec![10, 20, 30],
+                    capture_hidden: true,
+                },
+            )
+            .expect("submit readout");
+        let out = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("recv readout")
+            .expect("readout succeeded");
+        assert_eq!(out.token_logits.len(), 3, "one logit per requested token");
+        assert_eq!(out.prompt_tokens, 5, "prompt tokens reported accurately");
+        let hidden = out.hidden_state.expect("hidden state captured when requested");
+        assert_eq!(hidden.len(), ds41::HIDDEN_SIZE, "hidden vector has 5120 dims");
+    }
+
+    #[test]
+    fn mock_submit_with_stop_tokens_stops_early() {
+        let engine = EngineHandle::spawn(EngineMode::Mock, &PathBuf::new(), 2, None)
+            .expect("spawn mock engine");
+        // Without a tokenizer, mock chunks emit synthetic token_id 100; stopping on 100 halts immediately.
+        let rx = engine
+            .submit_with_stop_tokens(
+                GenerationRequest {
+                    request_id: "stop-tok-1".into(),
+                    prompt_tokens: vec![1, 2, 3],
+                    max_output_tokens: 32,
+                    temperature: 0.0,
+                    top_p: 1.0,
+                    seed: None,
+                    ignore_eos: false,
+                    has_tools: false,
+                    thinking_enabled: true,
+                    images: Vec::new(),
+                    structured_output: None,
+                },
+                vec![100],
+            )
+            .expect("submit with stop tokens");
+        let mut emitted = 0usize;
+        let mut finish_reason = "";
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            match ev {
+                StreamEvent::Token { .. } => emitted += 1,
+                StreamEvent::Finished {
+                    finish_reason: r, ..
+                } => {
+                    finish_reason = r;
+                    break;
+                }
+                StreamEvent::Error(e) => panic!("unexpected error: {e}"),
+                StreamEvent::PromptStats { .. } => {}
+            }
+        }
+        assert_eq!(emitted, 0, "stop token on first chunk must halt before emitting");
+        assert_eq!(finish_reason, "stop", "stop token sets finish_reason to stop");
     }
 }

@@ -876,6 +876,8 @@ pub enum DispatchResult {
     CollectResponses(crate::ResponsesSseJob),
     /// Collect a non-streaming `/v1/chat/completions` job while monitoring the client socket for EOF/RST.
     CollectChat(crate::chat::ChatSseJob),
+    /// Collect a native `/v1/decisions`, `/v1/systemone`, or `/v1/decisions/batch` job while monitoring the client socket for EOF/RST.
+    CollectDecision(crate::decision::DecisionJob),
     /// Stream `/v1/responses` SSE from the engine.
     StreamResponses(crate::ResponsesSseJob),
     /// Stream `/v1/chat/completions` SSE from the engine.
@@ -888,6 +890,7 @@ impl Debug for DispatchResult {
             Self::Response(_) => "DispatchResult::Response",
             Self::CollectResponses(_) => "DispatchResult::CollectResponses",
             Self::CollectChat(_) => "DispatchResult::CollectChat",
+            Self::CollectDecision(_) => "DispatchResult::CollectDecision",
             Self::StreamResponses(_) => "DispatchResult::StreamResponses",
             Self::StreamChat(_) => "DispatchResult::StreamChat",
         })
@@ -1102,6 +1105,22 @@ async fn handle_connection(
                     tracing::debug!(
                         path = %metric_handler,
                         "client disconnected during non-streaming chat completion; aborted engine job"
+                    );
+                    return;
+                };
+                resp
+            }
+            DispatchResult::CollectDecision(job) => {
+                let Some(resp) = collect_or_abort_on_disconnect(
+                    &stream,
+                    crate::decision::execute_decision_job(job),
+                )
+                .await
+                else {
+                    state.engine.metrics().record_http(&metric_handler, 499);
+                    tracing::debug!(
+                        path = %metric_handler,
+                        "client disconnected during decision request; aborted engine job"
                     );
                     return;
                 };

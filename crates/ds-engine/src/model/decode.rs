@@ -765,8 +765,11 @@ impl Gb300ModelRunner {
         let mut next_tokens = vec![0u32; b];
         let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
+        let force_full = self.force_full_logits;
+        self.force_full_logits = false;
         if self.head_weight.is_some() && self.tp.rank == 0 {
-            let need_full_logits = mask_rows > 0 || temperatures.iter().any(|&t| t > 1e-4);
+            let need_full_logits =
+                mask_rows > 0 || force_full || temperatures.iter().any(|&t| t > 1e-4);
             if self.tp.world_size > 1 && need_full_logits && !use_ag_graph {
                 self.gather_full_logits(b)?;
             }

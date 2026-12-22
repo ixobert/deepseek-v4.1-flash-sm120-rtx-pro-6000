@@ -6,6 +6,7 @@
 mod bootstrap;
 mod chat;
 mod d1_proxy;
+pub mod decision;
 pub mod http;
 pub mod sse_fsm;
 
@@ -108,8 +109,19 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
         }
         ("POST", "/v1/responses") => create_response_route(&state, &req.body),
         ("POST", "/v1/chat/completions") => chat::create_chat_completion_route(&state, &req.body),
-        ("POST", "/v1/decisions" | "/v1/systemone" | "/v1/decisions/batch") => {
-            d1_proxy::forward_decision_route(&req.path, req.body).await
+        ("POST", "/v1/decisions" | "/v1/systemone") => {
+            if decision::targets_legacy_d1_sidecar(&req.body) {
+                d1_proxy::forward_decision_route(&req.path, req.body).await
+            } else {
+                decision::create_decision_route(&state, &req.body)
+            }
+        }
+        ("POST", "/v1/decisions/batch") => {
+            if decision::targets_legacy_d1_sidecar(&req.body) {
+                d1_proxy::forward_decision_route(&req.path, req.body).await
+            } else {
+                decision::create_batch_decision_route(&state, &req.body)
+            }
         }
         ("POST", "/v1/embeddings") => {
             d1_proxy::forward_embedding_route(&req.path, req.body).await

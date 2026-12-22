@@ -2030,6 +2030,32 @@ impl TpConfig {
     }
 }
 
+/// Whether decision readout extraction should also copy Layer-39 normalized `h_norm` to host.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "two-valued readout option (logits only vs logits + hidden state)"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadoutHiddenCapture {
+    /// Extract candidate FP32 logits only.
+    Skip,
+    /// Extract candidate FP32 logits plus the `[5,120]` Layer-39 pre-`lm_head` hidden vector.
+    Capture,
+}
+
+/// Which runner scratch buffer holds the final-position `h_norm` / logits for readout extraction.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of the two prefill execution paths (`PrefillScratch` vs small-chunk `ScratchBuffers`)"
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReadoutBufferSource {
+    /// `forward_real_prefill_large` / packed suffix prefill (`PrefillScratch`, row 0 or seq row).
+    LargePrefill,
+    /// Small-chunk `forward_real_step` (`ScratchBuffers`, row `k - 1`).
+    SmallChunk,
+}
+
 /// Real DeepSeek-V4.1-Flash-1214 runner on NVIDIA SM120 Blackwell (single-GPU or TP=4/EP=4 rank).
 #[derive(Debug)]
 pub struct Gb300ModelRunner {
@@ -2181,6 +2207,14 @@ pub struct Gb300ModelRunner {
     pub swap_step_clock: u32,
     /// Non-zero when at least one row in `scratch.d_logit_mask` is armed for the next decode step.
     logit_mask_rows: usize,
+    /// When `true`, force Rank 0 to gather full-vocab FP32 logits in `forward_real_step` even on greedy `T == 0`.
+    force_full_logits: bool,
+    /// When `true`, copy Layer-39 `h_norm` (`[HIDDEN_SIZE]` BF16) to host before DSpark overwrites `prefill.h_norm`.
+    capture_readout_hidden: bool,
+    /// Captured Layer-39 pre-`lm_head` normalized hidden vector (`[HIDDEN_SIZE]` BF16) from the last large prefill.
+    last_readout_hidden_bf16: Vec<u16>,
+    /// Lazily allocated `[VOCAB_SIZE]` host staging buffer for zero-kernel FP32 decision readout extraction.
+    readout_logits_host: Vec<f32>,
     /// Deferred post-boot CUDA Graph / cuBLASLt warmup queue drained incrementally on idle ticks.
     idle_warmup_queue: VecDeque<IdleWarmupTask>,
     /// Cumulative observed GPU expert hits `[num_layers][384]` persisted to
@@ -3580,6 +3614,10 @@ impl Gb300ModelRunner {
             in_warmup: false,
             swap_step_clock: 0,
             logit_mask_rows: 0,
+            force_full_logits: false,
+            capture_readout_hidden: false,
+            last_readout_hidden_bf16: Vec::new(),
+            readout_logits_host: Vec::new(),
             idle_warmup_queue: VecDeque::new(),
             cumulative_expert_hits: Vec::new(),
             loaded_hbm_experts: hbm_exp,
@@ -4260,6 +4298,10 @@ impl Gb300ModelRunner {
             in_warmup: false,
             swap_step_clock: 0,
             logit_mask_rows: 0,
+            force_full_logits: false,
+            capture_readout_hidden: false,
+            last_readout_hidden_bf16: Vec::new(),
+            readout_logits_host: Vec::new(),
             idle_warmup_queue: VecDeque::new(),
             cumulative_expert_hits: seed_cache
                 .unwrap_or_else(|| vec![vec![0u64; ds41::N_ROUTED_EXPERTS]; ds41::NUM_HIDDEN_LAYERS]),
@@ -4273,6 +4315,155 @@ impl Gb300ModelRunner {
     /// Attach shared lock-free `EngineMetrics` for live flight-recorder & stall watchdog telemetry.
     pub fn set_metrics(&mut self, metrics: Arc<EngineMetrics>) {
         self.metrics = Some(metrics);
+    }
+
+    /// Arm single-pass decision readout capture for the upcoming final prefill chunk.
+    ///
+    /// Guarantees full-vocab FP32 logits are gathered into `scratch.logits` on Rank 0 even when
+    /// running greedy (`temperature == 0`) on the `k < 64` CUDA-Graph path, and optionally
+    /// snapshots Layer-39 `h_norm` before `DSpark` KV seeding reuses `prefill.h_norm`.
+    pub fn arm_readout_capture(&mut self, hidden: ReadoutHiddenCapture) {
+        self.force_full_logits = true;
+        self.capture_readout_hidden = matches!(hidden, ReadoutHiddenCapture::Capture);
+        self.last_readout_hidden_bf16.clear();
+    }
+
+    /// Clear any armed readout flags (called after an error or non-final chunk).
+    pub fn clear_readout_capture(&mut self) {
+        self.force_full_logits = false;
+        self.capture_readout_hidden = false;
+        self.last_readout_hidden_bf16.clear();
+    }
+
+    /// Reports which prefill buffer `forward_real_prefill_chunk` populates for `(start_pos, k)`
+    /// and `encoded_images`.
+    #[inline]
+    pub fn prefill_readout_source(
+        &self,
+        start_pos: usize,
+        k: usize,
+        encoded_images: Option<&[crate::vision::EncodedImage]>,
+    ) -> ReadoutBufferSource {
+        let chunk_end = start_pos.saturating_add(k);
+        let has_img = encoded_images.is_some_and(|imgs| {
+            imgs.iter()
+                .any(|im| im.start < chunk_end && im.start.saturating_add(im.data.span_len) > start_pos)
+        });
+        if (k >= 64 || has_img) && self.prefill_scratch.is_some() {
+            ReadoutBufferSource::LargePrefill
+        } else {
+            ReadoutBufferSource::SmallChunk
+        }
+    }
+
+    /// Extract exact FP32 logits for `token_ids` (and optional `[HIDDEN_SIZE]` normalized hidden
+    /// state) from `row_idx` of the most recently completed final prefill step on Rank 0.
+    ///
+    /// # Errors
+    ///
+    /// Fails if invoked on a follower rank, without an LM head, with an out-of-range row/token ID,
+    /// or if CUDA D2H copy fails.
+    pub fn extract_readout(
+        &mut self,
+        row_idx: usize,
+        source: ReadoutBufferSource,
+        token_ids: &[u32],
+        hidden: ReadoutHiddenCapture,
+    ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
+        ensure!(
+            self.tp.rank == 0 && self.head_weight.is_some(),
+            "decision readout requires Rank 0 with loaded LM head"
+        );
+        let vocab = ds41::VOCAB_SIZE;
+        let row_off = row_idx
+            .checked_mul(vocab)
+            .ok_or_else(|| anyhow::anyhow!("readout row offset overflow for row {row_idx}"))?;
+        ensure!(
+            row_off.saturating_add(vocab) <= self.scratch.logits.len(),
+            "readout row {row_idx} exceeds scratch.logits capacity"
+        );
+        if self.readout_logits_host.len() != vocab {
+            self.readout_logits_host.resize(vocab, 0.0);
+        }
+        let logits_bytes = std::mem::size_of_val(self.readout_logits_host.as_slice());
+        // SAFETY: `row_off + vocab <= scratch.logits.len()` is checked above; `readout_logits_host`
+        // is a disjoint `[vocab]` host buffer synced on `self.stream` before being read below.
+        let src_ptr = unsafe { self.scratch.logits.as_ptr().add(row_off) };
+        check_cuda(
+            // SAFETY: valid device and host pointers for `logits_bytes` on `self.stream`.
+            unsafe {
+                ffi::ds_cuda_memcpy_d2h(
+                    self.readout_logits_host.as_mut_ptr().cast(),
+                    src_ptr.cast(),
+                    logits_bytes,
+                    self.stream.raw(),
+                )
+            },
+            "extract_readout_logits_d2h",
+        )?;
+        self.stream.sync()?;
+
+        let mut out_logits = Vec::with_capacity(token_ids.len());
+        for &tid in token_ids {
+            let idx = id_usize(tid);
+            ensure!(
+                idx < vocab,
+                "readout token_id {tid} exceeds vocab size {vocab}"
+            );
+            out_logits.push(self.readout_logits_host[idx]);
+        }
+
+        let hidden_state = match hidden {
+            ReadoutHiddenCapture::Skip => None,
+            ReadoutHiddenCapture::Capture => {
+                let d = ds41::HIDDEN_SIZE;
+                let bf16_vec: Vec<u16> = match source {
+                    ReadoutBufferSource::LargePrefill => {
+                        ensure!(
+                            self.last_readout_hidden_bf16.len() >= d,
+                            "captured prefill hidden state missing (got {} elements, expected {d})",
+                            self.last_readout_hidden_bf16.len()
+                        );
+                        self.last_readout_hidden_bf16[..d].to_vec()
+                    }
+                    ReadoutBufferSource::SmallChunk => {
+                        let h_off = row_idx
+                            .checked_mul(d)
+                            .ok_or_else(|| anyhow::anyhow!("readout hidden row offset overflow"))?;
+                        ensure!(
+                            h_off.saturating_add(d) <= self.scratch.h_norm.len(),
+                            "readout hidden row {row_idx} exceeds scratch.h_norm capacity"
+                        );
+                        let mut h_bf16 = vec![0u16; d];
+                        let h_bytes = std::mem::size_of_val(h_bf16.as_slice());
+                        // SAFETY: `h_off + d <= scratch.h_norm.len()` is checked above.
+                        let h_src = unsafe { self.scratch.h_norm.as_ptr().add(h_off) };
+                        check_cuda(
+                            // SAFETY: valid device and host pointers for `h_bytes` on `self.stream`.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_d2h(
+                                    h_bf16.as_mut_ptr().cast(),
+                                    h_src.cast(),
+                                    h_bytes,
+                                    self.stream.raw(),
+                                )
+                            },
+                            "extract_readout_hidden_d2h",
+                        )?;
+                        self.stream.sync()?;
+                        h_bf16
+                    }
+                };
+                let h_f32: Vec<f32> = bf16_vec
+                    .into_iter()
+                    .map(|bits| half::bf16::from_bits(bits).to_f32())
+                    .collect();
+                Some(h_f32)
+            }
+        };
+
+        self.clear_readout_capture();
+        Ok((out_logits, hidden_state))
     }
 
     /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) before

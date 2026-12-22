@@ -3978,6 +3978,11 @@ impl Gb300ModelRunner {
                     },
                     "prefill_argmax_last_tok",
                 )?;
+                if self.capture_readout_hidden && self.tp.rank == 0 {
+                    let mut h_bf16 = vec![0u16; ds41::HIDDEN_SIZE];
+                    prefill.h_norm.copy_prefix_to_host(&mut h_bf16, &self.stream)?;
+                    self.last_readout_hidden_bf16 = h_bf16;
+                }
             }
 
         // 4. Tail-only DSpark KV seeding (<=512 trailing tokens from dspark_main_hidden,
@@ -4190,6 +4195,8 @@ impl Gb300ModelRunner {
             self.prefill_async_in_flight = false;
             let masked = self.logit_mask_rows > 0;
             self.logit_mask_rows = 0;
+            self.force_full_logits = false;
+            self.capture_readout_hidden = false;
             if self.head_weight.is_some() && self.tp.rank == 0 {
                 if masked {
                     let s = self.stream.raw();
