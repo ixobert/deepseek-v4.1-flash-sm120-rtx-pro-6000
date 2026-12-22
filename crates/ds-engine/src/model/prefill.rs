@@ -1300,6 +1300,12 @@ impl Gb300ModelRunner {
                             wait_engram(eng.layer_hash_idx)?;
                         }
                         let (so, sub_m) = halves[half_idx];
+                        debug_assert!(
+                            sub_m * eng.wkv.n <= prefill.q_or_shared.len(),
+                            "engram kv_proj shard ({sub_m} x {}) exceeds q_or_shared len {}",
+                            eng.wkv.n,
+                            prefill.q_or_shared.len()
+                        );
                         check_cuda(
                             #[expect(
                                 clippy::multiple_unsafe_ops_per_block,
@@ -1322,29 +1328,62 @@ impl Gb300ModelRunner {
                             },
                             "prefill_mb_engram_wkv",
                         )?;
-                        check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "offset into `h_a`/`d_token_ids` and kernel launch on `cs`"
-                            )]
-                            // SAFETY: disjoint half `[so..so+sub_m)` of `h_a`, queued on `cs`.
-                            unsafe {
-                                ffi::ds_engram_gate_masked_bf16(
-                                    h_a.add(so * hc_u * d_u),
-                                    prefill.q_or_shared.as_ptr(),
-                                    eng.q_weight.as_ptr(),
-                                    eng.k_weight.as_ptr(),
-                                    in_bank.d_token_ids.as_ptr().add(so),
-                                    ds41::IMAGE_TOKEN_ID,
-                                    count_i32(sub_m),
-                                    d,
-                                    hc,
-                                    ds41::RMS_NORM_EPS,
-                                    cs_raw,
-                                )
-                            },
-                            "prefill_mb_engram_gate",
-                        )?;
+                        if self.engram_wkv_sharded {
+                            // Strictly serialize P2P Engram gate onto `ps_st` in lockstep across all 4 ranks!
+                            self.ev_mb_idx_ready.record(cs)?;
+                            self.ev_mb_idx_ready.wait_on(ps_st)?;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "offset into `h_a`/`d_token_ids` and P2P gate launch on `ps_st`"
+                                )]
+                                // SAFETY: disjoint half `[so..so+sub_m)` of `h_a`, serialized via
+                                // `ev_mb_idx_ready`/`ev_mb_idx_done` onto `ps_st`.
+                                unsafe {
+                                    ffi::ds_p2p_engram_gate_sharded_bf16(
+                                        count_i32(self.tp.rank),
+                                        h_a.add(so * hc_u * d_u),
+                                        prefill.q_or_shared.as_ptr(),
+                                        eng.q_weight.as_ptr(),
+                                        eng.k_weight.as_ptr(),
+                                        in_bank.d_token_ids.as_ptr().add(so),
+                                        ds41::IMAGE_TOKEN_ID,
+                                        count_i32(sub_m),
+                                        d,
+                                        hc,
+                                        ds41::RMS_NORM_EPS,
+                                        ps_raw,
+                                    )
+                                },
+                                "prefill_mb_engram_gate_sharded",
+                            )?;
+                            self.ev_mb_idx_done.record(ps_st)?;
+                            self.ev_mb_idx_done.wait_on(cs)?;
+                        } else {
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "offset into `h_a`/`d_token_ids` and kernel launch on `cs`"
+                                )]
+                                // SAFETY: disjoint half `[so..so+sub_m)` of `h_a`, queued on `cs`.
+                                unsafe {
+                                    ffi::ds_engram_gate_masked_bf16(
+                                        h_a.add(so * hc_u * d_u),
+                                        prefill.q_or_shared.as_ptr(),
+                                        eng.q_weight.as_ptr(),
+                                        eng.k_weight.as_ptr(),
+                                        in_bank.d_token_ids.as_ptr().add(so),
+                                        ds41::IMAGE_TOKEN_ID,
+                                        count_i32(sub_m),
+                                        d,
+                                        hc,
+                                        ds41::RMS_NORM_EPS,
+                                        cs_raw,
+                                    )
+                                },
+                                "prefill_mb_engram_gate",
+                            )?;
+                        }
                         if half_idx == 1 && eng.layer_hash_idx == 1 {
                             // Both halves finished Layer-14 Engram reads -> release bank for next chunk!
                             in_bank.engram_done_ev.record(cs)?;
@@ -2562,29 +2601,56 @@ impl Gb300ModelRunner {
                         },
                         "prefill_engram_wkv",
                     )?;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                        )]
-                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                        unsafe {
-                            ffi::ds_engram_gate_masked_bf16(
-                                h_a.add(so * hc_u * d_u),
-                                prefill.q_or_shared.as_ptr(),
-                                eng.q_weight.as_ptr(),
-                                eng.k_weight.as_ptr(),
-                                in_bank.d_token_ids.as_ptr().add(so),
-                                ds41::IMAGE_TOKEN_ID,
-                                count_i32(sub_m),
-                                d,
-                                hc,
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "prefill_engram_gate",
-                    )?;
+                    if self.engram_wkv_sharded {
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "strip offset arithmetic and P2P gate launch are one stream step"
+                            )]
+                            // SAFETY: live device buffers sized for `k` on stream `s`, with `engram.wkv` sharded across TP=4.
+                            unsafe {
+                                ffi::ds_p2p_engram_gate_sharded_bf16(
+                                    count_i32(self.tp.rank),
+                                    h_a.add(so * hc_u * d_u),
+                                    prefill.q_or_shared.as_ptr(),
+                                    eng.q_weight.as_ptr(),
+                                    eng.k_weight.as_ptr(),
+                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    ds41::IMAGE_TOKEN_ID,
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "prefill_engram_gate_sharded",
+                        )?;
+                    } else {
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                            )]
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_engram_gate_masked_bf16(
+                                    h_a.add(so * hc_u * d_u),
+                                    prefill.q_or_shared.as_ptr(),
+                                    eng.q_weight.as_ptr(),
+                                    eng.k_weight.as_ptr(),
+                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    ds41::IMAGE_TOKEN_ID,
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "prefill_engram_gate",
+                        )?;
+                    }
                     so += sub_m;
                 }
                 if eng.layer_hash_idx == 1 {
@@ -5109,29 +5175,56 @@ impl Gb300ModelRunner {
                         },
                         "packed_prefill_engram_wkv",
                     )?;
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "strip offset arithmetic and kernel launch are one stream step"
-                        )]
-                        // SAFETY: live device buffers sized for `k <= max_m`.
-                        unsafe {
-                            ffi::ds_engram_gate_masked_bf16(
-                                h_a.add(so * hc_u * d_u),
-                                prefill.q_or_shared.as_ptr(),
-                                eng.q_weight.as_ptr(),
-                                eng.k_weight.as_ptr(),
-                                in_bank.d_token_ids.as_ptr().add(so),
-                                ds41::IMAGE_TOKEN_ID,
-                                count_i32(sub_m),
-                                d,
-                                hc,
-                                ds41::RMS_NORM_EPS,
-                                s,
-                            )
-                        },
-                        "packed_prefill_engram_gate",
-                    )?;
+                    if self.engram_wkv_sharded {
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "strip offset arithmetic and P2P gate launch are one stream step"
+                            )]
+                            // SAFETY: live device buffers sized for `k <= max_m`, with `engram.wkv` sharded across TP=4.
+                            unsafe {
+                                ffi::ds_p2p_engram_gate_sharded_bf16(
+                                    count_i32(self.tp.rank),
+                                    h_a.add(so * hc_u * d_u),
+                                    prefill.q_or_shared.as_ptr(),
+                                    eng.q_weight.as_ptr(),
+                                    eng.k_weight.as_ptr(),
+                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    ds41::IMAGE_TOKEN_ID,
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "packed_prefill_engram_gate_sharded",
+                        )?;
+                    } else {
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "strip offset arithmetic and kernel launch are one stream step"
+                            )]
+                            // SAFETY: live device buffers sized for `k <= max_m`.
+                            unsafe {
+                                ffi::ds_engram_gate_masked_bf16(
+                                    h_a.add(so * hc_u * d_u),
+                                    prefill.q_or_shared.as_ptr(),
+                                    eng.q_weight.as_ptr(),
+                                    eng.k_weight.as_ptr(),
+                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    ds41::IMAGE_TOKEN_ID,
+                                    count_i32(sub_m),
+                                    d,
+                                    hc,
+                                    ds41::RMS_NORM_EPS,
+                                    s,
+                                )
+                            },
+                            "packed_prefill_engram_gate",
+                        )?;
+                    }
                     so += sub_m;
                 }
                 if eng.layer_hash_idx == 1 {

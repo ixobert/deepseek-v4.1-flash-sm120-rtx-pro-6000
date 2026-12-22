@@ -531,12 +531,57 @@ pub(crate) fn resolve_moe_shard_mode(world_size: usize) -> MoeShardMode {
     }
 }
 
+/// Engram `wkv` (`[25600, 6144]` FP8 block-32) sharding strategy resolved once per model load
+/// and shared across rank 0, follower ranks `1..world_size`, and layers `{1, 14}`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngramWkvShardMode {
+    /// Replicated full `[25600, 6144]` `engram.wkv` on every GPU (`world_size != 4` or `DS_ENGRAM_WKV_REPLICATED=1`).
+    Replicated,
+    /// TP=4 block-row-sharded `[6400, 6144]`/GPU (`5 x 1280` rows/rank, `-243 MiB/GPU`) with fused P2P gate.
+    TpSharded,
+}
+
+impl EngramWkvShardMode {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_tp_sharded(self) -> bool {
+        matches!(self, Self::TpSharded)
+    }
+}
+
+/// Pure policy deciding whether `layers.{1,14}.engram.wkv` uses TP=4 block-row sharding
+/// (`5 x 1280 = 6400` rows/GPU, exact FP8 block-32 & SM120 128-row alignment) instead of replication.
+///
+/// Rollback toggle: `DS_ENGRAM_WKV_REPLICATED=1`.
+#[inline]
+#[must_use]
+pub(crate) fn should_use_tp_sharded_engram_wkv(
+    world_size: usize,
+    env_replicated: Option<&str>,
+) -> bool {
+    world_size == 4
+        && ds41::HIDDEN_SIZE.is_multiple_of(world_size)
+        && (ds41::HIDDEN_SIZE / world_size).is_multiple_of(32)
+        && !env_replicated.is_some_and(|v| v.starts_with('1'))
+}
+
+/// Resolve the single-source-of-truth [`EngramWkvShardMode`] once per model load from process environment.
+#[must_use]
+pub(crate) fn resolve_engram_wkv_shard_mode(world_size: usize) -> EngramWkvShardMode {
+    let replicated_env = std::env::var("DS_ENGRAM_WKV_REPLICATED").ok();
+    if should_use_tp_sharded_engram_wkv(world_size, replicated_env.as_deref()) {
+        EngramWkvShardMode::TpSharded
+    } else {
+        EngramWkvShardMode::Replicated
+    }
+}
+
 #[derive(Debug)]
 /// The Engram tables of one source layer (layer 1 or layer 14) in Grace-CPU mmap form.
 pub struct EngramLayerWeights {
     /// 0 for layer 1, 1 for layer 14
     pub layer_hash_idx: usize,
-    /// `[25600, 6144]` `F8_E4M3`
+    /// `[25600, 6144]` replicated or `[6400, 6144]` TP=4 block-row-sharded `F8_E4M3`
     pub wkv: Fp8Weight,
     /// `[4, 5120]` `BF16`
     pub q_weight: DeviceBuf<u16>,
@@ -2218,6 +2263,8 @@ pub struct Gb300ModelRunner {
     pub tp: TpConfig,
     /// True when routed `MoE` uses TP-sharded experts (`384 x 576`/GPU on TP=4) instead of EP (`96 x 2304`/GPU).
     pub tp_sharded_moe: bool,
+    /// True when `layers.{1,14}.engram.wkv` is TP=4 block-row-sharded (`[6400, 6144]`/GPU) with fused P2P gate.
+    pub engram_wkv_sharded: bool,
     /// Per-GPU routed `MoE` intermediate dimension (`576` under TP=4 sharded `MoE`, `2304` under TP=1 / EP=4).
     pub moe_inter_local: usize,
     /// Bound SM120 device handle the runner owns.
@@ -2711,6 +2758,104 @@ fn load_fp8_hbm_row_shard(
     )
 }
 
+/// Pure 5-block (`K0..K3, V`) row-sharding slice helper for FP8 block-32 `engram.wkv` weight + scale.
+///
+/// For each block `blk in 0..(hc_mult + 1)`, extracts weight rows
+/// `[blk * dim + rank * dim_local .. blk * dim + (rank + 1) * dim_local]` and the matching
+/// block-32 UE8M0 scale rows `[blk * (dim/32) + rank * (dim_local/32) .. + dim_local/32]`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure slice-sharding helper takes tensor name, weight/scale slices, TP coords, and shape explicitly for unit testing"
+)]
+pub(crate) fn shard_engram_wkv_fp8_slices(
+    name: &str,
+    w_all: &[u8],
+    s_all: &[u8],
+    rank: usize,
+    world_size: usize,
+    hc_mult: usize,
+    dim: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    ensure!(
+        world_size > 0 && rank < world_size,
+        "{name}: invalid TP rank {rank} for world_size {world_size}"
+    );
+    ensure!(
+        dim > 0 && dim.is_multiple_of(world_size),
+        "{name}: dim={dim} not divisible by world_size={world_size}"
+    );
+    let dim_local = dim / world_size;
+    ensure!(
+        dim_local.is_multiple_of(32),
+        "{name}: dim_local={dim_local} not multiple of 32"
+    );
+    ensure!(
+        k > 0 && k.is_multiple_of(32),
+        "{name}: k={k} not multiple of 32"
+    );
+    let n_blocks = hc_mult + 1;
+    let total_rows = n_blocks * dim;
+    let expected_w = total_rows * k;
+    ensure!(
+        w_all.len() == expected_w,
+        "{name}: weight len {} != expected {expected_w} ([{total_rows}, {k}])",
+        w_all.len()
+    );
+    let s_dim = dim / 32;
+    let s_dim_local = dim_local / 32;
+    let s_cols = k / 32;
+    let expected_s = (n_blocks * s_dim) * s_cols;
+    ensure!(
+        s_all.len() == expected_s,
+        "{name}: scale len {} != expected {expected_s} ([{}, {s_cols}])",
+        s_all.len(),
+        n_blocks * s_dim
+    );
+
+    let mut w_sh = Vec::with_capacity(n_blocks * dim_local * k);
+    let mut s_sh = Vec::with_capacity(n_blocks * s_dim_local * s_cols);
+    for blk in 0..n_blocks {
+        let w_row0 = blk * dim + rank * dim_local;
+        let w_off = w_row0 * k;
+        w_sh.extend_from_slice(&w_all[w_off..w_off + dim_local * k]);
+
+        let s_row0 = blk * s_dim + rank * s_dim_local;
+        let s_off = s_row0 * s_cols;
+        s_sh.extend_from_slice(&s_all[s_off..s_off + s_dim_local * s_cols]);
+    }
+    Ok((w_sh, s_sh))
+}
+
+fn load_engram_wkv_fp8_hbm_block_row_shard(
+    store: &SafetensorsStore,
+    prefix: &str,
+    rank: usize,
+    world_size: usize,
+    hc_mult: usize,
+    dim: usize,
+    stream: &CudaStream,
+) -> Result<Fp8Weight> {
+    let w_name = format!("{prefix}.weight");
+    let s_name = format!("{prefix}.scale");
+    let w_meta = store
+        .get_meta(&w_name)
+        .with_context(|| format!("missing {w_name}"))?;
+    let expected_rows = (hc_mult + 1) * dim;
+    ensure!(
+        w_meta.shape.len() == 2 && w_meta.shape[0] == expected_rows,
+        "{w_name} shape {:?} != [{expected_rows}, k]",
+        w_meta.shape
+    );
+    let k = w_meta.shape[1];
+    let w_all = store.tensor_bytes(&w_name)?;
+    let s_all = store.tensor_bytes(&s_name)?;
+    let (w_sh, s_sh) =
+        shard_engram_wkv_fp8_slices(&w_name, w_all, s_all, rank, world_size, hc_mult, dim, k)?;
+    let n_local = (hc_mult + 1) * (dim / world_size);
+    swizzle_fp8_weight(&w_sh, &s_sh, n_local, k, stream)
+}
+
 fn load_fp8_hbm_col_shard(
     store: &SafetensorsStore,
     prefix: &str,
@@ -2988,6 +3133,7 @@ fn load_layer_slabs(
     seed_hits: Option<&[u64]>,
     tp: TpConfig,
     moe_shard_mode: MoeShardMode,
+    engram_wkv_shard_mode: EngramWkvShardMode,
     staging: &mut UvaPinnedBuf<u8>,
     stream: &CudaStream,
     on_phase: &mut dyn FnMut(&str),
@@ -3273,9 +3419,22 @@ fn load_layer_slabs(
     let engram = if max_experts == ds41::N_ROUTED_EXPERTS
         && (layer_id == 1 || layer_id == 14)
     {
+        let wkv = if engram_wkv_shard_mode.is_tp_sharded() {
+            load_engram_wkv_fp8_hbm_block_row_shard(
+                store,
+                &format!("{p}.engram.wkv"),
+                tp.rank,
+                tp.world_size,
+                ds41::HC_MULT,
+                ds41::HIDDEN_SIZE,
+                stream,
+            )?
+        } else {
+            load_fp8_hbm(store, &format!("{p}.engram.wkv"), stream)?
+        };
         Some(EngramLayerWeights {
             layer_hash_idx: usize::from(layer_id != 1),
-            wkv: load_fp8_hbm(store, &format!("{p}.engram.wkv"), stream)?,
+            wkv,
             q_weight: load_u16_hbm(store, &format!("{p}.engram.q_weight"), stream)?,
             k_weight: load_u16_hbm(store, &format!("{p}.engram.k_weight"), stream)?,
         })
@@ -3838,7 +3997,9 @@ impl Gb300ModelRunner {
         let step_arena = PinnedArena::new(16 * 1024 * 1024)?;
 
         let moe_shard_mode = resolve_moe_shard_mode(tp.world_size);
+        let engram_wkv_shard_mode = resolve_engram_wkv_shard_mode(tp.world_size);
         let tp_sharded_moe = moe_shard_mode.is_tp_sharded();
+        let engram_wkv_sharded = engram_wkv_shard_mode.is_tp_sharded();
         let moe_inter_local = if tp_sharded_moe {
             ds41::MOE_INTERMEDIATE_SIZE / tp.world_size
         } else {
@@ -3862,6 +4023,7 @@ impl Gb300ModelRunner {
             None,
             tp,
             moe_shard_mode,
+            engram_wkv_shard_mode,
             &mut staging,
             &stream,
             &mut |_| {},
@@ -3917,6 +4079,7 @@ impl Gb300ModelRunner {
         Ok(Self {
             tp,
             tp_sharded_moe,
+            engram_wkv_sharded,
             moe_inter_local,
             device,
             aux_stream,
@@ -4065,6 +4228,7 @@ impl Gb300ModelRunner {
         };
 
         let moe_shard_mode = resolve_moe_shard_mode(world_size);
+        let engram_wkv_shard_mode = resolve_engram_wkv_shard_mode(world_size);
 
         if world_size > 1 {
             on_phase(if moe_shard_mode.is_tp_sharded() {
@@ -4085,6 +4249,7 @@ impl Gb300ModelRunner {
             let pending_followers = tp4::TpFollowers::spawn_async(
                 world_size,
                 moe_shard_mode,
+                engram_wkv_shard_mode,
                 Arc::clone(&store_arc),
                 Arc::clone(&shared_embed),
                 max_batch,
@@ -4103,6 +4268,7 @@ impl Gb300ModelRunner {
                     device_id: 0,
                 },
                 moe_shard_mode,
+                engram_wkv_shard_mode,
                 false,
                 on_phase,
             )?;
@@ -4124,6 +4290,7 @@ impl Gb300ModelRunner {
             active_slots,
             TpConfig::single(0),
             moe_shard_mode,
+            engram_wkv_shard_mode,
             false,
             on_phase,
         )?;
@@ -4149,6 +4316,7 @@ impl Gb300ModelRunner {
         max_active_slots: usize,
         tp: TpConfig,
         moe_shard_mode: MoeShardMode,
+        engram_wkv_shard_mode: EngramWkvShardMode,
         engram_external_feeder: bool,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
@@ -4239,6 +4407,7 @@ impl Gb300ModelRunner {
             );
         }
         let tp_sharded_moe = moe_shard_mode.is_tp_sharded();
+        let engram_wkv_sharded = engram_wkv_shard_mode.is_tp_sharded();
         let moe_inter_local = if tp_sharded_moe {
             ds41::MOE_INTERMEDIATE_SIZE / tp.world_size
         } else {
@@ -4269,6 +4438,7 @@ impl Gb300ModelRunner {
                 seed_cache.as_ref().map(|c| c[lid].as_slice()),
                 tp,
                 moe_shard_mode,
+                engram_wkv_shard_mode,
                 &mut staging,
                 &stream,
                 on_phase,
@@ -4488,6 +4658,7 @@ impl Gb300ModelRunner {
                 hbm_experts = hbm_total,
                 uva_experts = uva_total,
                 tp_sharded_moe,
+                engram_wkv_sharded,
                 moe_inter_local,
                 dspark = dspark.is_some(),
                 prefill_max_m = prefill_scratch.as_ref().map_or(16, |p| p.max_m),
@@ -4626,6 +4797,7 @@ impl Gb300ModelRunner {
         Ok(Self {
             tp,
             tp_sharded_moe,
+            engram_wkv_sharded,
             moe_inter_local,
             device,
             aux_stream,

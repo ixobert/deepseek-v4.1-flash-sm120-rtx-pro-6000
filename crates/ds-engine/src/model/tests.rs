@@ -831,3 +831,98 @@
         );
         assert!(err.is_err());
     }
+
+    #[test]
+    fn tp4_sharded_engram_wkv_policy_and_block_row_shard_roundtrip() {
+        // Pure TP-sharded engram.wkv policy checks (deterministic, zero env mutation).
+        assert!(should_use_tp_sharded_engram_wkv(4, None));
+        assert!(should_use_tp_sharded_engram_wkv(4, Some("0")));
+        assert!(should_use_tp_sharded_engram_wkv(4, Some("false")));
+        assert!(!should_use_tp_sharded_engram_wkv(4, Some("1")));
+        assert!(!should_use_tp_sharded_engram_wkv(4, Some("1_replicated")));
+        assert!(!should_use_tp_sharded_engram_wkv(1, None));
+        assert!(!should_use_tp_sharded_engram_wkv(2, None));
+        assert!(!should_use_tp_sharded_engram_wkv(8, None));
+
+        // Exact 5-block (K0..K3, V) TP=4 block-row-shard round-trip byte reassembly.
+        let hc_mult = ds41::HC_MULT; // 4
+        let n_blocks = hc_mult + 1;  // 5
+        let dim = 256usize;          // representative block-32 & TP=4 divisible dim (dim_local=64)
+        let k = 128usize;            // representative k divisible by 32
+        let ws = 4usize;
+        let dim_local = dim / ws;
+        let s_dim = dim / 32;
+        let s_dim_local = dim_local / 32;
+        let s_cols = k / 32;
+
+        let mut w_full = vec![0u8; n_blocks * dim * k];
+        let mut s_full = vec![0u8; n_blocks * s_dim * s_cols];
+        for (i, b) in w_full.iter_mut().enumerate() {
+            *b = u8::try_from((i * 31 + 7) & 0xFF).expect("masked u8");
+        }
+        for (i, b) in s_full.iter_mut().enumerate() {
+            *b = u8::try_from((i * 19 + 11) & 0xFF).expect("masked u8");
+        }
+
+        let mut w_reassembled = vec![0u8; w_full.len()];
+        let mut s_reassembled = vec![0u8; s_full.len()];
+        for rank in 0..ws {
+            let (w_sh, s_sh) = shard_engram_wkv_fp8_slices(
+                "layers.1.engram.wkv.weight",
+                &w_full,
+                &s_full,
+                rank,
+                ws,
+                hc_mult,
+                dim,
+                k,
+            )
+            .expect("shard engram wkv");
+            assert_eq!(w_sh.len(), n_blocks * dim_local * k);
+            assert_eq!(s_sh.len(), n_blocks * s_dim_local * s_cols);
+
+            for blk in 0..n_blocks {
+                let dst_weight_off = (blk * dim + rank * dim_local) * k;
+                let src_weight_off = blk * dim_local * k;
+                w_reassembled[dst_weight_off..dst_weight_off + dim_local * k]
+                    .copy_from_slice(&w_sh[src_weight_off..src_weight_off + dim_local * k]);
+
+                let dst_scale_off = (blk * s_dim + rank * s_dim_local) * s_cols;
+                let src_scale_off = blk * s_dim_local * s_cols;
+                s_reassembled[dst_scale_off..dst_scale_off + s_dim_local * s_cols]
+                    .copy_from_slice(&s_sh[src_scale_off..src_scale_off + s_dim_local * s_cols]);
+            }
+        }
+        assert_eq!(w_reassembled, w_full);
+        assert_eq!(s_reassembled, s_full);
+
+        // Full model shape check: [25600, 6144] -> 4 ranks of [6400, 6144], scale [800, 192] -> [200, 192].
+        assert_eq!(
+            (ds41::HC_MULT + 1) * (ds41::HIDDEN_SIZE / 4),
+            6_400,
+            "TP=4 sharded engram.wkv must have exactly 6400 output rows per rank"
+        );
+        assert_eq!(
+            ((ds41::HC_MULT + 1) * (ds41::HIDDEN_SIZE / 4)) % 128,
+            0,
+            "6400 rows must preserve exact SM120 128-row scale swizzle alignment"
+        );
+
+        // Short weight/scale slices, invalid rank, and misaligned dims must be rejected by `ensure!`.
+        assert!(
+            shard_engram_wkv_fp8_slices("bad_w", &w_full[..w_full.len() - 1], &s_full, 0, ws, hc_mult, dim, k)
+                .is_err()
+        );
+        assert!(
+            shard_engram_wkv_fp8_slices("bad_s", &w_full, &s_full[..s_full.len() - 1], 0, ws, hc_mult, dim, k)
+                .is_err()
+        );
+        assert!(
+            shard_engram_wkv_fp8_slices("bad_rank", &w_full, &s_full, ws, ws, hc_mult, dim, k)
+                .is_err()
+        );
+        assert!(
+            shard_engram_wkv_fp8_slices("bad_dim", &w_full, &s_full, 0, ws, hc_mult, 64, k)
+                .is_err()
+        );
+    }

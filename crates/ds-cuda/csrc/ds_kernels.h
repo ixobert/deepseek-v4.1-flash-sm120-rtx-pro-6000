@@ -1426,6 +1426,35 @@ int ds_p2p_allreduce_f32_via_bf16(
     int n_elems,
     ds_stream_t stream);
 
+int ds_p2p_engram_gate_sharded_bf16(
+    int rank,
+    uint16_t* x_hc,
+    const uint16_t* kv_proj_shard,
+    const uint16_t* q_weight,
+    const uint16_t* k_weight,
+    const uint32_t* token_ids,
+    uint32_t dead_token_id,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    ds_stream_t stream);
+
+int ds_p2p_engram_gate_sharded_mode_bf16(
+    int rank,
+    uint16_t* x_hc,
+    const uint16_t* kv_proj_shard,
+    const uint16_t* q_weight,
+    const uint16_t* k_weight,
+    const uint32_t* token_ids,
+    uint32_t dead_token_id,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    int sync_mode,
+    ds_stream_t stream);
+
 int ds_build_dspark_topk_idxs_batch(
     const int32_t* start_pos_arr,
     int32_t* topk_idxs,

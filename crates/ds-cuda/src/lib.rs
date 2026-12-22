@@ -1739,6 +1739,37 @@ pub mod ffi {
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
+        /// Fused TP=4 P2P sharded Engram gate (`stats + V_r` exchange only, 5x smaller than `[M, 25600]`).
+        pub fn ds_p2p_engram_gate_sharded_bf16(
+            rank: i32,
+            x_hc: *mut u16,
+            kv_proj_shard: *const u16,
+            q_weight: *const u16,
+            k_weight: *const u16,
+            token_ids: *const u32,
+            dead_token_id: u32,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Fused TP=4 P2P sharded Engram gate with explicit sync mode (`<0`: auto, `0`: 1-barrier, `>0`: per-step ring sync).
+        pub fn ds_p2p_engram_gate_sharded_mode_bf16(
+            rank: i32,
+            x_hc: *mut u16,
+            kv_proj_shard: *const u16,
+            q_weight: *const u16,
+            k_weight: *const u16,
+            token_ids: *const u32,
+            dead_token_id: u32,
+            n_tokens: i32,
+            dim: i32,
+            hc_mult: i32,
+            eps: f32,
+            sync_mode: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Builds per-stream sliding-window + `self_kv` top-k indices for batched DSpark drafting (`nb` streams x `block_size`).
         pub fn ds_build_dspark_topk_idxs_batch(
             start_pos_arr: *const i32,
@@ -9550,5 +9581,742 @@ mod tests {
 
         run_tp4_sharded_moe_parity(&streams);
         run_tp4_sharded_moe_bench(&streams);
+    }
+
+    const ENGRAM_TEST_DIM: usize = 5_120;
+    const ENGRAM_TEST_HC: usize = 4;
+    const ENGRAM_TEST_BLOCKS: usize = ENGRAM_TEST_HC + 1;
+    const ENGRAM_TEST_N_FULL: usize = ENGRAM_TEST_BLOCKS * ENGRAM_TEST_DIM; // 25_600
+    const ENGRAM_TEST_DIM_LOCAL: usize = ENGRAM_TEST_DIM / 4; // 1_280
+    const ENGRAM_TEST_N_SHARD: usize = ENGRAM_TEST_BLOCKS * ENGRAM_TEST_DIM_LOCAL; // 6_400
+    const ENGRAM_TEST_K: usize = 6_144;
+    const ENGRAM_TEST_DEAD_ID: u32 = 129_264;
+    const ENGRAM_TEST_EPS: f32 = 1e-6;
+
+    fn shard_engram_wkv_test_rank(w_full: &[u8], s_full: &[u8], rank: usize) -> (Vec<u8>, Vec<u8>) {
+        let s_dim = ENGRAM_TEST_DIM / 32;
+        let s_dim_local = ENGRAM_TEST_DIM_LOCAL / 32;
+        let s_cols = ENGRAM_TEST_K / 32;
+        let mut w_sh = Vec::with_capacity(ENGRAM_TEST_N_SHARD * ENGRAM_TEST_K);
+        let mut s_sh = Vec::with_capacity(ENGRAM_TEST_BLOCKS * s_dim_local * s_cols);
+        for blk in 0..ENGRAM_TEST_BLOCKS {
+            let w_off = (blk * ENGRAM_TEST_DIM + rank * ENGRAM_TEST_DIM_LOCAL) * ENGRAM_TEST_K;
+            w_sh.extend_from_slice(&w_full[w_off..w_off + ENGRAM_TEST_DIM_LOCAL * ENGRAM_TEST_K]);
+            let s_off = (blk * s_dim + rank * s_dim_local) * s_cols;
+            s_sh.extend_from_slice(&s_full[s_off..s_off + s_dim_local * s_cols]);
+        }
+        (w_sh, s_sh)
+    }
+
+    fn bf16_ulp_diff(a: u16, b: u16) -> u16 {
+        if a == b {
+            return 0;
+        }
+        let to_ord = |u: u16| -> i32 {
+            if (u & 0x8000) != 0 {
+                -i32::from(u & 0x7FFF)
+            } else {
+                i32::from(u)
+            }
+        };
+        let d = (to_ord(a) - to_ord(b)).unsigned_abs();
+        u16::try_from(d.min(u32::from(u16::MAX))).expect("clamped u16")
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "validates invalid-arg rejection, numerical parity across all decode/prefill shapes + dead/null masks, and 4-GPU CUDA Graph latency of TP=4 sharded vs replicated engram.wkv"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "paired replicated vs sharded FP8 weight, scale, swizzled scale, and timing bindings are symmetrically named"
+    )]
+    #[test]
+    fn test_tp4_sharded_engram_wkv_parity_and_bench() {
+        const MAX_M: usize = 2_048;
+        struct BadEngramArgs {
+            rank: i32,
+            x: *mut u16,
+            kv: *const u16,
+            q: *const u16,
+            k: *const u16,
+            n_tokens: i32,
+            dim: i32,
+            hc: i32,
+        }
+
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            return;
+        }
+        let _restore = RestoreDev0;
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init");
+
+        let mut streams = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            // SAFETY: initializes per-device cuBLASLt handle for rank `rank`.
+            check_cuda(unsafe { ffi::ds_cublaslt_init() }, "cublaslt_init").expect("cublaslt_init");
+            streams.push(CudaStream::new().expect("create stream"));
+        }
+
+        // Deterministic synthetic FP8 E4M3 weights (`[25600, 6144]`), UE8M0 scales (`[800, 192]`),
+        // and BF16 inputs keeping magnitudes in realistic O(0.1..1.0) range (safe for 100 graph replays).
+        // FP8 E4M3FN byte table covering small signed finite values in [-1.5, +1.5].
+        let fp8_vals: [u8; 16] = [
+            0x28, 0x30, 0x34, 0x38, 0x3C, 0x2C, 0x24, 0x00,
+            0xA8, 0xB0, 0xB4, 0xB8, 0xBC, 0xAC, 0xA4, 0x20,
+        ];
+        let mut h_w_full = vec![0u8; ENGRAM_TEST_N_FULL * ENGRAM_TEST_K];
+        for (i, b) in h_w_full.iter_mut().enumerate() {
+            *b = fp8_vals[(i * 13 + (i >> 7) * 5 + 3) & 15];
+        }
+        // UE8M0 scales in [117..120] => 2^-10..2^-7 (~0.001..0.008) so K/V outputs stay O(0.05..0.5).
+        let s_cols = ENGRAM_TEST_K / 32;
+        let s_rows_full = ENGRAM_TEST_N_FULL / 32;
+        let mut h_s_full = vec![0u8; s_rows_full * s_cols];
+        for (i, b) in h_s_full.iter_mut().enumerate() {
+            *b = u8::try_from(117 + ((i * 7 + 1) & 3)).expect("scale byte");
+        }
+        let h_q_w: Vec<u16> = (0..ENGRAM_TEST_HC * ENGRAM_TEST_DIM)
+            .map(|i| bf16::from_f32(0.75 + (sh((i * 11 + 3) % 19) - 9.0) * 0.04).to_bits())
+            .collect();
+        let h_k_w: Vec<u16> = (0..ENGRAM_TEST_HC * ENGRAM_TEST_DIM)
+            .map(|i| bf16::from_f32(0.80 + (sh((i * 17 + 5) % 23) - 11.0) * 0.03).to_bits())
+            .collect();
+        let h_emb: Vec<u16> = (0..MAX_M * ENGRAM_TEST_K)
+            .map(|i| bf16::from_f32((sh((i * 29 + 7) % 37) - 18.0) * 0.03).to_bits())
+            .collect();
+        let h_x_init: Vec<u16> = (0..MAX_M * ENGRAM_TEST_HC * ENGRAM_TEST_DIM)
+            .map(|i| bf16::from_f32((sh((i * 19 + 13) % 31) - 15.0) * 0.05).to_bits())
+            .collect();
+
+        // Upload per-rank sharded weights + inputs + replicated weights (for benchmark comparison).
+        let mut d_w_sh = Vec::with_capacity(4);
+        let mut d_s_sh = Vec::with_capacity(4);
+        let mut d_sw_sh = Vec::with_capacity(4);
+        let mut d_w_rep = Vec::with_capacity(4);
+        let mut d_s_rep = Vec::with_capacity(4);
+        let mut d_sw_rep = Vec::with_capacity(4);
+        let mut d_q_w = Vec::with_capacity(4);
+        let mut d_k_w = Vec::with_capacity(4);
+        let mut d_emb = Vec::with_capacity(4);
+        let mut d_kv_sh = Vec::with_capacity(4);
+        let mut d_kv_rep = Vec::with_capacity(4);
+        let mut d_x = Vec::with_capacity(4);
+        let mut d_tids = Vec::with_capacity(4);
+
+        // SAFETY: pure size queries for valid model shapes.
+        let sw_sh_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(ENGRAM_TEST_N_SHARD), d32(ENGRAM_TEST_K)) };
+        // SAFETY: pure size queries for valid model shapes.
+        let sw_rep_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(ENGRAM_TEST_N_FULL), d32(ENGRAM_TEST_K)) };
+
+        for (rank, st) in streams.iter().enumerate() {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            let (w_sh, s_sh) = shard_engram_wkv_test_rank(&h_w_full, &h_s_full, rank);
+            let w_sh_d = DeviceBuf::from_slice(&w_sh, st).expect("w_sh");
+            let s_sh_d = DeviceBuf::from_slice(&s_sh, st).expect("s_sh");
+            let mut sw_sh_d = DeviceBuf::<u8>::alloc(sw_sh_bytes).expect("sw_sh");
+            check_cuda(
+                // SAFETY: `s_sh_d` and `sw_sh_d` are live on `rank` for `(6400, 6144)`.
+                unsafe {
+                    ffi::ds_swizzle_fp8_blk32_scales(
+                        s_sh_d.as_ptr(),
+                        sw_sh_d.as_mut_ptr(),
+                        d32(ENGRAM_TEST_N_SHARD),
+                        d32(ENGRAM_TEST_K),
+                        st.raw(),
+                    )
+                },
+                "swizzle_sh",
+            )
+            .expect("swizzle sh");
+
+            let w_rep_d = DeviceBuf::from_slice(&h_w_full, st).expect("w_rep");
+            let s_rep_d = DeviceBuf::from_slice(&h_s_full, st).expect("s_rep");
+            let mut sw_rep_d = DeviceBuf::<u8>::alloc(sw_rep_bytes).expect("sw_rep");
+            check_cuda(
+                // SAFETY: `s_rep_d` and `sw_rep_d` are live on `rank` for `(25600, 6144)`.
+                unsafe {
+                    ffi::ds_swizzle_fp8_blk32_scales(
+                        s_rep_d.as_ptr(),
+                        sw_rep_d.as_mut_ptr(),
+                        d32(ENGRAM_TEST_N_FULL),
+                        d32(ENGRAM_TEST_K),
+                        st.raw(),
+                    )
+                },
+                "swizzle_rep",
+            )
+            .expect("swizzle rep");
+
+            d_w_sh.push(w_sh_d);
+            d_s_sh.push(s_sh_d);
+            d_sw_sh.push(sw_sh_d);
+            d_w_rep.push(w_rep_d);
+            d_s_rep.push(s_rep_d);
+            d_sw_rep.push(sw_rep_d);
+            d_q_w.push(DeviceBuf::from_slice(&h_q_w, st).expect("q_w"));
+            d_k_w.push(DeviceBuf::from_slice(&h_k_w, st).expect("k_w"));
+            d_emb.push(DeviceBuf::from_slice(&h_emb, st).expect("emb"));
+            d_kv_sh.push(DeviceBuf::<u16>::alloc(MAX_M * ENGRAM_TEST_N_SHARD).expect("kv_sh"));
+            d_kv_rep.push(DeviceBuf::<u16>::alloc(MAX_M * ENGRAM_TEST_N_FULL).expect("kv_rep"));
+            d_x.push(DeviceBuf::from_slice(&h_x_init, st).expect("x_hc"));
+            d_tids.push(DeviceBuf::<u32>::alloc(MAX_M).expect("tids"));
+            // Sync before temporary `w_sh`/`s_sh` pageable buffers drop on this iteration.
+            st.sync().expect("sync rank upload");
+        }
+        sync_all_ranks(&streams);
+
+        // 1. Invalid-argument rejection checks on rank 0
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+        let st0 = streams[0].raw();
+        let x0_ptr = d_x[0].as_mut_ptr();
+        // SAFETY: +1 stays within `d_x[0]` (`len >= 2048 * 4 * 5120`).
+        let x0_misaligned = unsafe { x0_ptr.add(1) };
+        let bad_cases = [
+            // n_tokens <= 0
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 0, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: -1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            // rank out of range
+            BadEngramArgs { rank: -1, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            BadEngramArgs { rank: 4, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            // bad dim / hc_mult
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: 4_096, hc: d32(ENGRAM_TEST_HC) },
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: 2 },
+            // null required pointers
+            BadEngramArgs { rank: 0, x: std::ptr::null_mut(), kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: std::ptr::null(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: std::ptr::null(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            BadEngramArgs { rank: 0, x: x0_ptr, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: std::ptr::null(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+            // misaligned pointer (non-16B aligned)
+            BadEngramArgs { rank: 0, x: x0_misaligned, kv: d_kv_sh[0].as_ptr(), q: d_q_w[0].as_ptr(), k: d_k_w[0].as_ptr(), n_tokens: 1, dim: d32(ENGRAM_TEST_DIM), hc: d32(ENGRAM_TEST_HC) },
+        ];
+        for (idx, c) in bad_cases.iter().enumerate() {
+            // SAFETY: negative validation call expected to return `cudaErrorInvalidValue` before any launch.
+            let rc = unsafe {
+                ffi::ds_p2p_engram_gate_sharded_bf16(
+                    c.rank,
+                    c.x,
+                    c.kv,
+                    c.q,
+                    c.k,
+                    std::ptr::null(),
+                    ENGRAM_TEST_DEAD_ID,
+                    c.n_tokens,
+                    c.dim,
+                    c.hc,
+                    ENGRAM_TEST_EPS,
+                    st0,
+                )
+            };
+            assert_ne!(rc, 0, "invalid-arg case {idx} unexpectedly succeeded");
+        }
+
+        // 2. End-to-end numerical parity across `m = 1, 6, 16, 32, 512, 2048`
+        //    covering: (a) mixed alive + dead_token_id mask, (b) token_ids == nullptr,
+        //    and (c) all-dead batch (`m = 6`), testing BOTH sync_mode=0 and sync_mode=1!
+        let mut d_x_ref = DeviceBuf::<u16>::alloc(MAX_M * ENGRAM_TEST_HC * ENGRAM_TEST_DIM).expect("x_ref");
+        for &m in &[1usize, 6, 16, 32, 512, 2_048] {
+            let x_elems = m * ENGRAM_TEST_HC * ENGRAM_TEST_DIM;
+            let mask_modes: &[(&str, Option<Vec<u32>>)] = if m == 6 {
+                &[
+                    ("masked", Some((0..m).map(|t| if t % 3 == 1 { ENGRAM_TEST_DEAD_ID } else { u32::try_from(t + 100).expect("tok") }).collect())),
+                    ("null_tids", None),
+                    ("all_dead", Some(vec![ENGRAM_TEST_DEAD_ID; m])),
+                ]
+            } else {
+                &[
+                    ("masked", Some((0..m).map(|t| if (m == 1 && t == 0) || (m > 1 && t % 5 == 2) { ENGRAM_TEST_DEAD_ID } else { u32::try_from(t + 100).expect("tok") }).collect())),
+                    ("null_tids", None),
+                ]
+            };
+
+            for (mask_name, tids_opt) in mask_modes {
+                if let Some(ref tids) = *tids_opt {
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        check_cuda(
+                            // SAFETY: copies `m` u32s into `d_tids[rank]`; synced before drop.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    d_tids[rank].as_mut_ptr().cast(),
+                                    tids.as_ptr().cast(),
+                                    tids.len() * std::mem::size_of::<u32>(),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "h2d_tids",
+                        )
+                        .expect("h2d tids");
+                    }
+                    sync_all_ranks(&streams);
+                }
+
+                // Reference on GPU 0: Replicated `[25600, 6144]` wkv GEMM + `ds_engram_gate_masked_bf16`.
+                // SAFETY: device 0 is valid.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+                check_cuda(
+                    // SAFETY: copies `x_elems` u16s into `d_x_ref`; synced before host read.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            d_x_ref.as_mut_ptr().cast(),
+                            h_x_init.as_ptr().cast(),
+                            x_elems * std::mem::size_of::<u16>(),
+                            streams[0].raw(),
+                        )
+                    },
+                    "h2d_x_ref",
+                )
+                .expect("h2d x_ref");
+                let ref_wkv_rc = if m == 1 {
+                    // SAFETY: replicated `m == 1` wkv GEMV on GPU 0.
+                    unsafe {
+                        ffi::ds_fp8_block32_gemm_bf16(
+                            d_emb[0].as_ptr(),
+                            d_w_rep[0].as_ptr(),
+                            d_s_rep[0].as_ptr(),
+                            d_kv_rep[0].as_mut_ptr(),
+                            d32(m),
+                            d32(ENGRAM_TEST_N_FULL),
+                            d32(ENGRAM_TEST_K),
+                            streams[0].raw(),
+                        )
+                    }
+                } else {
+                    // SAFETY: replicated `m >= 2` wkv MXFP8 GEMM on GPU 0.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            d_emb[0].as_ptr(),
+                            d_w_rep[0].as_ptr(),
+                            d_sw_rep[0].as_ptr(),
+                            d_kv_rep[0].as_mut_ptr(),
+                            d32(m),
+                            d32(ENGRAM_TEST_N_FULL),
+                            d32(ENGRAM_TEST_K),
+                            streams[0].raw(),
+                        )
+                    }
+                };
+                check_cuda(ref_wkv_rc, "ref_engram_wkv").expect("ref engram wkv");
+                let ref_tids_ptr = if tids_opt.is_some() {
+                    d_tids[0].as_ptr()
+                } else {
+                    std::ptr::null()
+                };
+                check_cuda(
+                    // SAFETY: replicated Engram gate on GPU 0.
+                    unsafe {
+                        ffi::ds_engram_gate_masked_bf16(
+                            d_x_ref.as_mut_ptr(),
+                            d_kv_rep[0].as_ptr(),
+                            d_q_w[0].as_ptr(),
+                            d_k_w[0].as_ptr(),
+                            ref_tids_ptr,
+                            ENGRAM_TEST_DEAD_ID,
+                            d32(m),
+                            d32(ENGRAM_TEST_DIM),
+                            d32(ENGRAM_TEST_HC),
+                            ENGRAM_TEST_EPS,
+                            streams[0].raw(),
+                        )
+                    },
+                    "ref_engram_gate",
+                )
+                .expect("ref engram gate");
+                let mut h_ref = vec![0u16; x_elems];
+                d_x_ref.copy_prefix_to_host(&mut h_ref, &streams[0]).expect("d2h ref");
+
+                for &(sync_mode, mode_label) in &[(-1i32, "auto"), (0i32, "1bar"), (1i32, "sync_steps")] {
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        check_cuda(
+                            // SAFETY: resets `d_x[rank]` to initial `h_x_init`; synced before drop.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    d_x[rank].as_mut_ptr().cast(),
+                                    h_x_init.as_ptr().cast(),
+                                    x_elems * std::mem::size_of::<u16>(),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "h2d_x",
+                        )
+                        .expect("h2d x");
+                        let sh_wkv_rc = if m == 1 {
+                            // SAFETY: sharded `[6400, 6144]` `m == 1` wkv GEMV on rank `rank`.
+                            unsafe {
+                                ffi::ds_fp8_block32_gemm_bf16(
+                                    d_emb[rank].as_ptr(),
+                                    d_w_sh[rank].as_ptr(),
+                                    d_s_sh[rank].as_ptr(),
+                                    d_kv_sh[rank].as_mut_ptr(),
+                                    d32(m),
+                                    d32(ENGRAM_TEST_N_SHARD),
+                                    d32(ENGRAM_TEST_K),
+                                    streams[rank].raw(),
+                                )
+                            }
+                        } else {
+                            // SAFETY: sharded `[6400, 6144]` `m >= 2` wkv MXFP8 GEMM on rank `rank`.
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    d_emb[rank].as_ptr(),
+                                    d_w_sh[rank].as_ptr(),
+                                    d_sw_sh[rank].as_ptr(),
+                                    d_kv_sh[rank].as_mut_ptr(),
+                                    d32(m),
+                                    d32(ENGRAM_TEST_N_SHARD),
+                                    d32(ENGRAM_TEST_K),
+                                    streams[rank].raw(),
+                                )
+                            }
+                        };
+                        check_cuda(sh_wkv_rc, "sh_engram_wkv").expect("sh engram wkv");
+                        let tids_ptr = if tids_opt.is_some() {
+                            d_tids[rank].as_ptr()
+                        } else {
+                            std::ptr::null()
+                        };
+                        let sh_gate_rc = if sync_mode < 0 {
+                            // SAFETY: TP=4 sharded P2P Engram gate (auto mode) on rank `rank`.
+                            unsafe {
+                                ffi::ds_p2p_engram_gate_sharded_bf16(
+                                    d32(rank),
+                                    d_x[rank].as_mut_ptr(),
+                                    d_kv_sh[rank].as_ptr(),
+                                    d_q_w[rank].as_ptr(),
+                                    d_k_w[rank].as_ptr(),
+                                    tids_ptr,
+                                    ENGRAM_TEST_DEAD_ID,
+                                    d32(m),
+                                    d32(ENGRAM_TEST_DIM),
+                                    d32(ENGRAM_TEST_HC),
+                                    ENGRAM_TEST_EPS,
+                                    streams[rank].raw(),
+                                )
+                            }
+                        } else {
+                            // SAFETY: TP=4 sharded P2P Engram gate (explicit sync mode) on rank `rank`.
+                            unsafe {
+                                ffi::ds_p2p_engram_gate_sharded_mode_bf16(
+                                    d32(rank),
+                                    d_x[rank].as_mut_ptr(),
+                                    d_kv_sh[rank].as_ptr(),
+                                    d_q_w[rank].as_ptr(),
+                                    d_k_w[rank].as_ptr(),
+                                    tids_ptr,
+                                    ENGRAM_TEST_DEAD_ID,
+                                    d32(m),
+                                    d32(ENGRAM_TEST_DIM),
+                                    d32(ENGRAM_TEST_HC),
+                                    ENGRAM_TEST_EPS,
+                                    sync_mode,
+                                    streams[rank].raw(),
+                                )
+                            }
+                        };
+                        check_cuda(sh_gate_rc, "sh_engram_gate").expect("sh engram gate");
+                    }
+                    sync_all_ranks(&streams);
+
+                    let mut r0 = vec![0u16; x_elems];
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        let mut rr = vec![0u16; x_elems];
+                        d_x[rank].copy_prefix_to_host(&mut rr, &streams[rank]).expect("d2h x");
+                        if rank == 0 {
+                            r0 = rr;
+                        } else {
+                            assert_eq!(
+                                rr, r0,
+                                "TP=4 sharded Engram rank {rank} != rank 0 (m={m}, mask={mask_name}, mode={mode_label})"
+                            );
+                        }
+                    }
+
+                    // Verify 0 NaNs/Infs, bit-exact untouched dead tokens, and tight BF16 parity vs replicated ref.
+                    let mut max_abs = 0.0f32;
+                    let mut max_ulp = 0u16;
+                    let mut non_finite = 0usize;
+                    let mut dead_mismatches = 0usize;
+                    for tok in 0..m {
+                        let is_dead = tids_opt
+                            .as_ref()
+                            .is_some_and(|tv| tv[tok] == ENGRAM_TEST_DEAD_ID);
+                        let row_base = tok * ENGRAM_TEST_HC * ENGRAM_TEST_DIM;
+                        for off in 0..ENGRAM_TEST_HC * ENGRAM_TEST_DIM {
+                            let idx = row_base + off;
+                            let got_bits = r0[idx];
+                            let ref_bits = h_ref[idx];
+                            let got_f = bf16::from_bits(got_bits).to_f32();
+                            if !got_f.is_finite() {
+                                non_finite += 1;
+                            }
+                            if is_dead && got_bits != h_x_init[idx] {
+                                dead_mismatches += 1;
+                            }
+                            let diff = (got_f - bf16::from_bits(ref_bits).to_f32()).abs();
+                            if diff > max_abs {
+                                max_abs = diff;
+                            }
+                            let ulp = bf16_ulp_diff(got_bits, ref_bits);
+                            if ulp > max_ulp {
+                                max_ulp = ulp;
+                            }
+                        }
+                    }
+                    assert_eq!(
+                        non_finite, 0,
+                        "non-finite outputs detected (m={m}, mask={mask_name}, mode={mode_label})"
+                    );
+                    assert_eq!(
+                        dead_mismatches, 0,
+                        "dead-masked tokens were modified (m={m}, mask={mask_name}, mode={mode_label})"
+                    );
+                    eprintln!(
+                        "TP4_ENGRAM_PARITY m={m:4} mask={mask_name:9} mode={mode_label:10}: max_abs={max_abs:.3e} max_bf16_ulp={max_ulp} ranks_bit_exact=true"
+                    );
+                    assert!(
+                        max_ulp <= 2 && max_abs <= 2e-2,
+                        "TP=4 sharded Engram parity exceeded tolerance (m={m}, mask={mask_name}, mode={mode_label}): max_abs={max_abs}, max_ulp={max_ulp}"
+                    );
+                }
+            }
+        }
+        drop(d_x_ref);
+
+        // 3. 4-GPU CUDA Graph End-to-End Microbenchmark (`wkv GEMM + gate`) at m = 1, 6, 16, 32, 64, 512, 2048
+        //    comparing Replicated [25600, 6144] vs Sharded [6400, 6144] (1-barrier vs sync-steps)!
+        let all_alive_tids = vec![100u32; MAX_M];
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            check_cuda(
+                // SAFETY: uploads `all_alive_tids` into `d_tids[rank]`; synced below.
+                unsafe {
+                    ffi::ds_cuda_memcpy_h2d(
+                        d_tids[rank].as_mut_ptr().cast(),
+                        all_alive_tids.as_ptr().cast(),
+                        all_alive_tids.len() * std::mem::size_of::<u32>(),
+                        streams[rank].raw(),
+                    )
+                },
+                "bench_tids",
+            )
+            .expect("bench tids");
+        }
+        sync_all_ranks(&streams);
+
+        for &m in &[1usize, 6, 8, 12, 16, 32, 64, 512, 2_048] {
+            let (warmup, iters) = if m <= 64 { (20usize, 100usize) } else { (10usize, 40usize) };
+            let mut g_rep_e2e = Vec::with_capacity(4);
+            let mut g_sh_1bar_e2e = Vec::with_capacity(4);
+            let mut g_sh_sync_e2e = Vec::with_capacity(4);
+            let mut g_sh_1bar_gate = Vec::with_capacity(4);
+            let mut g_sh_sync_gate = Vec::with_capacity(4);
+
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                // Reset `d_x[rank]` so values stay small across benchmark shapes.
+                check_cuda(
+                    // SAFETY: resets `d_x[rank]` for clean finite magnitudes.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            d_x[rank].as_mut_ptr().cast(),
+                            h_x_init.as_ptr().cast(),
+                            m * ENGRAM_TEST_HC * ENGRAM_TEST_DIM * std::mem::size_of::<u16>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "bench_reset_x",
+                )
+                .expect("bench reset x");
+                streams[rank].sync().expect("sync reset");
+
+                // Replicated end-to-end (wkv GEMM + gate)
+                g_rep_e2e.push(
+                    CudaGraphExec::capture(&streams[rank], |st| {
+                        let wkv_rc = if m == 1 {
+                            // SAFETY: benchmark replicated `m == 1` wkv GEMV inside CUDA graph.
+                            unsafe {
+                                ffi::ds_fp8_block32_gemm_bf16(
+                                    d_emb[rank].as_ptr(),
+                                    d_w_rep[rank].as_ptr(),
+                                    d_s_rep[rank].as_ptr(),
+                                    d_kv_rep[rank].as_ptr().cast_mut(),
+                                    d32(m),
+                                    d32(ENGRAM_TEST_N_FULL),
+                                    d32(ENGRAM_TEST_K),
+                                    st.raw(),
+                                )
+                            }
+                        } else {
+                            // SAFETY: benchmark replicated `m >= 2` wkv MXFP8 GEMM inside CUDA graph.
+                            unsafe {
+                                ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                    d_emb[rank].as_ptr(),
+                                    d_w_rep[rank].as_ptr(),
+                                    d_sw_rep[rank].as_ptr(),
+                                    d_kv_rep[rank].as_ptr().cast_mut(),
+                                    d32(m),
+                                    d32(ENGRAM_TEST_N_FULL),
+                                    d32(ENGRAM_TEST_K),
+                                    st.raw(),
+                                )
+                            }
+                        };
+                        check_cuda(wkv_rc, "bench_rep_wkv")?;
+                        check_cuda(
+                            // SAFETY: benchmark replicated Engram gate inside CUDA graph.
+                            unsafe {
+                                ffi::ds_engram_gate_masked_bf16(
+                                    d_x[rank].as_ptr().cast_mut(),
+                                    d_kv_rep[rank].as_ptr(),
+                                    d_q_w[rank].as_ptr(),
+                                    d_k_w[rank].as_ptr(),
+                                    d_tids[rank].as_ptr(),
+                                    ENGRAM_TEST_DEAD_ID,
+                                    d32(m),
+                                    d32(ENGRAM_TEST_DIM),
+                                    d32(ENGRAM_TEST_HC),
+                                    ENGRAM_TEST_EPS,
+                                    st.raw(),
+                                )
+                            },
+                            "bench_rep_gate",
+                        )
+                    })
+                    .expect("capture rep"),
+                );
+
+                // Sharded 1-barrier & sync-steps (both e2e and gate-only)
+                for (sync_mode, out_e2e, out_gate) in [
+                    (0i32, &mut g_sh_1bar_e2e, &mut g_sh_1bar_gate),
+                    (1i32, &mut g_sh_sync_e2e, &mut g_sh_sync_gate),
+                ] {
+                    out_e2e.push(
+                        CudaGraphExec::capture(&streams[rank], |st| {
+                            let wkv_rc = if m == 1 {
+                                // SAFETY: benchmark sharded `m == 1` wkv GEMV inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_fp8_block32_gemm_bf16(
+                                        d_emb[rank].as_ptr(),
+                                        d_w_sh[rank].as_ptr(),
+                                        d_s_sh[rank].as_ptr(),
+                                        d_kv_sh[rank].as_ptr().cast_mut(),
+                                        d32(m),
+                                        d32(ENGRAM_TEST_N_SHARD),
+                                        d32(ENGRAM_TEST_K),
+                                        st.raw(),
+                                    )
+                                }
+                            } else {
+                                // SAFETY: benchmark sharded `m >= 2` wkv MXFP8 GEMM inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                                        d_emb[rank].as_ptr(),
+                                        d_w_sh[rank].as_ptr(),
+                                        d_sw_sh[rank].as_ptr(),
+                                        d_kv_sh[rank].as_ptr().cast_mut(),
+                                        d32(m),
+                                        d32(ENGRAM_TEST_N_SHARD),
+                                        d32(ENGRAM_TEST_K),
+                                        st.raw(),
+                                    )
+                                }
+                            };
+                            check_cuda(wkv_rc, "bench_sh_wkv")?;
+                            check_cuda(
+                                // SAFETY: benchmark sharded P2P Engram gate inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_p2p_engram_gate_sharded_mode_bf16(
+                                        d32(rank),
+                                        d_x[rank].as_ptr().cast_mut(),
+                                        d_kv_sh[rank].as_ptr(),
+                                        d_q_w[rank].as_ptr(),
+                                        d_k_w[rank].as_ptr(),
+                                        d_tids[rank].as_ptr(),
+                                        ENGRAM_TEST_DEAD_ID,
+                                        d32(m),
+                                        d32(ENGRAM_TEST_DIM),
+                                        d32(ENGRAM_TEST_HC),
+                                        ENGRAM_TEST_EPS,
+                                        sync_mode,
+                                        st.raw(),
+                                    )
+                                },
+                                "bench_sh_gate",
+                            )
+                        })
+                        .expect("capture sh e2e"),
+                    );
+                    out_gate.push(
+                        CudaGraphExec::capture(&streams[rank], |st| {
+                            check_cuda(
+                                // SAFETY: benchmark gate-only sharded P2P Engram gate inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_p2p_engram_gate_sharded_mode_bf16(
+                                        d32(rank),
+                                        d_x[rank].as_ptr().cast_mut(),
+                                        d_kv_sh[rank].as_ptr(),
+                                        d_q_w[rank].as_ptr(),
+                                        d_k_w[rank].as_ptr(),
+                                        d_tids[rank].as_ptr(),
+                                        ENGRAM_TEST_DEAD_ID,
+                                        d32(m),
+                                        d32(ENGRAM_TEST_DIM),
+                                        d32(ENGRAM_TEST_HC),
+                                        ENGRAM_TEST_EPS,
+                                        sync_mode,
+                                        st.raw(),
+                                    )
+                                },
+                                "bench_sh_gate_only",
+                            )
+                        })
+                        .expect("capture sh gate"),
+                    );
+                }
+            }
+
+            let rep_us = time_4gpu_graphs(&g_rep_e2e, &streams, warmup, iters);
+            let sh_1bar_us = time_4gpu_graphs(&g_sh_1bar_e2e, &streams, warmup, iters);
+            let sh_sync_us = time_4gpu_graphs(&g_sh_sync_e2e, &streams, warmup, iters);
+            let g_1bar_us = time_4gpu_graphs(&g_sh_1bar_gate, &streams, warmup, iters);
+            let g_sync_us = time_4gpu_graphs(&g_sh_sync_gate, &streams, warmup, iters);
+            let best_us = sh_1bar_us.min(sh_sync_us);
+            let best_mode = if sh_1bar_us <= sh_sync_us { "1bar" } else { "sync_steps" };
+            let delta_2l = 2.0 * (best_us - rep_us);
+            eprintln!(
+                "TP4_ENGRAM_BENCH m={m:4} ({:5.1} KiB/rk): REP={rep_us:7.1}us | SH_1BAR={sh_1bar_us:7.1}us (gate={g_1bar_us:6.1}us) | SH_SYNC={sh_sync_us:7.1}us (gate={g_sync_us:6.1}us) | BEST={best_mode:10} delta_1L={:+7.1}us delta_2L={:+7.1}us ({:.2}x)",
+                f64_of(m * 2_608) / 1024.0,
+                best_us - rep_us,
+                delta_2l,
+                rep_us / best_us,
+            );
+        }
     }
 }

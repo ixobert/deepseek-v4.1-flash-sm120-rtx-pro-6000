@@ -1152,6 +1152,7 @@ impl TpFollowers {
     pub(super) fn spawn_async(
         world_size: usize,
         moe_shard_mode: super::MoeShardMode,
+        engram_wkv_shard_mode: super::EngramWkvShardMode,
         store: Arc<SafetensorsStore>,
         shared_embed: Arc<UvaPinnedBuf<u16>>,
         max_batch: usize,
@@ -1190,6 +1191,7 @@ impl TpFollowers {
                         max_active_slots,
                         tp,
                         moe_shard_mode,
+                        engram_wkv_shard_mode,
                         true,
                         &mut |_| {},
                     ) {

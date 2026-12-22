@@ -48,6 +48,7 @@ static size_t g_p2p_sync_step_min_bytes = 96ULL * 1024ULL;
 //   m=16 (2020 KiB/rank): 1-bar=143.72 us vs stag=149.64 us vs allgather=166.91 us
 // 1-barrier simultaneous gather beats staggered across all decode/draft shapes up to >2 MiB/rank.
 static size_t g_p2p_gather_stagger_min_bytes = 4ULL * 1024ULL * 1024ULL;
+static constexpr size_t P2P_ENGRAM_SYNC_STEP_MIN_BYTES = 20ULL * 1024ULL;
 
 struct P2pPeerTable {
     void*     recv_buf[P2P_MAX_RANKS];   // recv_buf[dst] on GPU dst: [2 banks][4 senders][P2P_SLOT_BYTES]
@@ -60,6 +61,7 @@ struct P2pPeerTable {
 
 struct P2pContext {
     int       world_size = 0;
+    int       sm_count = P2P_SYNC_CTAS;
     int       device_ids[P2P_MAX_RANKS] = {-1, -1, -1, -1};
     void*     recv_buf[P2P_MAX_RANKS] = {};
     uint64_t* arrived[P2P_MAX_RANKS] = {};
@@ -2586,6 +2588,418 @@ static int launch_p2p_allreduce_hc_5120(
     }
 }
 
+// =============================================================================
+// 11. Fused TP=4 Sharded Engram Gate (stats + V_r only = 2,608 B/tok, 5x smaller!)
+//     - Each rank computes exact FP32 partial (h_sq, k_sq, dot) for K0..K3 over its
+//       1280-dim shard (`160` uint4s = 5 warps, zero wasted lanes, zero spills).
+//     - Pushes 48B stats + 2560B V_r (256B-aligned contiguous WC bursts) with `step`
+//       as the outer ring-bijection loop.
+//     - Sums stats in exact ascending rank order 0+1+2+3 for bit-identical gates across
+//       all 4 GPUs, then reads V_r once per rank and updates all 4 HC streams in place.
+// =============================================================================
+__device__ __forceinline__ void engram_sharded_compute_local_stats(
+    const uint16_t* __restrict__ x_hc,
+    const uint16_t* __restrict__ kv_tok,
+    const uint16_t* __restrict__ q_weight,
+    const uint16_t* __restrict__ k_weight,
+    int tok,
+    int rank,
+    int tid,
+    int warp,
+    int lane,
+    float (&sh_stats)[12][5]) {
+    const uint16_t* x_tok = x_hc + static_cast<size_t>(tok) * (4 * 5120) + rank * 1280;
+#pragma unroll 1
+    for (int c = 0; c < 4; ++c) {
+        const uint4* h4 = reinterpret_cast<const uint4*>(x_tok + static_cast<size_t>(c) * 5120);
+        const uint4* k4 = reinterpret_cast<const uint4*>(kv_tok + static_cast<size_t>(c) * 1280);
+        const uint4* qw4 = reinterpret_cast<const uint4*>(
+            q_weight + static_cast<size_t>(c) * 5120 + rank * 1280);
+        const uint4* kw4 = reinterpret_cast<const uint4*>(
+            k_weight + static_cast<size_t>(c) * 5120 + rank * 1280);
+        uint4 hv = __ldg(h4 + tid);
+        uint4 kv = __ldg(k4 + tid);
+        uint4 qv = __ldg(qw4 + tid);
+        uint4 wv = __ldg(kw4 + tid);
+        const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        const __nv_bfloat162* kb = reinterpret_cast<const __nv_bfloat162*>(&kv);
+        const __nv_bfloat162* qb = reinterpret_cast<const __nv_bfloat162*>(&qv);
+        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+        float2 h_sq2 = make_float2(0.0f, 0.0f);
+        float2 k_sq2 = make_float2(0.0f, 0.0f);
+        float2 dot2  = make_float2(0.0f, 0.0f);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 hf = __bfloat1622float2(hb[j]);
+            float2 kf = __bfloat1622float2(kb[j]);
+            float2 w  = nr_mul_f32x2(__bfloat1622float2(qb[j]), __bfloat1622float2(wb[j]));
+            h_sq2 = nr_fma_f32x2(hf, hf, h_sq2);
+            k_sq2 = nr_fma_f32x2(kf, kf, k_sq2);
+            dot2  = nr_fma_f32x2(nr_mul_f32x2(hf, w), kf, dot2);
+        }
+        float h_sq = warp_reduce_sum(h_sq2.x + h_sq2.y);
+        float k_sq = warp_reduce_sum(k_sq2.x + k_sq2.y);
+        float dot  = warp_reduce_sum(dot2.x + dot2.y);
+        if (lane == 0) {
+            sh_stats[c][warp]     = h_sq;
+            sh_stats[4 + c][warp] = k_sq;
+            sh_stats[8 + c][warp] = dot;
+        }
+    }
+}
+
+template <bool STREAMING_X>
+__device__ __forceinline__ void engram_sharded_apply_v_chunk(
+    uint16_t* __restrict__ x_tok_base,
+    uint4 vv,
+    float4 gv,
+    int r,
+    int tid) {
+    const __nv_bfloat162* vb = reinterpret_cast<const __nv_bfloat162*>(&vv);
+    float2 vf[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        vf[j] = __bfloat1622float2(vb[j]);
+    }
+    const float g[4] = {gv.x, gv.y, gv.z, gv.w};
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        const float2 gc = make_float2(g[c], g[c]);
+        uint4* h4 = reinterpret_cast<uint4*>(
+            x_tok_base + static_cast<size_t>(c) * 5120 + r * 1280);
+        uint4 hv = STREAMING_X ? p2p_ld128_cs(h4 + tid) : h4[tid];
+        const __nv_bfloat162* hb = reinterpret_cast<const __nv_bfloat162*>(&hv);
+        uint4 ov;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 res = nr_fma_f32x2(gc, vf[j], __bfloat1622float2(hb[j]));
+            ob[j] = __floats2bfloat162_rn(res.x, res.y);
+        }
+        if constexpr (STREAMING_X) {
+            p2p_st128_cs(h4 + tid, ov);
+        } else {
+            h4[tid] = ov;
+        }
+    }
+}
+
+template <bool SYNC_STEPS>
+__global__ void __launch_bounds__(160, 4) p2p_engram_gate_sharded_small_bf16_kernel(
+    uint16_t* __restrict__ x_hc,
+    const uint16_t* __restrict__ kv_proj_shard,
+    const uint16_t* __restrict__ q_weight,
+    const uint16_t* __restrict__ k_weight,
+    const uint32_t* __restrict__ token_ids,
+    uint32_t dead_token_id,
+    P2pPeerTable pt,
+    int n_tokens,
+    float eps) {
+    const int tid = threadIdx.x;   // 0..159 (5 warps, exact 1280 / 8)
+    const int tok = blockIdx.x;    // 0..n_tokens-1
+    const int n_ctas = gridDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = pt.rank;
+
+    __shared__ uint64_t s_epoch;
+    __shared__ float sh_stats[12][5];
+    __shared__ alignas(16) float s_stats[12];
+    __shared__ alignas(16) float s_sum[12];
+    __shared__ alignas(16) float s_gate[4];
+
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
+    __syncthreads();
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+    const size_t v_off_bytes = ((static_cast<size_t>(n_tokens) * 48ULL + 255ULL) & ~255ULL);
+    const bool dead = (token_ids != nullptr && __ldg(token_ids + tok) == dead_token_id);
+
+    uint4 my_v = make_uint4(0u, 0u, 0u, 0u);
+    if (!dead) {
+        const uint16_t* kv_tok = kv_proj_shard + static_cast<size_t>(tok) * 6400;
+        engram_sharded_compute_local_stats(
+            x_hc, kv_tok, q_weight, k_weight, tok, rank, tid, warp, lane, sh_stats);
+        my_v = p2p_ld128_nc(reinterpret_cast<const uint4*>(kv_tok + 4 * 1280) + tid);
+        __syncthreads();
+        if (warp == 0) {
+            if (lane < 12) {
+                s_stats[lane] = sh_stats[lane][0] + sh_stats[lane][1] + sh_stats[lane][2]
+                              + sh_stats[lane][3] + sh_stats[lane][4];
+            }
+            __syncwarp();
+        }
+    }
+
+    // Ring-bijection push with `step` as the outer loop (preserves contiguous PCIe WC bursts).
+#pragma unroll 1
+    for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+        if (!dead) {
+            const int dst = (rank + step) % P2P_MAX_RANKS;
+            uint8_t* peer_slot = static_cast<uint8_t*>(pt.recv_buf[dst])
+                + bank_off_bytes + sender_off_bytes;
+            if (tid < 3) {
+                uint4 sv = reinterpret_cast<const uint4*>(s_stats)[tid];
+                p2p_st128_wt(reinterpret_cast<uint4*>(peer_slot) + static_cast<size_t>(tok) * 3 + tid, sv);
+            }
+            uint4* peer_v = reinterpret_cast<uint4*>(peer_slot + v_off_bytes)
+                + static_cast<size_t>(tok) * 160;
+            p2p_st128_wt(peer_v + tid, my_v);
+        }
+        if constexpr (SYNC_STEPS) {
+            p2p_barrier_phase<true>(
+                pt, step - 1, bank, epoch, n_ctas, step == P2P_MAX_RANKS - 1, !dead);
+        } else if (step < P2P_MAX_RANKS - 1) {
+            __syncthreads();
+        }
+    }
+    if constexpr (!SYNC_STEPS) {
+        p2p_barrier_phase<false>(pt, 0, bank, epoch, n_ctas, true, !dead);
+    }
+
+    if (dead) return;
+
+    // Exact ascending rank-order 0+1+2+3 stats sum -> bit-identical gates on all 4 GPUs!
+    if (warp == 0) {
+        if (lane < 3) {
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+            for (int r = 0; r < P2P_MAX_RANKS; ++r) {
+                float4 v;
+                if (r == rank) {
+                    v = reinterpret_cast<const float4*>(s_stats)[lane];
+                } else {
+                    const float4* peer_st = reinterpret_cast<const float4*>(
+                        static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                        + static_cast<size_t>(r) * P2P_SLOT_BYTES);
+                    v = p2p_ld128_f4_cs(peer_st + static_cast<size_t>(tok) * 3 + lane);
+                }
+                acc.x += v.x;
+                acc.y += v.y;
+                acc.z += v.z;
+                acc.w += v.w;
+            }
+            reinterpret_cast<float4*>(s_sum)[lane] = acc;
+        }
+        __syncwarp();
+        if (lane < 4) {
+            const float th = s_sum[lane];
+            const float tk = s_sum[4 + lane];
+            const float td = s_sum[8 + lane];
+            const float rstd = rsqrtf(th / 5120.0f + eps) * rsqrtf(tk / 5120.0f + eps);
+            const float ndot = td * rstd * rsqrtf(5120.0f);
+            const float signed_sqrt = copysignf(sqrtf(fmaxf(fabsf(ndot), 1e-6f)), ndot);
+            s_gate[lane] = 1.0f / (1.0f + expf(-signed_sqrt));
+        }
+    }
+    __syncthreads();
+
+    const float4 gv = make_float4(s_gate[0], s_gate[1], s_gate[2], s_gate[3]);
+    uint16_t* x_tok_base = x_hc + static_cast<size_t>(tok) * (4 * 5120);
+#pragma unroll 1
+    for (int r = 0; r < P2P_MAX_RANKS; ++r) {
+        uint4 vv;
+        if (r == rank) {
+            vv = my_v;
+        } else {
+            const uint4* peer_v = reinterpret_cast<const uint4*>(
+                static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                + static_cast<size_t>(r) * P2P_SLOT_BYTES + v_off_bytes);
+            vv = p2p_ld128_cs(peer_v + static_cast<size_t>(tok) * 160 + tid);
+        }
+        engram_sharded_apply_v_chunk<false>(x_tok_base, vv, gv, r, tid);
+    }
+}
+
+template <bool SYNC_STEPS>
+__global__ void __launch_bounds__(160, 4) p2p_engram_gate_sharded_multi_bf16_kernel(
+    uint16_t* __restrict__ x_hc,
+    const uint16_t* __restrict__ kv_proj_shard,
+    const uint16_t* __restrict__ q_weight,
+    const uint16_t* __restrict__ k_weight,
+    const uint32_t* __restrict__ token_ids,
+    uint32_t dead_token_id,
+    P2pPeerTable pt,
+    int n_tokens,
+    int w_ctas,
+    float eps) {
+    const int tid = threadIdx.x;   // 0..159
+    const int bid = blockIdx.x;
+    const int n_ctas = gridDim.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int rank = pt.rank;
+
+    __shared__ uint64_t s_epoch;
+    __shared__ float sh_stats[12][5];
+    __shared__ alignas(16) float s_stats[12];
+    __shared__ alignas(16) float s_sum[12];
+    __shared__ alignas(16) float s_gate[4];
+
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
+    __syncthreads();
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+    const size_t v_off_bytes = ((static_cast<size_t>(n_tokens) * 48ULL + 255ULL) & ~255ULL);
+
+    // Phase 1a: ALL `n_ctas` (up to full GPU SM count) compute local partial stats at full GDDR7 BW!
+    const int tok_start = (bid * n_tokens) / n_ctas;
+    const int tok_end   = ((bid + 1) * n_tokens) / n_ctas;
+    uint8_t* my_slot = static_cast<uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes + sender_off_bytes;
+    float4* my_stats = reinterpret_cast<float4*>(my_slot);
+
+    for (int tok = tok_start; tok < tok_end; ++tok) {
+        if (token_ids != nullptr && __ldg(token_ids + tok) == dead_token_id) continue;
+        const uint16_t* kv_tok = kv_proj_shard + static_cast<size_t>(tok) * 6400;
+        engram_sharded_compute_local_stats(
+            x_hc, kv_tok, q_weight, k_weight, tok, rank, tid, warp, lane, sh_stats);
+        __syncthreads();
+        if (warp == 0) {
+            if (lane < 12) {
+                s_stats[lane] = sh_stats[lane][0] + sh_stats[lane][1] + sh_stats[lane][2]
+                              + sh_stats[lane][3] + sh_stats[lane][4];
+            }
+            __syncwarp();
+            if (lane < 3) {
+                my_stats[static_cast<size_t>(tok) * 3 + lane] =
+                    reinterpret_cast<const float4*>(s_stats)[lane];
+            }
+        }
+        __syncthreads();
+    }
+
+    // Local GPU-scope barrier (`phase = 3`) before the `w_ctas` P2P writers read all `my_stats`.
+    // Every CTA already read `pt.local_epoch[0]` above, so `w_ctas` cannot bump `local_epoch`
+    // before all `n_ctas` CTAs have arrived here.
+    asm volatile("fence.acq_rel.gpu;" ::: "memory");
+    __syncthreads();
+    const int local_flag_idx = (3 * P2P_BANKS + bank) * P2P_MAX_RANKS + rank;
+    if (tid == 0) {
+        uint32_t old = (n_ctas == 1) ? 0u : p2p_atom_sys_add(&pt.local_done[3], 1u);
+        if (old == static_cast<uint32_t>(n_ctas - 1)) {
+            if (n_ctas > 1) pt.local_done[3] = 0u;
+            p2p_st_release_sys(&pt.arrived[rank][local_flag_idx], epoch);
+        }
+    }
+
+    // Phase 1b: Exactly `w_ctas` (16 for SYNC_STEPS, 48 for 1bar) push giant contiguous PCIe WC bursts!
+    constexpr int FINAL_PHASE = SYNC_STEPS ? (P2P_MAX_RANKS - 2) : 0;
+    if (bid < w_ctas) {
+        if (tid == 0) {
+            const uint64_t* local_flag = &pt.arrived[rank][local_flag_idx];
+            while (static_cast<int64_t>(p2p_ld_acquire_sys(local_flag) - epoch) < 0) {}
+        }
+        __syncthreads();
+
+        const int w_tok_start = (bid * n_tokens) / w_ctas;
+        const int w_tok_end   = ((bid + 1) * n_tokens) / w_ctas;
+        const uint4* local_stats_u4 = reinterpret_cast<const uint4*>(my_slot);
+        const int s_start = w_tok_start * 3;
+        const int s_end   = w_tok_end * 3;
+#pragma unroll 1
+        for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+            const int dst = (rank + step) % P2P_MAX_RANKS;
+            uint8_t* peer_slot = static_cast<uint8_t*>(pt.recv_buf[dst])
+                + bank_off_bytes + sender_off_bytes;
+            uint4* peer_stats = reinterpret_cast<uint4*>(peer_slot);
+            uint4* peer_v = reinterpret_cast<uint4*>(peer_slot + v_off_bytes);
+
+            if (token_ids == nullptr) {
+                for (int i = s_start + tid; i < s_end; i += 160) {
+                    p2p_st128_wt(peer_stats + i, local_stats_u4[i]);
+                }
+            } else {
+                for (int i = s_start + tid; i < s_end; i += 160) {
+                    if (__ldg(token_ids + (i / 3)) != dead_token_id) {
+                        p2p_st128_wt(peer_stats + i, local_stats_u4[i]);
+                    }
+                }
+            }
+            for (int tok = w_tok_start; tok < w_tok_end; ++tok) {
+                if (token_ids != nullptr && __ldg(token_ids + tok) == dead_token_id) continue;
+                const uint4* val4 = reinterpret_cast<const uint4*>(
+                    kv_proj_shard + static_cast<size_t>(tok) * 6400 + 4 * 1280);
+                uint4 v = SYNC_STEPS ? p2p_ld128_cs(val4 + tid) : p2p_ld128_nc(val4 + tid);
+                p2p_st128_wt(peer_v + static_cast<size_t>(tok) * 160 + tid, v);
+            }
+
+            if constexpr (SYNC_STEPS) {
+                p2p_barrier_phase<true>(
+                    pt, step - 1, bank, epoch, w_ctas, step == P2P_MAX_RANKS - 1, true);
+            } else if (step < P2P_MAX_RANKS - 1) {
+                __syncthreads();
+            }
+        }
+        if constexpr (!SYNC_STEPS) {
+            p2p_barrier_phase<false>(pt, 0, bank, epoch, w_ctas, true, true);
+        }
+    } else {
+        // Non-writer CTAs wait directly for all 4 GPUs to finish Phase 1b!
+        p2p_barrier_wait<SYNC_STEPS>(pt, FINAL_PHASE, bank, epoch);
+    }
+
+    // Phase 2: ALL `n_ctas` (up to 188 SMs) run exact rank-ordered 0+1+2+3 stats + V-only x_hc update!
+    for (int tok = tok_start; tok < tok_end; ++tok) {
+        if (token_ids != nullptr && __ldg(token_ids + tok) == dead_token_id) continue;
+        if (warp == 0) {
+            if (lane < 3) {
+                float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+#pragma unroll
+                for (int r = 0; r < P2P_MAX_RANKS; ++r) {
+                    float4 v;
+                    if (r == rank) {
+                        v = my_stats[static_cast<size_t>(tok) * 3 + lane];
+                    } else {
+                        const float4* peer_st = reinterpret_cast<const float4*>(
+                            static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                            + static_cast<size_t>(r) * P2P_SLOT_BYTES);
+                        v = p2p_ld128_f4_cs(peer_st + static_cast<size_t>(tok) * 3 + lane);
+                    }
+                    acc.x += v.x;
+                    acc.y += v.y;
+                    acc.z += v.z;
+                    acc.w += v.w;
+                }
+                reinterpret_cast<float4*>(s_sum)[lane] = acc;
+            }
+            __syncwarp();
+            if (lane < 4) {
+                const float th = s_sum[lane];
+                const float tk = s_sum[4 + lane];
+                const float td = s_sum[8 + lane];
+                const float rstd = rsqrtf(th / 5120.0f + eps) * rsqrtf(tk / 5120.0f + eps);
+                const float ndot = td * rstd * rsqrtf(5120.0f);
+                const float signed_sqrt = copysignf(sqrtf(fmaxf(fabsf(ndot), 1e-6f)), ndot);
+                s_gate[lane] = 1.0f / (1.0f + expf(-signed_sqrt));
+            }
+        }
+        __syncthreads();
+        const float4 gv = make_float4(s_gate[0], s_gate[1], s_gate[2], s_gate[3]);
+        __syncthreads();
+
+        uint16_t* x_tok_base = x_hc + static_cast<size_t>(tok) * (4 * 5120);
+        const uint4* local_val4 = reinterpret_cast<const uint4*>(
+            kv_proj_shard + static_cast<size_t>(tok) * 6400 + 4 * 1280);
+#pragma unroll 1
+        for (int r = 0; r < P2P_MAX_RANKS; ++r) {
+            uint4 vv;
+            if (r == rank) {
+                vv = p2p_ld128_cs(local_val4 + tid);
+            } else {
+                const uint4* peer_v = reinterpret_cast<const uint4*>(
+                    static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                    + static_cast<size_t>(r) * P2P_SLOT_BYTES + v_off_bytes);
+                vv = p2p_ld128_cs(peer_v + static_cast<size_t>(tok) * 160 + tid);
+            }
+            engram_sharded_apply_v_chunk<SYNC_STEPS>(x_tok_base, vv, gv, r, tid);
+        }
+    }
+}
+
 extern "C" {
 
 int ds_p2p_init(const int* device_ids, int world_size) {
@@ -2633,9 +3047,15 @@ int ds_p2p_init(const int* device_ids, int world_size) {
         static_cast<size_t>(P2P_MAX_PHASES) * P2P_BANKS * P2P_MAX_RANKS * sizeof(uint64_t);
     const size_t done_bytes = static_cast<size_t>(P2P_MAX_PHASES) * sizeof(uint32_t);
 
+    int min_sm_count = 1024;
     for (int i = 0; i < world_size; ++i) {
         cudaSetDevice(device_ids[i]);
         g_p2p.device_ids[i] = device_ids[i];
+        int sc = P2P_SYNC_CTAS;
+        if (cudaDeviceGetAttribute(&sc, cudaDevAttrMultiProcessorCount, device_ids[i]) == cudaSuccess
+            && sc > 0 && sc < min_sm_count) {
+            min_sm_count = sc;
+        }
         cudaError_t err = cudaMalloc(&g_p2p.recv_buf[i], total_recv_bytes);
         if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
         err = cudaMalloc(&g_p2p.arrived[i], flag_bytes);
@@ -2665,6 +3085,7 @@ int ds_p2p_init(const int* device_ids, int world_size) {
     }
 
     g_p2p.world_size = world_size;
+    g_p2p.sm_count = (min_sm_count < 1024) ? min_sm_count : P2P_SYNC_CTAS;
     g_p2p.initialized = true;
     cudaSetDevice(prev_dev);
     return 0;
@@ -3311,6 +3732,108 @@ int ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
     return launch_p2p_allreduce_hc_5120<true, false>(
         rank, shared_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
         next_pre_mix, norm_weight, out_norm, n_tokens, topk, out_extra, eps, stream);
+}
+
+int ds_p2p_engram_gate_sharded_mode_bf16(
+    int rank,
+    uint16_t* x_hc,
+    const uint16_t* kv_proj_shard,
+    const uint16_t* q_weight,
+    const uint16_t* k_weight,
+    const uint32_t* token_ids,
+    uint32_t dead_token_id,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    int sync_mode,
+    ds_stream_t stream) {
+    if (!g_p2p.initialized || g_p2p.world_size != P2P_MAX_RANKS
+        || rank < 0 || rank >= g_p2p.world_size
+        || n_tokens <= 0 || dim != 5120 || hc_mult != 4
+        || x_hc == nullptr || kv_proj_shard == nullptr
+        || q_weight == nullptr || k_weight == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (((reinterpret_cast<uintptr_t>(x_hc)
+          | reinterpret_cast<uintptr_t>(kv_proj_shard)
+          | reinterpret_cast<uintptr_t>(q_weight)
+          | reinterpret_cast<uintptr_t>(k_weight)) & 15ULL) != 0ULL) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+
+    P2pPeerTable pt{};
+    for (int i = 0; i < P2P_MAX_RANKS; ++i) {
+        pt.recv_buf[i] = g_p2p.recv_buf[i];
+        pt.arrived[i]  = g_p2p.arrived[i];
+    }
+    pt.local_done  = g_p2p.local_done[rank];
+    pt.local_epoch = g_p2p.local_epoch[rank];
+    pt.rank = rank;
+    pt.world_size = P2P_MAX_RANKS;
+
+    auto st = static_cast<cudaStream_t>(stream);
+    static constexpr int ENGRAM_MAX_CHUNK_TOKS =
+        static_cast<int>((P2P_SLOT_BYTES - 256ULL) / 2608ULL);
+
+    int off = 0;
+    while (off < n_tokens) {
+        const int chunk = min(n_tokens - off, ENGRAM_MAX_CHUNK_TOKS);
+        uint16_t* chunk_x = x_hc + static_cast<size_t>(off) * (4 * 5120);
+        const uint16_t* chunk_kv = kv_proj_shard + static_cast<size_t>(off) * 6400;
+        const uint32_t* chunk_tids = (token_ids != nullptr) ? (token_ids + off) : nullptr;
+        const size_t per_rank_bytes = static_cast<size_t>(chunk) * 2608ULL;
+        const bool use_sync_steps = (sync_mode > 0)
+            || (sync_mode < 0 && per_rank_bytes >= P2P_ENGRAM_SYNC_STEP_MIN_BYTES);
+
+        if (use_sync_steps) {
+            if (chunk <= P2P_SYNC_CTAS) {
+                p2p_engram_gate_sharded_small_bf16_kernel<true><<<chunk, 160, 0, st>>>(
+                    chunk_x, chunk_kv, q_weight, k_weight, chunk_tids, dead_token_id,
+                    pt, chunk, eps);
+            } else {
+                const int n_ctas = min(chunk, max(P2P_SYNC_CTAS, g_p2p.sm_count));
+                const int w_ctas = min(n_ctas, P2P_SYNC_CTAS);
+                p2p_engram_gate_sharded_multi_bf16_kernel<true><<<n_ctas, 160, 0, st>>>(
+                    chunk_x, chunk_kv, q_weight, k_weight, chunk_tids, dead_token_id,
+                    pt, chunk, w_ctas, eps);
+            }
+        } else {
+            if (chunk <= P2P_MAX_CTAS) {
+                p2p_engram_gate_sharded_small_bf16_kernel<false><<<chunk, 160, 0, st>>>(
+                    chunk_x, chunk_kv, q_weight, k_weight, chunk_tids, dead_token_id,
+                    pt, chunk, eps);
+            } else {
+                const int n_ctas = min(chunk, max(P2P_MAX_CTAS, g_p2p.sm_count));
+                const int w_ctas = min(n_ctas, P2P_MAX_CTAS);
+                p2p_engram_gate_sharded_multi_bf16_kernel<false><<<n_ctas, 160, 0, st>>>(
+                    chunk_x, chunk_kv, q_weight, k_weight, chunk_tids, dead_token_id,
+                    pt, chunk, w_ctas, eps);
+            }
+        }
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+        off += chunk;
+    }
+    return 0;
+}
+
+int ds_p2p_engram_gate_sharded_bf16(
+    int rank,
+    uint16_t* x_hc,
+    const uint16_t* kv_proj_shard,
+    const uint16_t* q_weight,
+    const uint16_t* k_weight,
+    const uint32_t* token_ids,
+    uint32_t dead_token_id,
+    int n_tokens,
+    int dim,
+    int hc_mult,
+    float eps,
+    ds_stream_t stream) {
+    return ds_p2p_engram_gate_sharded_mode_bf16(
+        rank, x_hc, kv_proj_shard, q_weight, k_weight, token_ids, dead_token_id,
+        n_tokens, dim, hc_mult, eps, -1, stream);
 }
 
 int ds_cuda_set_device(int device_id) {

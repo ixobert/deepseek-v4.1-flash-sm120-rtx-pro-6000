@@ -128,25 +128,50 @@ impl Gb300ModelRunner {
                     },
                     "engram_wkv",
                 )?;
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_engram_gate_masked_bf16(
-                            h_a,
-                            self.scratch.engram_kv_proj.as_ptr(),
-                            eng.q_weight.as_ptr(),
-                            eng.k_weight.as_ptr(),
-                            self.scratch.d_token_ids.as_ptr(),
-                            ds41::IMAGE_TOKEN_ID,
-                            count_i32(b),
-                            d,
-                            hc,
-                            ds41::RMS_NORM_EPS,
-                            s,
-                        )
-                    },
-                    "engram_gate",
-                )?;
+                if self.engram_wkv_sharded {
+                    check_cuda(
+                        // SAFETY: `h_a`, `engram_kv_proj`, `q_weight`, `k_weight`, and `d_token_ids`
+                        // are live device buffers sized for `b` on stream `s`, with `engram.wkv`
+                        // block-row-sharded across all 4 TP ranks.
+                        unsafe {
+                            ffi::ds_p2p_engram_gate_sharded_bf16(
+                                count_i32(self.tp.rank),
+                                h_a,
+                                self.scratch.engram_kv_proj.as_ptr(),
+                                eng.q_weight.as_ptr(),
+                                eng.k_weight.as_ptr(),
+                                self.scratch.d_token_ids.as_ptr(),
+                                ds41::IMAGE_TOKEN_ID,
+                                count_i32(b),
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "engram_gate_sharded",
+                    )?;
+                } else {
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_engram_gate_masked_bf16(
+                                h_a,
+                                self.scratch.engram_kv_proj.as_ptr(),
+                                eng.q_weight.as_ptr(),
+                                eng.k_weight.as_ptr(),
+                                self.scratch.d_token_ids.as_ptr(),
+                                ds41::IMAGE_TOKEN_ID,
+                                count_i32(b),
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        },
+                        "engram_gate",
+                    )?;
+                }
             }
 
         // 0b. Extract DSpark target hidden h.mean(dim=2) right before layers 37, 38, 39!
@@ -1945,25 +1970,50 @@ impl Gb300ModelRunner {
                 },
                 "engram_wkv",
             )?;
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_engram_gate_masked_bf16(
-                        h_a,
-                        self.scratch.engram_kv_proj.as_ptr(),
-                        eng.q_weight.as_ptr(),
-                        eng.k_weight.as_ptr(),
-                        self.scratch.d_token_ids.as_ptr(),
-                        ds41::IMAGE_TOKEN_ID,
-                        count_i32(b),
-                        d,
-                        hc,
-                        ds41::RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "engram_gate",
-            )?;
+            if self.engram_wkv_sharded {
+                check_cuda(
+                    // SAFETY: `h_a`, `engram_kv_proj`, `q_weight`, `k_weight`, and `d_token_ids`
+                    // are live device buffers sized for `b` on stream `s`, with `engram.wkv`
+                    // block-row-sharded across all 4 TP ranks.
+                    unsafe {
+                        ffi::ds_p2p_engram_gate_sharded_bf16(
+                            count_i32(self.tp.rank),
+                            h_a,
+                            self.scratch.engram_kv_proj.as_ptr(),
+                            eng.q_weight.as_ptr(),
+                            eng.k_weight.as_ptr(),
+                            self.scratch.d_token_ids.as_ptr(),
+                            ds41::IMAGE_TOKEN_ID,
+                            count_i32(b),
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "engram_gate_sharded",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_engram_gate_masked_bf16(
+                            h_a,
+                            self.scratch.engram_kv_proj.as_ptr(),
+                            eng.q_weight.as_ptr(),
+                            eng.k_weight.as_ptr(),
+                            self.scratch.d_token_ids.as_ptr(),
+                            ds41::IMAGE_TOKEN_ID,
+                            count_i32(b),
+                            d,
+                            hc,
+                            ds41::RMS_NORM_EPS,
+                            s,
+                        )
+                    },
+                    "engram_gate",
+                )?;
+            }
         }
 
         if let Some(ref dsp) = self.dspark
