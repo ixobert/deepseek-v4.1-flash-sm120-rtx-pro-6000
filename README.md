@@ -90,19 +90,32 @@ cargo test --release -p ds-engine --lib scheduler::tests
 cargo test --release -p ds-engine --lib engram_gpu
 ```
 
-### 2. Serve on 4× RTX PRO 6000 (`EXP #13` `C=16` Recipe)
+### 2. Serve on 4× RTX PRO 6000 (`v20261222-audited`)
+
+#### Default Balanced Recipe (`C=16`, `256K` GDDR7 KV + `36 GiB` GDDR7 Engram, `1M` via host UVM tail)
 
 ```bash
 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=4 \
 DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=9 \
-DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_VRAM_MAX_TOKS=262144 \
+DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_VRAM_MAX_TOKS=262144 DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
   ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 16
 ```
 
-Or run the self-contained CUDA 13.4 Docker image ([deploy/Dockerfile](deploy/Dockerfile)):
+#### `1m` Full-GDDR7 Context Recipe (`C=4`, `1,048,576`-Token Full GDDR7 KV + `24 GiB` GDDR7 Engram)
+
+Keeps the entire `1M`-token BF16/FP32 MLA KV cache (`3.125 GiB/GPU` per `1M` slot) **100% resident in GDDR7** with zero `256K..1M` PCIe UVM overflow (`~10.9 GiB` KV headroom on Rank 0 / `~12.2 GiB` on Ranks 1–3 → fits **2 concurrent full `1M` sessions** cleanly above the `3.0 GiB` watermark with `~4.6 GiB` free, **1 full `1M` session** with `~7.7 GiB` free, or **4× `512K` sessions**; `16 GiB` host prefix cache holds up to 4 deduplicated `1M` multi-turn snapshots):
 
 ```bash
-docker build -f deploy/Dockerfile -t ds-sm120:latest .
+MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=4 \
+DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=6 \
+DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_VRAM_MAX_TOKS=1048576 DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
+  ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 4
+```
+
+Or run the self-contained CUDA 13.4 Docker image ([Dockerfile](Dockerfile)) — swap `DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=6`, `DS_KV_VRAM_MAX_TOKS=1048576`, and `--max-num-seqs 4` for the `1m` variant:
+
+```bash
+docker build -f Dockerfile -t ds-sm120:latest .
 docker run --rm --gpus all --ipc=host --security-opt seccomp=unconfined \
   -v /path/to/huggingface:/mnt/nvme2/huggingface:ro \
   -v /path/to/cache:/root/.cache/vllm \
@@ -111,6 +124,7 @@ docker run --rm --gpus all --ipc=host --security-opt seccomp=unconfined \
   -e DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=9 \
   -e DS_PREFIX_CACHE_MAX_MIB=16384 \
   -e DS_KV_VRAM_MAX_TOKS=262144 \
+  -e DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
   ds-sm120:latest --host 0.0.0.0 --port 8000 --max-num-seqs 16
 ```
 
