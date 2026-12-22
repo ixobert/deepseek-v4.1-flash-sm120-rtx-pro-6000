@@ -33,7 +33,12 @@ static constexpr int P2P_SYNC_CTAS = 16;
 // supports up to 84 MiB (88.08 MB) per Two-Shot chunk -> single chunk for k=4096 exact FP32 FFN (83.9 MB),
 // and 2 equal chunks (instead of 3) for k=8192 exact FP32 FFN (167.8 MB)!
 static constexpr size_t P2P_SLOT_BYTES = 42ULL * 1024ULL * 1024ULL;
-static size_t g_p2p_oneshot_max_bytes = 24ULL * 1024ULL;
+// Empirically tuned (synced 4-GPU CUDA-Graph microbench on 4x RTX PRO 6000 PCIe Gen5 NODE):
+// - B=1 (10 KiB): One-Shot wins (8.3 us bf16 / 11.6 us inplace moe_partials, 1 barrier).
+// - B=2 (20 KiB): Two-Shot beats One-Shot (14.7/19.6 us vs 17.7/21.5 us inplace bf16/moe_partials).
+// - B=5/6 (50-60 KiB): Two-Shot wins by 2.5x-3.0x (17.0/20.4 us bf16, 22.3/24.1 us moe_partials
+//   vs 43.1/60.3 us bf16, 55.1/63.5 us moe_partials) because One-Shot triggers PCIe root-complex incast.
+static size_t g_p2p_oneshot_max_bytes = 12ULL * 1024ULL;
 static size_t g_p2p_sync_step_min_bytes = 96ULL * 1024ULL;
 
 struct P2pPeerTable {
@@ -951,15 +956,16 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_oneshot_bf16_moe_partial
     const int n8 = n_elems >> 3;
     const int hidden_dim8 = hidden_dim >> 3;
     const uint4* shared4 = reinterpret_cast<const uint4*>(shared_bf16);
-    uint4* self_stage4 = reinterpret_cast<uint4*>(
-        static_cast<uint8_t*>(pt.recv_buf[rank])
-        + static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES
-        + static_cast<size_t>(rank) * P2P_SLOT_BYTES);
     const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
     const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
     const int stride = n_ctas * 256;
+    uint4* self_stage4 = reinterpret_cast<uint4*>(
+        static_cast<uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes + sender_off_bytes);
 
-    // Combine local shared_w2 + owned EP partials once into local staging slot
+    // Combine local shared_w2 + owned EP partials once into L2-hot local staging slot so
+    // the ring-bijection outer `step` loop below issues pure contiguous 128B/256B PCIe WC
+    // bursts to one peer BAR at a time (interleaving 3 peer BARs per thread fragments WC
+    // buffers and regresses latency by +1.8..+12.6 us on SM120 PCIe Gen5 NODE).
     for (int i = bid * 256 + tid; i < n8; i += stride) {
         self_stage4[i] = p2p_combine_shared_and_owned_partials_bf16(
             shared4, moe_partials_f32, moe_indices, i, hidden_dim8, topk, rank, ws);

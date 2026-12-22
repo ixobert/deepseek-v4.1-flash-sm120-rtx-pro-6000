@@ -4310,8 +4310,13 @@ mod tests {
         );
     }
 
+    static P2P_4GPU_TEST_MUTEX: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn test_p2p_4gpu_allreduce_oneshot_twoshot_and_cudagraph() {
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut dev_count = 0i32;
         check_cuda(
             // SAFETY: out-pointer is a stack local.
@@ -4440,6 +4445,332 @@ mod tests {
             }
         }
         check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "restore_dev0").unwrap();
+    }
+
+    struct RestoreDev0;
+    impl Drop for RestoreDev0 {
+        fn drop(&mut self) {
+            // SAFETY: device 0 is always present once `dev_count >= 4` is checked.
+            let _ = unsafe { ffi::ds_cuda_set_device(0) };
+        }
+    }
+
+    fn sync_all_ranks(streams: &[CudaStream]) {
+        for (rank, st) in streams.iter().enumerate() {
+            // SAFETY: `rank` is in `0..4`, matching `dev_count >= 4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            st.sync().expect("stream sync");
+        }
+    }
+
+    fn time_4gpu_graphs(graphs: &[CudaGraphExec], streams: &[CudaStream], warmup: usize, iters: usize) -> f64 {
+        for _ in 0..warmup {
+            for rank in 0..graphs.len() {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                graphs[rank].launch(&streams[rank]).expect("warmup launch");
+            }
+        }
+        sync_all_ranks(streams);
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            for rank in 0..graphs.len() {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                graphs[rank].launch(&streams[rank]).expect("timed launch");
+            }
+        }
+        sync_all_ranks(streams);
+        t0.elapsed().as_secs_f64() * 1e6 / f64::from(u32::try_from(iters).expect("iters u32"))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps setup, oracle, graph capture, and verification of both in-place BF16 and MoE-partials AllReduce together per batch size"
+    )]
+    fn run_p2p_4gpu_inplace_case(m: usize) {
+        const HIDDEN: usize = 5_120;
+        const TOPK: usize = 6;
+
+        let n_elems = m * HIDDEN;
+        let mut h_indices = vec![0i32; m * TOPK];
+        for r in 0..m {
+            for sk in 0..TOPK {
+                h_indices[r * TOPK + sk] = d32((r * 17 + sk * 13 + 3) % 384);
+            }
+        }
+        let mut h_shared_ranks: Vec<Vec<u16>> = Vec::with_capacity(4);
+        let mut h_partials_ranks: Vec<Vec<f32>> = Vec::with_capacity(4);
+        let mut d_shared = Vec::with_capacity(4);
+        let mut d_buf = Vec::with_capacity(4);
+        let mut d_partials = Vec::with_capacity(4);
+        let mut d_indices = Vec::with_capacity(4);
+        let mut streams = Vec::with_capacity(4);
+
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let st = CudaStream::new().expect("create stream");
+            let hs: Vec<u16> = (0..n_elems)
+                .map(|i| {
+                    let v = (sh(i % 31) - 15.0) * 0.0625 + (sh(rank) - 1.5) * 0.375;
+                    bf16::from_f32(v).to_bits()
+                })
+                .collect();
+            let hp: Vec<f32> = (0..m * TOPK * HIDDEN)
+                .map(|i| {
+                    let sk = (i / HIDDEN) % TOPK;
+                    let col = i % HIDDEN;
+                    (sh(col % 19) - 9.0) * 0.03125 * (1.0 + 0.1 * sh(sk))
+                        + 0.05 * (sh(rank) + 1.0)
+                })
+                .collect();
+            d_shared.push(DeviceBuf::from_slice(&hs, &st).expect("upload shared"));
+            d_buf.push(DeviceBuf::from_slice(&hs, &st).expect("upload buf"));
+            d_partials.push(DeviceBuf::from_slice(&hp, &st).expect("upload partials"));
+            d_indices.push(DeviceBuf::from_slice(&h_indices, &st).expect("upload indices"));
+            st.sync().expect("sync upload");
+            streams.push(st);
+            h_shared_ranks.push(hs);
+            h_partials_ranks.push(hp);
+        }
+
+        // 1. In-place `ds_p2p_allreduce_bf16` (src == dst == d_buf) bit-exact oracle:
+        let expected_bf16: Vec<u16> = (0..n_elems)
+            .map(|i| {
+                let mut acc = 0.0f32;
+                for h in &h_shared_ranks {
+                    acc += bf16::from_bits(h[i]).to_f32();
+                }
+                bf16::from_f32(acc).to_bits()
+            })
+            .collect();
+
+        let mut graphs_bf16 = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let g = CudaGraphExec::capture(&streams[rank], |_| {
+                check_cuda(
+                    // SAFETY: `d_buf` and `d_shared` are non-overlapping `n_elems`-element buffers on `rank`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            d_buf[rank].as_mut_ptr().cast(),
+                            d_shared[rank].as_ptr().cast(),
+                            n_elems * std::mem::size_of::<u16>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "memcpy_d2d_bf16",
+                )?;
+                check_cuda(
+                    // SAFETY: `d_buf` holds `n_elems` BF16 elements on `rank`, all 4 ranks launch in lockstep.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16(
+                            d32(rank),
+                            d_buf[rank].as_ptr(),
+                            std::ptr::null(),
+                            d_buf[rank].as_mut_ptr(),
+                            d32(n_elems),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "p2p_inplace_bf16",
+                )
+            })
+            .expect("capture inplace bf16 graph");
+            graphs_bf16.push(g);
+        }
+        let bf16_us = time_4gpu_graphs(&graphs_bf16, &streams, 20, 100);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let mut got = vec![0u16; n_elems];
+            d_buf[rank].copy_to_host(&mut got, &streams[rank]).expect("d2h bf16");
+            assert_eq!(got, expected_bf16, "in-place bf16 mismatch m={m} rank={rank}");
+        }
+
+        // 2. In-place `ds_p2p_allreduce_bf16_moe_partials` (shared == out == d_buf) bit-exact oracle:
+        let mut rank_combined: Vec<Vec<u16>> = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            let mut comb = vec![0u16; n_elems];
+            for row in 0..m {
+                for col in 0..HIDDEN {
+                    let idx = row * HIDDEN + col;
+                    let mut acc = bf16::from_bits(h_shared_ranks[rank][idx]).to_f32();
+                    for sk in 0..TOPK {
+                        let raw_e = h_indices[row * TOPK + sk];
+                        if raw_e >= 0 && (uz(raw_e) % 4) == rank {
+                            acc += h_partials_ranks[rank][(row * TOPK + sk) * HIDDEN + col];
+                        }
+                    }
+                    comb[idx] = bf16::from_f32(acc).to_bits();
+                }
+            }
+            rank_combined.push(comb);
+        }
+        let expected_moe: Vec<u16> = (0..n_elems)
+            .map(|i| {
+                let mut acc = 0.0f32;
+                for rc in &rank_combined {
+                    acc += bf16::from_bits(rc[i]).to_f32();
+                }
+                bf16::from_f32(acc).to_bits()
+            })
+            .collect();
+
+        let mut graphs_moe = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let g = CudaGraphExec::capture(&streams[rank], |_| {
+                check_cuda(
+                    // SAFETY: `d_buf` and `d_shared` are non-overlapping `n_elems`-element buffers on `rank`.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_d2d(
+                            d_buf[rank].as_mut_ptr().cast(),
+                            d_shared[rank].as_ptr().cast(),
+                            n_elems * std::mem::size_of::<u16>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "memcpy_d2d_moe",
+                )?;
+                check_cuda(
+                    // SAFETY: all buffers are sized for `(m, HIDDEN, TOPK)` on `rank` and launched across 4 ranks.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16_moe_partials(
+                            d32(rank),
+                            d_buf[rank].as_ptr(),
+                            d_partials[rank].as_ptr(),
+                            d_indices[rank].as_ptr(),
+                            d_buf[rank].as_mut_ptr(),
+                            d32(m),
+                            d32(HIDDEN),
+                            d32(TOPK),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "p2p_inplace_moe_partials",
+                )
+            })
+            .expect("capture inplace moe partials graph");
+            graphs_moe.push(g);
+        }
+        let moe_us = time_4gpu_graphs(&graphs_moe, &streams, 20, 100);
+        eprintln!(
+            "P2P 4-GPU synced m={m:2} ({:3} KB): inplace_bf16={bf16_us:.2} us, inplace_moe_partials={moe_us:.2} us",
+            n_elems * 2 / 1024
+        );
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let mut got = vec![0u16; n_elems];
+            d_buf[rank].copy_to_host(&mut got, &streams[rank]).expect("d2h moe");
+            assert_eq!(got, expected_moe, "in-place moe_partials mismatch m={m} rank={rank}");
+        }
+    }
+
+    #[test]
+    fn test_p2p_4gpu_inplace_and_moe_partials_oneshot_vs_twoshot_exact() {
+        const F32_ELEMS: usize = 5_120;
+
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            return;
+        }
+        let _restore = RestoreDev0;
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init");
+
+        // Sweeps One-Shot (m=1), Two-Shot SYNC_STEPS=false (m=2,5,6), and SYNC_STEPS=true (m=12).
+        for &m in &[1usize, 2usize, 5usize, 6usize, 12usize] {
+            run_p2p_4gpu_inplace_case(m);
+        }
+
+        // Also verify in-place `ds_p2p_allreduce_f32` at B=1 (5120 f32 = 20 KiB, Two-Shot under 12 KiB).
+        let mut h_f32_ranks: Vec<Vec<f32>> = Vec::with_capacity(4);
+        let mut d_f32 = Vec::with_capacity(4);
+        let mut streams = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let st = CudaStream::new().expect("create f32 stream");
+            let hf: Vec<f32> = (0..F32_ELEMS)
+                .map(|i| (sh(i % 23) - 11.0) * 0.125 + (sh(rank) + 1.0) * 0.375)
+                .collect();
+            d_f32.push(DeviceBuf::from_slice(&hf, &st).expect("upload f32"));
+            st.sync().expect("sync f32 upload");
+            streams.push(st);
+            h_f32_ranks.push(hf);
+        }
+        let expected_f32: Vec<f32> = (0..F32_ELEMS)
+            .map(|i| {
+                let mut acc = 0.0f32;
+                for h in &h_f32_ranks {
+                    acc += h[i];
+                }
+                acc
+            })
+            .collect();
+        for rank in 0..4usize {
+            check_cuda(
+                // SAFETY: `rank` is in `0..4`.
+                unsafe { ffi::ds_cuda_set_device(d32(rank)) },
+                "set_device",
+            )
+            .expect("set_device");
+            check_cuda(
+                // SAFETY: `d_f32` holds `F32_ELEMS` floats on `rank`, all 4 ranks launch in lockstep.
+                unsafe {
+                    ffi::ds_p2p_allreduce_f32(
+                        d32(rank),
+                        d_f32[rank].as_ptr(),
+                        d_f32[rank].as_mut_ptr(),
+                        d32(F32_ELEMS),
+                        streams[rank].raw(),
+                    )
+                },
+                "p2p_inplace_f32_b1",
+            )
+            .expect("launch p2p_inplace_f32_b1");
+        }
+        sync_all_ranks(&streams);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let mut got = vec![0.0f32; F32_ELEMS];
+            d_f32[rank].copy_to_host(&mut got, &streams[rank]).expect("d2h f32");
+            assert_eq!(
+                got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                expected_f32.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "in-place f32 B=1 mismatch rank={rank}"
+            );
+        }
     }
 
     #[test]
