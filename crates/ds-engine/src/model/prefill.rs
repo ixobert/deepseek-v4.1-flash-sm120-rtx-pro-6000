@@ -1174,8 +1174,7 @@ impl Gb300ModelRunner {
                 // Total peak footprint inside `h_a_s` = `10,240 + 14,256 = 24,496 B/tok <= 40,960 B/tok`.
                 let moe_a_mxfp8_bytes_per_tok = d_u + d_u / ds41::FP8_BLOCK_SIZE;
                 let moe_act_mxfp8_bytes_per_tok = ds41::NUM_EXPERTS_PER_TOK
-                    * (ds41::MOE_INTERMEDIATE_SIZE
-                        + ds41::MOE_INTERMEDIATE_SIZE / ds41::FP8_BLOCK_SIZE);
+                    * (self.moe_inter_local + self.moe_inter_local / ds41::FP8_BLOCK_SIZE);
                 debug_assert!(
                     moe_a_mxfp8_bytes_per_tok <= d_u * 2,
                     "micro-batch moe_a_s slice must hold a_fp8 + a_sf without overlapping moe_act_s"
@@ -2140,7 +2139,7 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 count_i32(layer.n_routed_experts),
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.moe_inter_local),
                                 ds41::SWIGLU_LIMIT,
                                 cs_raw,
                             )
@@ -3624,7 +3623,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         count_i32(layer.n_routed_experts),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.moe_inter_local),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -3722,7 +3721,7 @@ impl Gb300ModelRunner {
                                         m,
                                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.moe_inter_local),
                                         ds41::SWIGLU_LIMIT,
                                         s,
                                     )
@@ -3750,7 +3749,7 @@ impl Gb300ModelRunner {
                                         m,
                                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                         d,
-                                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                        count_i32(self.moe_inter_local),
                                         ds41::SWIGLU_LIMIT,
                                         s,
                                     )
@@ -3781,7 +3780,7 @@ impl Gb300ModelRunner {
                                 m,
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
                                 d,
-                                count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                                count_i32(self.moe_inter_local),
                                 ds41::SWIGLU_LIMIT,
                                 s,
                             )
@@ -5804,7 +5803,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         count_i32(layer.n_routed_experts),
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.moe_inter_local),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )

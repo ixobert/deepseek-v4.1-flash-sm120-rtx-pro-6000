@@ -659,7 +659,7 @@ impl Gb300ModelRunner {
                 // already wrote `a_f16` (`out_extra=3`) and `ds_dspark_router_megakernel` already
                 // grouped routes into `moe_group_ws`; pass local EP expert count for tight CTA grid!
                 unsafe {
-                    let dspark_max_exp = if use_dspark_router_mega && self.tp.world_size > 1 {
+                    let dspark_max_exp = if use_dspark_router_mega && self.tp.world_size > 1 && !self.tp_sharded_moe {
                         count_i32(ds41::DSPARK_N_ROUTED_EXPERTS / self.tp.world_size)
                     } else {
                         count_i32(ds41::DSPARK_N_ROUTED_EXPERTS)
@@ -690,7 +690,7 @@ impl Gb300ModelRunner {
                         count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
                         dspark_max_exp,
                         d,
-                        count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                        count_i32(self.moe_inter_local),
                         ds41::SWIGLU_LIMIT,
                         s,
                     )
@@ -707,7 +707,7 @@ impl Gb300ModelRunner {
             let out_extra = if is_last { 0 } else { 2 };
             if self.tp.world_size == 4 && (1..=32).contains(&b) {
                 check_cuda(
-                    // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + EP-owned DSpark partials +
+                    // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + TP-sharded / EP-owned DSpark partials +
                     // P2P AllReduce + `hc_post_ffn` + next-layer/final `RMSNorm` in 1 launch!
                     unsafe {
                         ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
@@ -724,6 +724,7 @@ impl Gb300ModelRunner {
                             self.scratch.h_norm.as_ptr().cast_mut(),
                             count_i32(b),
                             count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                            i32::from(self.tp_sharded_moe),
                             out_extra,
                             ds41::RMS_NORM_EPS,
                             s,
@@ -735,7 +736,7 @@ impl Gb300ModelRunner {
                 if self.tp.world_size > 1 {
                     if b <= 32 {
                         check_cuda(
-                            // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + EP-owned DSpark partials
+                            // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + TP-sharded / EP-owned DSpark partials
                             // into ONE BF16 P2P AllReduce (2x less PCIe traffic & 3x fewer barriers at B=5!).
                             unsafe {
                                 ffi::ds_p2p_allreduce_bf16_moe_partials(
@@ -747,6 +748,7 @@ impl Gb300ModelRunner {
                                     count_i32(b),
                                     d,
                                     count_i32(ds41::DSPARK_NUM_EXPERTS_PER_TOK),
+                                    i32::from(self.tp_sharded_moe),
                                     s,
                                 )
                             },

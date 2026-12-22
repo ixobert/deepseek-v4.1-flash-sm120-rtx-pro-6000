@@ -1301,6 +1301,7 @@ int ds_p2p_allreduce_bf16_moe_partials(
     int m,
     int hidden_dim,
     int topk,
+    int all_slots,
     ds_stream_t stream);
 
 int ds_p2p_allreduce_f32_moe_partials(
@@ -1311,6 +1312,7 @@ int ds_p2p_allreduce_f32_moe_partials(
     int m,
     int hidden_dim,
     int topk,
+    int all_slots,
     ds_stream_t stream);
 
 int ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
@@ -1342,6 +1344,7 @@ int ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
     uint16_t* out_norm,
     int n_tokens,
     int topk,
+    int all_slots,
     int out_extra,
     float eps,
     ds_stream_t stream);

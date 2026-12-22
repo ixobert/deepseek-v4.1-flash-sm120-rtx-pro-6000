@@ -365,7 +365,7 @@ pub struct Fp8Weight {
     pub k: usize,
 }
 
-// Exact 256-byte-aligned contiguous layout for ONE MXFP4 routed expert (18,800,640 bytes, 0 padding!)
+// Exact 256-byte-aligned contiguous layout for ONE full MXFP4 routed expert (18,800,640 bytes, 0 padding!)
 const EXP_W1_BYTES: usize = ds41::MOE_INTERMEDIATE_SIZE * (ds41::HIDDEN_SIZE / 2); // 5,898,240
 const EXP_W1_SC_BYTES: usize = ds41::MOE_INTERMEDIATE_SIZE * (ds41::HIDDEN_SIZE / 32); // 368,640
 const EXP_W2_BYTES: usize = ds41::HIDDEN_SIZE * (ds41::MOE_INTERMEDIATE_SIZE / 2); // 5,898,240
@@ -380,6 +380,156 @@ const EXP_W2_SC_OFF: usize = EXP_W2_OFF + EXP_W2_BYTES;
 const EXP_W3_OFF: usize = EXP_W2_SC_OFF + EXP_W2_SC_BYTES;
 const EXP_W3_SC_OFF: usize = EXP_W3_OFF + EXP_W3_BYTES;
 const EXP_STRIDE: usize = EXP_W3_SC_OFF + EXP_W3_SC_BYTES; // 18,800,640 B
+
+// Exact 256-byte-aligned contiguous layout for ONE TP=4 sharded MXFP4 expert (`inter_local = 576`, 4,700,160 B = EXP_STRIDE / 4).
+const EXP_SHARD_INTER_TP4: usize = ds41::MOE_INTERMEDIATE_SIZE / 4; // 576
+const EXP_SHARD_W1_BYTES: usize = EXP_SHARD_INTER_TP4 * (ds41::HIDDEN_SIZE / 2); // 1,474,560
+const EXP_SHARD_W1_SC_BYTES: usize = EXP_SHARD_INTER_TP4 * (ds41::HIDDEN_SIZE / 32); // 92,160
+const EXP_SHARD_W2_BYTES: usize = ds41::HIDDEN_SIZE * (EXP_SHARD_INTER_TP4 / 2); // 1,474,560
+const EXP_SHARD_W2_SC_BYTES: usize = ds41::HIDDEN_SIZE * (EXP_SHARD_INTER_TP4 / 32); // 92,160
+const EXP_SHARD_W3_BYTES: usize = EXP_SHARD_W1_BYTES;
+const EXP_SHARD_W3_SC_BYTES: usize = EXP_SHARD_W1_SC_BYTES;
+
+const EXP_SHARD_W1_OFF: usize = 0;
+const EXP_SHARD_W1_SC_OFF: usize = EXP_SHARD_W1_OFF + EXP_SHARD_W1_BYTES;
+const EXP_SHARD_W2_OFF: usize = EXP_SHARD_W1_SC_OFF + EXP_SHARD_W1_SC_BYTES;
+const EXP_SHARD_W2_SC_OFF: usize = EXP_SHARD_W2_OFF + EXP_SHARD_W2_BYTES;
+const EXP_SHARD_W3_OFF: usize = EXP_SHARD_W2_SC_OFF + EXP_SHARD_W2_SC_BYTES;
+const EXP_SHARD_W3_SC_OFF: usize = EXP_SHARD_W3_OFF + EXP_SHARD_W3_BYTES;
+const EXP_SHARD_STRIDE: usize = EXP_SHARD_W3_SC_OFF + EXP_SHARD_W3_SC_BYTES; // 4,700,160 B
+
+const _: () = {
+    assert!(EXP_SHARD_STRIDE == 4_700_160, "TP=4 expert shard stride must be 4,700,160 B");
+    assert!(EXP_SHARD_STRIDE * 4 == EXP_STRIDE, "4x TP=4 shard stride must equal full EXP_STRIDE");
+    assert!(
+        ds41::N_ROUTED_EXPERTS * EXP_SHARD_STRIDE == (ds41::N_ROUTED_EXPERTS / 4) * EXP_STRIDE,
+        "384 sharded experts must consume 0 B extra VRAM vs 96 full EP=4 experts"
+    );
+    assert!(EXP_SHARD_W1_OFF.is_multiple_of(256), "w1 shard offset must be 256B-aligned");
+    assert!(EXP_SHARD_W1_SC_OFF.is_multiple_of(256), "w1.scale shard offset must be 256B-aligned");
+    assert!(EXP_SHARD_W2_OFF.is_multiple_of(256), "w2 shard offset must be 256B-aligned");
+    assert!(EXP_SHARD_W2_SC_OFF.is_multiple_of(256), "w2.scale shard offset must be 256B-aligned");
+    assert!(EXP_SHARD_W3_OFF.is_multiple_of(256), "w3 shard offset must be 256B-aligned");
+    assert!(EXP_SHARD_W3_SC_OFF.is_multiple_of(256), "w3.scale shard offset must be 256B-aligned");
+    assert!(EXP_SHARD_STRIDE.is_multiple_of(256), "shard stride must be 256B-aligned");
+};
+
+/// Contiguous byte layout for a single routed `MXFP4` expert slot (either full `2304` or TP-sharded `inter_local`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ExpertSlotLayout {
+    w1_off: usize,
+    w1_bytes: usize,
+    w1_sc_off: usize,
+    w1_sc_bytes: usize,
+    w2_off: usize,
+    w2_bytes: usize,
+    w2_sc_off: usize,
+    w2_sc_bytes: usize,
+    w3_off: usize,
+    w3_bytes: usize,
+    w3_sc_off: usize,
+    w3_sc_bytes: usize,
+    stride: usize,
+}
+
+impl ExpertSlotLayout {
+    #[inline]
+    const fn for_inter(inter_local: usize) -> Self {
+        let w1_bytes = inter_local * (ds41::HIDDEN_SIZE / 2);
+        let w1_sc_bytes = inter_local * (ds41::HIDDEN_SIZE / 32);
+        let w2_bytes = ds41::HIDDEN_SIZE * (inter_local / 2);
+        let w2_sc_bytes = ds41::HIDDEN_SIZE * (inter_local / 32);
+        let w3_bytes = w1_bytes;
+        let w3_sc_bytes = w1_sc_bytes;
+        let w1_off = 0;
+        let w1_sc_off = w1_off + w1_bytes;
+        let w2_off = w1_sc_off + w1_sc_bytes;
+        let w2_sc_off = w2_off + w2_bytes;
+        let w3_off = w2_sc_off + w2_sc_bytes;
+        let w3_sc_off = w3_off + w3_bytes;
+        let stride = w3_sc_off + w3_sc_bytes;
+        Self {
+            w1_off,
+            w1_bytes,
+            w1_sc_off,
+            w1_sc_bytes,
+            w2_off,
+            w2_bytes,
+            w2_sc_off,
+            w2_sc_bytes,
+            w3_off,
+            w3_bytes,
+            w3_sc_off,
+            w3_sc_bytes,
+            stride,
+        }
+    }
+}
+
+/// Routed `MoE` sharding strategy resolved once per model load and shared across rank 0,
+/// follower ranks `1..world_size`, all 40 backbone layers, and `DSpark` MTP layers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MoeShardMode {
+    /// Full unsharded experts (`world_size == 1`) or EP (`e % world_size == rank`, `inter_dim = 2304`).
+    FullOrEp,
+    /// TP-sharded experts across all ranks (`384 x 576`/GPU backbone, `128 x 576`/GPU `DSpark`).
+    TpSharded,
+}
+
+impl MoeShardMode {
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_tp_sharded(self) -> bool {
+        matches!(self, Self::TpSharded)
+    }
+}
+
+/// Pure policy deciding whether multi-GPU routed `MoE` uses TP-sharded experts (`384 x 576`/GPU on
+/// TP=4, zero straggler skew, zero extra VRAM, zero extra `AllReduces`) instead of EP (`96 x 2304`/GPU).
+///
+/// Returns `false` for `world_size == 1`, indivisible `MOE_INTERMEDIATE_SIZE / world_size` (or not
+/// a multiple of 64), `DS_MOE_EP_MODE=1`, or `DS_PREFILL_MOE_TC32=1*` (TC32 prefill requires
+/// `inter_dim % 256 == 0`).
+#[inline]
+#[must_use]
+pub(crate) fn should_use_tp_sharded_moe(
+    world_size: usize,
+    ep_mode_env: Option<&str>,
+    tc32_env: Option<&str>,
+) -> bool {
+    world_size > 1
+        && ds41::MOE_INTERMEDIATE_SIZE.is_multiple_of(world_size)
+        && (ds41::MOE_INTERMEDIATE_SIZE / world_size).is_multiple_of(64)
+        && ep_mode_env != Some("1")
+        && !tc32_env.is_some_and(|v| v.starts_with('1'))
+}
+
+/// Resolve the single-source-of-truth [`MoeShardMode`] once per model load from process environment.
+#[must_use]
+pub(crate) fn resolve_moe_shard_mode(world_size: usize) -> MoeShardMode {
+    let ep_mode_env = std::env::var("DS_MOE_EP_MODE").ok();
+    let tc32_env = std::env::var("DS_PREFILL_MOE_TC32").ok();
+    let want_tp = should_use_tp_sharded_moe(
+        world_size,
+        ep_mode_env.as_deref(),
+        tc32_env.as_deref(),
+    );
+    if !want_tp
+        && world_size > 1
+        && ep_mode_env.as_deref() != Some("1")
+        && tc32_env.as_deref().is_some_and(|v| v.starts_with('1'))
+    {
+        tracing::warn!(
+            world_size,
+            "DS_PREFILL_MOE_TC32=1 disables SM120 MXFP4 prefill (TC32 requires inter_dim % 256 == 0); falling back from TP-sharded MoE (576) to EP (2304)"
+        );
+    }
+    if want_tp {
+        MoeShardMode::TpSharded
+    } else {
+        MoeShardMode::FullOrEp
+    }
+}
 
 #[derive(Debug)]
 /// The Engram tables of one source layer (layer 1 or layer 14) in Grace-CPU mmap form.
@@ -2001,13 +2151,14 @@ enum IdleWarmupTask {
     PrefillLargeStrip(usize),
 }
 
-/// Multi-GPU Tensor-Parallel + Expert-Parallel shard coordinates for `Gb300ModelRunner`.
+/// Multi-GPU Tensor-Parallel (and optional EP fallback) shard coordinates for `Gb300ModelRunner`.
 ///
 /// Under `world_size == 1`, all weights are loaded unsharded on a single GPU.
 /// Under `world_size == 4` (4× RTX PRO 6000 Blackwell `sm_120a`), attention (`wq_b`, `attn_sink`,
-/// `wo_a`, `wo_b`) and `shared_w13`/`shared_w2` are TP=4 sharded, routed MXFP4 experts are EP=4
-/// sharded (`e % 4 == rank`, 96/384 full experts per GPU = 100% VRAM-resident), and two direct
-/// PCIe P2P AllReduces per layer keep all 4 GPUs in bit-identical lockstep.
+/// `wo_a`, `wo_b`) and `shared_w13`/`shared_w2` are TP=4 sharded, routed MXFP4 experts default to
+/// TP=4 sharded (`384 × 576`/GPU backbone, `128 × 576`/GPU `DSpark` = 100% VRAM-resident, zero
+/// straggler skew; `DS_MOE_EP_MODE=1` falls back to EP=4 `96 × 2304`/GPU), and two direct `PCIe` P2P
+/// `AllReduces` per layer keep all 4 GPUs in bit-identical lockstep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TpConfig {
     /// Zero-based rank inside the TP/EP group (`0..world_size`).
@@ -2056,11 +2207,19 @@ pub enum ReadoutBufferSource {
     SmallChunk,
 }
 
-/// Real DeepSeek-V4.1-Flash-1214 runner on NVIDIA SM120 Blackwell (single-GPU or TP=4/EP=4 rank).
+/// Real DeepSeek-V4.1-Flash-1214 runner on NVIDIA SM120 Blackwell (single-GPU or TP=4 rank).
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "top-level runner holds independent runtime mode/capture/warmup flags alongside GPU weight and scratch ownership"
+)]
 #[derive(Debug)]
 pub struct Gb300ModelRunner {
     /// TP/EP shard coordinates (`world_size = 1` or `4`).
     pub tp: TpConfig,
+    /// True when routed `MoE` uses TP-sharded experts (`384 x 576`/GPU on TP=4) instead of EP (`96 x 2304`/GPU).
+    pub tp_sharded_moe: bool,
+    /// Per-GPU routed `MoE` intermediate dimension (`576` under TP=4 sharded `MoE`, `2304` under TP=1 / EP=4).
+    pub moe_inter_local: usize,
     /// Bound SM120 device handle the runner owns.
     pub device: Gb300Device,
     /// Main `HBM3e`/`UVa` compute stream (High priority; also serves as `p2p_stream` during 2-way micro-batched prefill).
@@ -2159,7 +2318,7 @@ pub struct Gb300ModelRunner {
     pub engram_gpu_stats: Arc<engram_gpu::GpuEngramStats>,
     /// True when all ranks agreed to read `engram_emb_dev` in GDDR7 instead of `engram_emb_uva`.
     pub engram_gpu_active: bool,
-    /// Persistent follower worker pool (`ranks 1..world_size`) when running multi-GPU TP=4 + EP=4.
+    /// Persistent follower worker pool (`ranks 1..world_size`) when running multi-GPU TP=4 (sharded `MoE` or EP=4 fallback).
     tp_followers: Option<tp4::TpFollowers>,
     /// Native DeepSeek-V4.1 `DSpark`-5 (3-layer MTP) speculative draft state.
     pub dspark: Option<DsparkState>,
@@ -2649,6 +2808,122 @@ fn pack_expert_into_slot(store: &SafetensorsStore, ep: &str, dst: &mut [u8]) -> 
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "packs all six MXFP4 expert weight/scale slices for a given TP rank into one contiguous slot"
+)]
+fn pack_expert_shard_slices(
+    ep: &str,
+    w1: &[u8],
+    s1: &[u8],
+    w2: &[u8],
+    s2: &[u8],
+    w3: &[u8],
+    s3: &[u8],
+    rank: usize,
+    world_size: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    ensure!(
+        world_size > 0
+            && rank < world_size
+            && ds41::MOE_INTERMEDIATE_SIZE.is_multiple_of(world_size)
+            && (ds41::MOE_INTERMEDIATE_SIZE / world_size).is_multiple_of(64),
+        "{ep}: invalid TP-sharded MoE coordinates (rank={rank}, world_size={world_size}, inter={})",
+        ds41::MOE_INTERMEDIATE_SIZE
+    );
+    let inter_local = ds41::MOE_INTERMEDIATE_SIZE / world_size;
+    let layout = ExpertSlotLayout::for_inter(inter_local);
+    ensure!(
+        dst.len() == layout.stride,
+        "{ep}: shard slot len {} != expected {}",
+        dst.len(),
+        layout.stride
+    );
+    ensure!(
+        w1.len() == EXP_W1_BYTES,
+        "{ep}.w1.weight len {} != expected {EXP_W1_BYTES}",
+        w1.len()
+    );
+    ensure!(
+        s1.len() == EXP_W1_SC_BYTES,
+        "{ep}.w1.scale len {} != expected {EXP_W1_SC_BYTES}",
+        s1.len()
+    );
+    ensure!(
+        w2.len() == EXP_W2_BYTES,
+        "{ep}.w2.weight len {} != expected {EXP_W2_BYTES}",
+        w2.len()
+    );
+    ensure!(
+        s2.len() == EXP_W2_SC_BYTES,
+        "{ep}.w2.scale len {} != expected {EXP_W2_SC_BYTES}",
+        s2.len()
+    );
+    ensure!(
+        w3.len() == EXP_W3_BYTES,
+        "{ep}.w3.weight len {} != expected {EXP_W3_BYTES}",
+        w3.len()
+    );
+    ensure!(
+        s3.len() == EXP_W3_SC_BYTES,
+        "{ep}.w3.scale len {} != expected {EXP_W3_SC_BYTES}",
+        s3.len()
+    );
+
+    // w1, w1.scale, w3, w3.scale: contiguous row shard `[rank * inter_local .. (rank + 1) * inter_local]`
+    let w1_start = rank * layout.w1_bytes;
+    let s1_start = rank * layout.w1_sc_bytes;
+    dst[layout.w1_off..layout.w1_off + layout.w1_bytes]
+        .copy_from_slice(&w1[w1_start..w1_start + layout.w1_bytes]);
+    dst[layout.w1_sc_off..layout.w1_sc_off + layout.w1_sc_bytes]
+        .copy_from_slice(&s1[s1_start..s1_start + layout.w1_sc_bytes]);
+    dst[layout.w3_off..layout.w3_off + layout.w3_bytes]
+        .copy_from_slice(&w3[w1_start..w1_start + layout.w3_bytes]);
+    dst[layout.w3_sc_off..layout.w3_sc_off + layout.w3_sc_bytes]
+        .copy_from_slice(&s3[s1_start..s1_start + layout.w3_sc_bytes]);
+
+    // w2, w2.scale: column shard across all `HIDDEN_SIZE` (5120) rows
+    let w2_full_row = ds41::MOE_INTERMEDIATE_SIZE / 2; // 1152 B
+    let w2_local_row = inter_local / 2; // 288 B for TP=4
+    let w2_col_off = rank * w2_local_row;
+    let dst_weight2 = &mut dst[layout.w2_off..layout.w2_off + layout.w2_bytes];
+    for r in 0..ds41::HIDDEN_SIZE {
+        let src_off = r * w2_full_row + w2_col_off;
+        let dst_off = r * w2_local_row;
+        dst_weight2[dst_off..dst_off + w2_local_row]
+            .copy_from_slice(&w2[src_off..src_off + w2_local_row]);
+    }
+
+    let s2_full_row = ds41::MOE_INTERMEDIATE_SIZE / 32; // 72 B
+    let s2_local_row = inter_local / 32; // 18 B for TP=4
+    let s2_col_off = rank * s2_local_row;
+    let dst_scale2 = &mut dst[layout.w2_sc_off..layout.w2_sc_off + layout.w2_sc_bytes];
+    for r in 0..ds41::HIDDEN_SIZE {
+        let src_off = r * s2_full_row + s2_col_off;
+        let dst_off = r * s2_local_row;
+        dst_scale2[dst_off..dst_off + s2_local_row]
+            .copy_from_slice(&s2[src_off..src_off + s2_local_row]);
+    }
+    Ok(())
+}
+
+fn pack_expert_shard_into_slot(
+    store: &SafetensorsStore,
+    ep: &str,
+    rank: usize,
+    world_size: usize,
+    dst: &mut [u8],
+) -> Result<()> {
+    let w1 = store.tensor_bytes(&format!("{ep}.w1.weight"))?;
+    let s1 = store.tensor_bytes(&format!("{ep}.w1.scale"))?;
+    let w2 = store.tensor_bytes(&format!("{ep}.w2.weight"))?;
+    let s2 = store.tensor_bytes(&format!("{ep}.w2.scale"))?;
+    let w3 = store.tensor_bytes(&format!("{ep}.w3.weight"))?;
+    let s3 = store.tensor_bytes(&format!("{ep}.w3.scale"))?;
+    pack_expert_shard_slices(ep, w1, s1, w2, s2, w3, s3, rank, world_size, dst)
+}
+
 fn load_stacked_fp8_w13_hbm(
     store: &SafetensorsStore,
     p1: &str,
@@ -2712,14 +2987,25 @@ fn load_layer_slabs(
     hot_hbm_experts: usize,
     seed_hits: Option<&[u64]>,
     tp: TpConfig,
+    moe_shard_mode: MoeShardMode,
     staging: &mut UvaPinnedBuf<u8>,
     stream: &CudaStream,
     on_phase: &mut dyn FnMut(&str),
 ) -> Result<(LayerWeights, usize, usize)> {
     let p = format!("layers.{layer_id}");
-    // Under multi-GPU EP (`tp.world_size > 1`), rank `r` owns all experts `e % world_size == r`
-    // 100% VRAM-resident (0 cold UVA experts!), with non-owned `expert_ptr_table` slots left null.
-    let (hbm_ids_vec, uva_ids_vec): (Vec<usize>, Vec<usize>) = if tp.world_size > 1 {
+    let tp_sharded = moe_shard_mode.is_tp_sharded();
+    let inter_local = if tp_sharded {
+        ds41::MOE_INTERMEDIATE_SIZE / tp.world_size
+    } else {
+        ds41::MOE_INTERMEDIATE_SIZE
+    };
+    let layout = ExpertSlotLayout::for_inter(inter_local);
+    // Under TP-sharded MoE (`tp.world_size > 1`, default), every rank holds ALL `0..max_experts`
+    // sharded to `inter_local = 2304 / world_size` (0 cold UVA experts, 0 B extra VRAM vs EP!).
+    // Under EP fallback (`DS_MOE_EP_MODE=1`), rank `r` owns full experts `e % world_size == r`.
+    let (hbm_ids_vec, uva_ids_vec): (Vec<usize>, Vec<usize>) = if tp_sharded {
+        ((0..max_experts).collect(), Vec::new())
+    } else if tp.world_size > 1 {
         let owned: Vec<usize> = (0..max_experts)
             .filter(|&e| e % tp.world_size == tp.rank)
             .collect();
@@ -2780,7 +3066,13 @@ fn load_layer_slabs(
     // 1. Pack hot HBM experts in sequential NVMe disk order `(shard_idx, file_offset)` across 72 Grace cores
     //    into their target `slot_idx` inside pinned staging, then ONE NVLink-C2C H2D copy!
     let hbm_expert_slab = if hbm_exp > 0 {
-        let hbm_bytes = hbm_exp * EXP_STRIDE;
+        let hbm_bytes = hbm_exp * layout.stride;
+        ensure!(
+            staging.len() >= hbm_bytes,
+            "layer {layer_id}: staging buffer len {} < required hbm_bytes {hbm_bytes} (hbm_exp={hbm_exp}, stride={})",
+            staging.len(),
+            layout.stride
+        );
         on_phase("Reading / packing hot checkpoint weights (Grace staging)");
         let mut hbm_work: Vec<(usize, usize, (usize, usize))> = hbm_ids
             .iter()
@@ -2798,14 +3090,19 @@ fn load_layer_slabs(
                 clippy::multiple_unsafe_ops_per_block,
                 reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
             )]
-            // SAFETY: the view was derived from a live `UVa`/mmap slab of exactly this length, so it covers initialised bytys the slab owns.
+            // SAFETY: `staging.len() >= hbm_exp * layout.stride` was verified above, and each
+            // parallel task writes to its own disjoint `[slot_idx * layout.stride .. +layout.stride)` range.
             let slot = unsafe {
                 std::slice::from_raw_parts_mut(
-                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * EXP_STRIDE),
-                    EXP_STRIDE,
+                    addr_ptr_mut::<u8>(stage_base).add(slot_idx * layout.stride),
+                    layout.stride,
                 )
             };
-            pack_expert_into_slot(store, &ep, slot)
+            if tp_sharded {
+                pack_expert_shard_into_slot(store, &ep, tp.rank, tp.world_size, slot)
+            } else {
+                pack_expert_into_slot(store, &ep, slot)
+            }
         })?;
         // This measures allocation/enqueue on the host, not isolated GPU copy latency:
         // the H2D transfer still overlaps cold packing, and we keep the existing sync below.
@@ -2904,20 +3201,20 @@ fn load_layer_slabs(
         let base = hbm_slab.as_ptr();
         for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
             // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let base_ptr = unsafe { base.add(slot_idx * EXP_STRIDE) };
+            let base_ptr = unsafe { base.add(slot_idx * layout.stride) };
             ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { base_ptr.add(EXP_W1_OFF) },
+                w1: unsafe { base_ptr.add(layout.w1_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1_scale: unsafe { base_ptr.add(EXP_W1_SC_OFF) },
+                w1_scale: unsafe { base_ptr.add(layout.w1_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { base_ptr.add(EXP_W2_OFF) },
+                w2: unsafe { base_ptr.add(layout.w2_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2_scale: unsafe { base_ptr.add(EXP_W2_SC_OFF) },
+                w2_scale: unsafe { base_ptr.add(layout.w2_sc_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { base_ptr.add(EXP_W3_OFF) },
+                w3: unsafe { base_ptr.add(layout.w3_off) },
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3_scale: unsafe { base_ptr.add(EXP_W3_SC_OFF) },
+                w3_scale: unsafe { base_ptr.add(layout.w3_sc_off) },
                 is_hbm: 1,
             };
         }
@@ -3117,7 +3414,13 @@ impl DsparkState {
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
-    fn load(store: &SafetensorsStore, max_batch: usize, tp: TpConfig, stream: &CudaStream) -> Result<Self> {
+    fn load(
+        store: &SafetensorsStore,
+        max_batch: usize,
+        tp: TpConfig,
+        moe_shard_mode: MoeShardMode,
+        stream: &CudaStream,
+    ) -> Result<Self> {
         let main_proj = load_fp8_hbm(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
@@ -3165,33 +3468,63 @@ impl DsparkState {
         let d_base_v0 = DeviceBuf::<u32>::alloc(max_draft_b)?;
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
+        let tp_sharded = moe_shard_mode.is_tp_sharded();
+        let inter_local = if tp_sharded {
+            ds41::MOE_INTERMEDIATE_SIZE / tp.world_size
+        } else {
+            ds41::MOE_INTERMEDIATE_SIZE
+        };
+        let layout = ExpertSlotLayout::for_inter(inter_local);
         let mut free_b = 0usize;
         let mut total_b = 0usize;
         // SAFETY: queries CUDA free/total memory on the currently bound device.
         let _ = unsafe { ffi::ds_cuda_mem_info(&raw mut free_b, &raw mut total_b) };
         let reserve_b: usize = 5_046_586_572; // 4.7 GiB
         let avail_for_exp = free_b.saturating_sub(reserve_b);
-        let max_local_exp = if tp.world_size > 1 {
-            n_exp / tp.world_size
+        let max_local_exp = if tp_sharded {
+            n_exp
+        } else if tp.world_size > 1 {
+            n_exp.div_ceil(tp.world_size)
         } else {
             n_exp
         };
-        let hbm_exp = (avail_for_exp / (ds41::NUM_MTP_LAYERS * EXP_STRIDE)).min(max_local_exp);
+        let required_multi_gpu_bytes = ds41::NUM_MTP_LAYERS * max_local_exp * layout.stride;
+        if tp.world_size > 1 && avail_for_exp < required_multi_gpu_bytes {
+            tracing::warn!(
+                rank = tp.rank,
+                world_size = tp.world_size,
+                tp_sharded_moe = tp_sharded,
+                required_gib = size_f64(required_multi_gpu_bytes) / (1024.0 * 1024.0 * 1024.0),
+                avail_gib = size_f64(avail_for_exp) / (1024.0 * 1024.0 * 1024.0),
+                free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
+                "DSpark multi-GPU expert footprint exceeds post-reserve VRAM budget; proceeding with full local HBM residency"
+            );
+        }
+        let hbm_exp = if tp.world_size > 1 {
+            max_local_exp
+        } else {
+            (avail_for_exp / (ds41::NUM_MTP_LAYERS * layout.stride)).min(max_local_exp)
+        };
         let uva_exp = if tp.world_size > 1 { 0 } else { n_exp - hbm_exp };
         info!(
             rank = tp.rank,
             world_size = tp.world_size,
+            tp_sharded_moe = tp_sharded,
+            moe_inter_local = inter_local,
             free_gib = size_f64(free_b) / (1024.0 * 1024.0 * 1024.0),
             hbm_exp,
             n_exp,
             uva_exp,
             "DSPARK_EXPERT_PLAN"
         );
-        let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(hbm_exp.max(1) * EXP_STRIDE)?;
+        let stage_slots = hbm_exp.max(1);
+        let mut hbm_staging = UvaPinnedBuf::<u8>::alloc(stage_slots * layout.stride)?;
         let mut layers = Vec::with_capacity(ds41::NUM_MTP_LAYERS);
         for m_lid in 0..ds41::NUM_MTP_LAYERS {
             let p = format!("mtp.{m_lid}");
-            let (hbm_ids_vec, uva_ids_vec): (Vec<usize>, Vec<usize>) = if tp.world_size > 1 {
+            let (hbm_ids_vec, uva_ids_vec): (Vec<usize>, Vec<usize>) = if tp_sharded {
+                ((0..n_exp).collect(), Vec::new())
+            } else if tp.world_size > 1 {
                 let owned: Vec<usize> = (0..n_exp)
                     .filter(|&e| e % tp.world_size == tp.rank)
                     .collect();
@@ -3235,14 +3568,24 @@ impl DsparkState {
             let uva_exp = uva_ids.len();
 
             let hbm_slab = if hbm_exp > 0 {
-                let hbm_bytes = hbm_exp * EXP_STRIDE;
+                let hbm_bytes = hbm_exp * layout.stride;
+                ensure!(
+                    hbm_staging.len() >= hbm_bytes,
+                    "dspark layer {m_lid}: hbm_staging len {} < required hbm_bytes {hbm_bytes} (hbm_exp={hbm_exp}, stride={})",
+                    hbm_staging.len(),
+                    layout.stride
+                );
                 hbm_staging.as_mut_slice()[..hbm_bytes]
-                    .par_chunks_exact_mut(EXP_STRIDE)
+                    .par_chunks_exact_mut(layout.stride)
                     .enumerate()
                     .try_for_each(|(slot_idx, slot)| {
                         let orig_e = hbm_ids[slot_idx];
                         let ep = format!("{p}.ffn.experts.{orig_e}");
-                        pack_expert_into_slot(store, &ep, slot)
+                        if tp_sharded {
+                            pack_expert_shard_into_slot(store, &ep, tp.rank, tp.world_size, slot)
+                        } else {
+                            pack_expert_into_slot(store, &ep, slot)
+                        }
                     })?;
                 let mut dev = DeviceBuf::<u8>::alloc(hbm_bytes)?;
                 check_cuda(
@@ -3294,20 +3637,20 @@ impl DsparkState {
                 let base = dev.as_ptr();
                 for (slot_idx, &orig_e) in hbm_ids.iter().enumerate() {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    let bp = unsafe { base.add(slot_idx * EXP_STRIDE) };
+                    let bp = unsafe { base.add(slot_idx * layout.stride) };
                     ptrs[orig_e] = ffi::DsMxfp4ExpertPtrs {
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1: unsafe { bp.add(EXP_W1_OFF) },
+                        w1: unsafe { bp.add(layout.w1_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w1_scale: unsafe { bp.add(EXP_W1_SC_OFF) },
+                        w1_scale: unsafe { bp.add(layout.w1_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2: unsafe { bp.add(EXP_W2_OFF) },
+                        w2: unsafe { bp.add(layout.w2_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w2_scale: unsafe { bp.add(EXP_W2_SC_OFF) },
+                        w2_scale: unsafe { bp.add(layout.w2_sc_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3: unsafe { bp.add(EXP_W3_OFF) },
+                        w3: unsafe { bp.add(layout.w3_off) },
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                        w3_scale: unsafe { bp.add(EXP_W3_SC_OFF) },
+                        w3_scale: unsafe { bp.add(layout.w3_sc_off) },
                         is_hbm: 1,
                     };
                 }
@@ -3494,13 +3837,23 @@ impl Gb300ModelRunner {
         let swap_stream = device.create_stream_with_priority(StreamPriority::Normal)?;
         let step_arena = PinnedArena::new(16 * 1024 * 1024)?;
 
-        let stage_slots = if tp.world_size > 1 {
+        let moe_shard_mode = resolve_moe_shard_mode(tp.world_size);
+        let tp_sharded_moe = moe_shard_mode.is_tp_sharded();
+        let moe_inter_local = if tp_sharded_moe {
+            ds41::MOE_INTERMEDIATE_SIZE / tp.world_size
+        } else {
+            ds41::MOE_INTERMEDIATE_SIZE
+        };
+        let slot_stride = ExpertSlotLayout::for_inter(moe_inter_local).stride;
+        let stage_slots = if tp_sharded_moe {
+            max_experts
+        } else if tp.world_size > 1 {
             max_experts.div_ceil(tp.world_size)
         } else {
             hot_hbm_experts.min(max_experts)
         }
         .max(1);
-        let mut staging = UvaPinnedBuf::<u8>::alloc(stage_slots * EXP_STRIDE)?;
+        let mut staging = UvaPinnedBuf::<u8>::alloc(stage_slots * slot_stride)?;
         let (l0, hbm_exp, uva_exp) = load_layer_slabs(
             store,
             0,
@@ -3508,6 +3861,7 @@ impl Gb300ModelRunner {
             hot_hbm_experts,
             None,
             tp,
+            moe_shard_mode,
             &mut staging,
             &stream,
             &mut |_| {},
@@ -3562,6 +3916,8 @@ impl Gb300ModelRunner {
 
         Ok(Self {
             tp,
+            tp_sharded_moe,
+            moe_inter_local,
             device,
             aux_stream,
             swap_stream,
@@ -3708,8 +4064,14 @@ impl Gb300ModelRunner {
             _ => 1,
         };
 
+        let moe_shard_mode = resolve_moe_shard_mode(world_size);
+
         if world_size > 1 {
-            on_phase("Initializing 4-GPU SM120 PCIe Gen5 P2P world (TP=4 + EP=4)");
+            on_phase(if moe_shard_mode.is_tp_sharded() {
+                "Initializing 4-GPU SM120 PCIe Gen5 P2P world (TP=4 Sharded MoE 384x576)"
+            } else {
+                "Initializing 4-GPU SM120 PCIe Gen5 P2P world (TP=4 + EP=4)"
+            });
             tp4::init_p2p_world(world_size)?;
             let store_arc = match owned_store {
                 Some(s) => s,
@@ -3722,6 +4084,7 @@ impl Gb300ModelRunner {
             let shared_embed = Arc::new(load_u16_uva(&store_arc, "embed.weight")?);
             let pending_followers = tp4::TpFollowers::spawn_async(
                 world_size,
+                moe_shard_mode,
                 Arc::clone(&store_arc),
                 Arc::clone(&shared_embed),
                 max_batch,
@@ -3739,6 +4102,7 @@ impl Gb300ModelRunner {
                     world_size,
                     device_id: 0,
                 },
+                moe_shard_mode,
                 false,
                 on_phase,
             )?;
@@ -3759,6 +4123,7 @@ impl Gb300ModelRunner {
             max_batch,
             active_slots,
             TpConfig::single(0),
+            moe_shard_mode,
             false,
             on_phase,
         )?;
@@ -3783,6 +4148,7 @@ impl Gb300ModelRunner {
         max_batch: usize,
         max_active_slots: usize,
         tp: TpConfig,
+        moe_shard_mode: MoeShardMode,
         engram_external_feeder: bool,
         on_phase: &mut dyn FnMut(&str),
     ) -> Result<Self> {
@@ -3872,12 +4238,21 @@ impl Gb300ModelRunner {
                 "Seeding global-optimal water-filling HBM hot-expert placement from hot-experts-v1.bin"
             );
         }
-        let stage_experts = if tp.world_size > 1 {
-            ds41::N_ROUTED_EXPERTS / tp.world_size
+        let tp_sharded_moe = moe_shard_mode.is_tp_sharded();
+        let moe_inter_local = if tp_sharded_moe {
+            ds41::MOE_INTERMEDIATE_SIZE / tp.world_size
+        } else {
+            ds41::MOE_INTERMEDIATE_SIZE
+        };
+        let slot_stride = ExpertSlotLayout::for_inter(moe_inter_local).stride;
+        let stage_experts = if tp_sharded_moe {
+            ds41::N_ROUTED_EXPERTS
+        } else if tp.world_size > 1 {
+            ds41::N_ROUTED_EXPERTS.div_ceil(tp.world_size)
         } else {
             ds41::N_ROUTED_EXPERTS
         };
-        let mut staging = UvaPinnedBuf::<u8>::alloc(stage_experts * EXP_STRIDE)?;
+        let mut staging = UvaPinnedBuf::<u8>::alloc(stage_experts * slot_stride)?;
         let mut layers = Vec::with_capacity(ds41::NUM_HIDDEN_LAYERS);
         let mut hbm_total = 0usize;
         let mut uva_total = 0usize;
@@ -3893,6 +4268,7 @@ impl Gb300ModelRunner {
                 layer_hot,
                 seed_cache.as_ref().map(|c| c[lid].as_slice()),
                 tp,
+                moe_shard_mode,
                 &mut staging,
                 &stream,
                 on_phase,
@@ -3916,8 +4292,12 @@ impl Gb300ModelRunner {
         drop(staging);
 
         let max_batch = max_batch.max(16);
-        on_phase("Loading DSpark-5 MTP draft head (3 layers + EP=4 experts)");
-        let dspark = match DsparkState::load(store, max_batch, tp, &stream) {
+        on_phase(if tp_sharded_moe {
+            "Loading DSpark-5 MTP draft head (3 layers + TP=4 sharded 128x576 experts)"
+        } else {
+            "Loading DSpark-5 MTP draft head (3 layers + EP=4 experts)"
+        });
+        let dspark = match DsparkState::load(store, max_batch, tp, moe_shard_mode, &stream) {
             Ok(ds) => {
                 info!(rank = tp.rank, "Loaded native DSpark-5 (3-layer MTP) draft engine");
                 Some(ds)
@@ -4107,6 +4487,8 @@ impl Gb300ModelRunner {
                 total_gib = size_f64(total_b) / (1024.0 * 1024.0 * 1024.0),
                 hbm_experts = hbm_total,
                 uva_experts = uva_total,
+                tp_sharded_moe,
+                moe_inter_local,
                 dspark = dspark.is_some(),
                 prefill_max_m = prefill_scratch.as_ref().map_or(16, |p| p.max_m),
                 "HBM_AFTER_LOAD"
@@ -4243,6 +4625,8 @@ impl Gb300ModelRunner {
 
         Ok(Self {
             tp,
+            tp_sharded_moe,
+            moe_inter_local,
             device,
             aux_stream,
             swap_stream,

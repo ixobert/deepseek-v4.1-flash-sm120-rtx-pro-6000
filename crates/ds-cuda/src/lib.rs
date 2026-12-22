@@ -179,7 +179,7 @@ pub mod ffi {
             n_elems: i32,
             stream: DsStream,
         ) -> i32;
-        /// Fused zero-atomic EP MoE partials + shared BF16 + PCIe P2P BF16 AllReduce.
+        /// Fused zero-atomic EP / TP-sharded `MoE` partials + shared BF16 + `PCIe` P2P BF16 `AllReduce`.
         pub fn ds_p2p_allreduce_bf16_moe_partials(
             rank: i32,
             shared_bf16: *const u16,
@@ -189,9 +189,10 @@ pub mod ffi {
             m: i32,
             hidden_dim: i32,
             topk: i32,
+            all_slots: i32,
             stream: DsStream,
         ) -> i32;
-        /// Fused zero-atomic EP MoE partials -> PCIe P2P FP32 Two-Shot AllReduce (DSpark).
+        /// Fused zero-atomic EP / TP-sharded `MoE` partials -> `PCIe` P2P FP32 Two-Shot `AllReduce`.
         pub fn ds_p2p_allreduce_f32_moe_partials(
             rank: i32,
             moe_partials_f32: *const f32,
@@ -200,6 +201,7 @@ pub mod ffi {
             m: i32,
             hidden_dim: i32,
             topk: i32,
+            all_slots: i32,
             stream: DsStream,
         ) -> i32;
         /// Fused 4-GPU `PCIe` P2P BF16 `AllReduce` + `hc_post_pre_rmsnorm_5120` (zero `sub_out` round-trip).
@@ -218,7 +220,7 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
-        /// Fused 4-GPU zero-atomic EP `MoE` partials + shared BF16 P2P `AllReduce` + `hc_post_pre_rmsnorm_5120`.
+        /// Fused 4-GPU zero-atomic EP / TP-sharded `MoE` partials + shared BF16 P2P `AllReduce` + `hc_post_pre_rmsnorm_5120`.
         pub fn ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
             rank: i32,
             shared_bf16: *const u16,
@@ -233,6 +235,7 @@ pub mod ffi {
             out_norm: *mut u16,
             n_tokens: i32,
             topk: i32,
+            all_slots: i32,
             out_extra: i32,
             eps: f32,
             stream: DsStream,
@@ -4746,6 +4749,7 @@ mod tests {
                             d32(m),
                             d32(HIDDEN),
                             d32(TOPK),
+                            0,
                             streams[rank].raw(),
                         )
                     },
@@ -5131,6 +5135,7 @@ mod tests {
                                     d32(b),
                                     d32(HIDDEN),
                                     d32(topk),
+                                    0,
                                     s,
                                 )
                             },
@@ -5265,6 +5270,7 @@ mod tests {
                                     d_out_norm[rank].as_mut_ptr(),
                                     d32(b),
                                     d32(topk),
+                                    0,
                                     out_extra,
                                     EPS,
                                     s,
@@ -5440,6 +5446,7 @@ mod tests {
                                 d32(b),
                                 d32(HIDDEN),
                                 d32(topk),
+                                0,
                                 st.raw(),
                             )
                         },
@@ -5490,6 +5497,7 @@ mod tests {
                                 d_out_norm[rank].as_mut_ptr(),
                                 d32(b),
                                 d32(topk),
+                                0,
                                 moe_extra,
                                 EPS,
                                 st.raw(),
@@ -5588,6 +5596,7 @@ mod tests {
                     act_buf.as_mut_ptr(),
                     n_tokens,
                     6,
+                    0,
                     out_extra,
                     1e-6,
                     std::ptr::null_mut(),
@@ -7843,5 +7852,1703 @@ mod tests {
 
         // 4. Invalid `prev_tok` propagation check on Rank 0 (`0xFFFF_FFFF` must yield `0xFFFF_FFFF`).
         assert_sample_top_p_save_meta_invalid_prev_tok(FULL_VOCAB);
+    }
+
+    const TP4_MOE_HIDDEN: usize = 5_120;
+    const TP4_MOE_INTER_FULL: usize = 2_304;
+    const TP4_MOE_INTER_LOCAL: usize = 576;
+    const TP4_MOE_EXPERTS: usize = 384;
+    const TP4_MOE_TOPK: usize = 6;
+    const TP4_MOE_SWIGLU_LIMIT: f32 = 7.0;
+
+    #[derive(Clone, Copy)]
+    struct MoeTestSlotLayout {
+        w1_off: usize,
+        w1_bytes: usize,
+        w1_sc_off: usize,
+        w1_sc_bytes: usize,
+        w2_off: usize,
+        w2_bytes: usize,
+        w2_sc_off: usize,
+        w2_sc_bytes: usize,
+        w3_off: usize,
+        w3_bytes: usize,
+        w3_sc_off: usize,
+        w3_sc_bytes: usize,
+        stride: usize,
+    }
+
+    impl MoeTestSlotLayout {
+        const fn for_inter(inter: usize) -> Self {
+            let w1_bytes = inter * (TP4_MOE_HIDDEN / 2);
+            let w1_sc_bytes = inter * (TP4_MOE_HIDDEN / 32);
+            let w2_bytes = TP4_MOE_HIDDEN * (inter / 2);
+            let w2_sc_bytes = TP4_MOE_HIDDEN * (inter / 32);
+            let w3_bytes = w1_bytes;
+            let w3_sc_bytes = w1_sc_bytes;
+            let w1_off = 0;
+            let w1_sc_off = w1_off + w1_bytes;
+            let w2_off = w1_sc_off + w1_sc_bytes;
+            let w2_sc_off = w2_off + w2_bytes;
+            let w3_off = w2_sc_off + w2_sc_bytes;
+            let w3_sc_off = w3_off + w3_bytes;
+            let stride = w3_sc_off + w3_sc_bytes;
+            Self {
+                w1_off,
+                w1_bytes,
+                w1_sc_off,
+                w1_sc_bytes,
+                w2_off,
+                w2_bytes,
+                w2_sc_off,
+                w2_sc_bytes,
+                w3_off,
+                w3_bytes,
+                w3_sc_off,
+                w3_sc_bytes,
+                stride,
+            }
+        }
+    }
+
+    /// Synthesize one non-trivial full MXFP4 expert with amplified scales on the `k=512..575`
+    /// tail of every rank's 576-wide shard so any tail truncation or 2-byte `k_blocks=18`
+    /// alignment bug produces a large parity error.
+    fn fill_synthetic_full_expert(uid: usize, dst: &mut [u8]) {
+        const LUT: [u8; 16] = [
+            0x12, 0x39, 0xA5, 0x4E, 0xD2, 0x6B, 0x97, 0xF3, 0x2C, 0x51, 0xB4, 0x7A, 0xE1, 0x36,
+            0x8D, 0x49,
+        ];
+        let full = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_FULL);
+        assert_eq!(dst.len(), full.stride);
+
+        let w1_row = TP4_MOE_HIDDEN / 2;
+        let s1_row = TP4_MOE_HIDDEN / 32;
+        let w2_row = TP4_MOE_INTER_FULL / 2;
+        let s2_row = TP4_MOE_INTER_FULL / 32;
+
+        // w1 & w3 weights [2304, 2560] and scales [2304, 160]
+        {
+            let w1 = &mut dst[full.w1_off..full.w1_off + full.w1_bytes];
+            for r in 0..TP4_MOE_INTER_FULL {
+                let row_sl = &mut w1[r * w1_row..(r + 1) * w1_row];
+                let base = uid * 7 + r * 3;
+                for (c, b) in row_sl.iter_mut().enumerate() {
+                    *b = LUT[(base + c) & 15];
+                }
+            }
+        }
+        {
+            let s1 = &mut dst[full.w1_sc_off..full.w1_sc_off + full.w1_sc_bytes];
+            for r in 0..TP4_MOE_INTER_FULL {
+                let is_tail = (r % TP4_MOE_INTER_LOCAL) >= 512;
+                let row_sl = &mut s1[r * s1_row..(r + 1) * s1_row];
+                for (c, b) in row_sl.iter_mut().enumerate() {
+                    let v = 119usize + ((uid + r + c) % 5) + usize::from(is_tail);
+                    *b = u8::try_from(v).expect("scale u8");
+                }
+            }
+        }
+        {
+            let w3 = &mut dst[full.w3_off..full.w3_off + full.w3_bytes];
+            for r in 0..TP4_MOE_INTER_FULL {
+                let row_sl = &mut w3[r * w1_row..(r + 1) * w1_row];
+                let base = uid * 11 + r * 5 + 3;
+                for (c, b) in row_sl.iter_mut().enumerate() {
+                    *b = LUT[(base + c) & 15];
+                }
+            }
+        }
+        {
+            let s3 = &mut dst[full.w3_sc_off..full.w3_sc_off + full.w3_sc_bytes];
+            for r in 0..TP4_MOE_INTER_FULL {
+                let is_tail = (r % TP4_MOE_INTER_LOCAL) >= 512;
+                let row_sl = &mut s3[r * s1_row..(r + 1) * s1_row];
+                for (c, b) in row_sl.iter_mut().enumerate() {
+                    let v = 119usize + ((uid * 3 + r + c) % 5) + usize::from(is_tail);
+                    *b = u8::try_from(v).expect("scale u8");
+                }
+            }
+        }
+        // w2 weights [5120, 1152] and scales [5120, 72]
+        {
+            let w2 = &mut dst[full.w2_off..full.w2_off + full.w2_bytes];
+            for r in 0..TP4_MOE_HIDDEN {
+                let row_sl = &mut w2[r * w2_row..(r + 1) * w2_row];
+                let base = uid * 13 + r * 7 + 1;
+                for (c, b) in row_sl.iter_mut().enumerate() {
+                    *b = LUT[(base + c) & 15];
+                }
+            }
+        }
+        {
+            let s2 = &mut dst[full.w2_sc_off..full.w2_sc_off + full.w2_sc_bytes];
+            for r in 0..TP4_MOE_HIDDEN {
+                let row_sl = &mut s2[r * s2_row..(r + 1) * s2_row];
+                for (c, b) in row_sl.iter_mut().enumerate() {
+                    // `c` is in 0..72; local block `c % 18` in 16..18 is the k=512..575 half-tile tail!
+                    let is_tail = (c % 18) >= 16;
+                    let v = 119usize + ((uid * 5 + r + c * 3) % 5) + if is_tail { 2 } else { 0 };
+                    *b = u8::try_from(v).expect("scale u8");
+                }
+            }
+        }
+    }
+
+    fn shard_full_expert(full_slot: &[u8], rank: usize, dst_shard: &mut [u8]) {
+        let full = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_FULL);
+        let shl = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_LOCAL);
+        assert_eq!(full_slot.len(), full.stride);
+        assert_eq!(dst_shard.len(), shl.stride);
+
+        // Row shards for w1, s1, w3, s3
+        let w1_src = &full_slot[full.w1_off..full.w1_off + full.w1_bytes];
+        let s1_src = &full_slot[full.w1_sc_off..full.w1_sc_off + full.w1_sc_bytes];
+        let w3_src = &full_slot[full.w3_off..full.w3_off + full.w3_bytes];
+        let s3_src = &full_slot[full.w3_sc_off..full.w3_sc_off + full.w3_sc_bytes];
+        let w1_off = rank * shl.w1_bytes;
+        let s1_off = rank * shl.w1_sc_bytes;
+        dst_shard[shl.w1_off..shl.w1_off + shl.w1_bytes]
+            .copy_from_slice(&w1_src[w1_off..w1_off + shl.w1_bytes]);
+        dst_shard[shl.w1_sc_off..shl.w1_sc_off + shl.w1_sc_bytes]
+            .copy_from_slice(&s1_src[s1_off..s1_off + shl.w1_sc_bytes]);
+        dst_shard[shl.w3_off..shl.w3_off + shl.w3_bytes]
+            .copy_from_slice(&w3_src[w1_off..w1_off + shl.w3_bytes]);
+        dst_shard[shl.w3_sc_off..shl.w3_sc_off + shl.w3_sc_bytes]
+            .copy_from_slice(&s3_src[s1_off..s1_off + shl.w3_sc_bytes]);
+
+        // Column shards for w2 and s2
+        let w2_src = &full_slot[full.w2_off..full.w2_off + full.w2_bytes];
+        let s2_src = &full_slot[full.w2_sc_off..full.w2_sc_off + full.w2_sc_bytes];
+        let dst_weight2 = &mut dst_shard[shl.w2_off..shl.w2_off + shl.w2_bytes];
+        for r in 0..TP4_MOE_HIDDEN {
+            dst_weight2[r * 288..(r + 1) * 288]
+                .copy_from_slice(&w2_src[r * 1152 + rank * 288..r * 1152 + (rank + 1) * 288]);
+        }
+        let dst_scale2 = &mut dst_shard[shl.w2_sc_off..shl.w2_sc_off + shl.w2_sc_bytes];
+        for r in 0..TP4_MOE_HIDDEN {
+            dst_scale2[r * 18..(r + 1) * 18]
+                .copy_from_slice(&s2_src[r * 72 + rank * 18..r * 72 + (rank + 1) * 18]);
+        }
+    }
+
+    fn build_expert_ptrs_from_slab(
+        slab_base: *const u8,
+        layout: MoeTestSlotLayout,
+        n_unique_slots: usize,
+        ep_rank_filter: Option<usize>,
+    ) -> Vec<ffi::DsMxfp4ExpertPtrs> {
+        let mut ptrs = Vec::with_capacity(TP4_MOE_EXPERTS);
+        for e in 0..TP4_MOE_EXPERTS {
+            let slot_opt = match ep_rank_filter {
+                Some(rank) => {
+                    if e % 4 == rank {
+                        Some((e / 4) % n_unique_slots)
+                    } else {
+                        None
+                    }
+                }
+                None => Some(e % n_unique_slots),
+            };
+            if let Some(slot_idx) = slot_opt {
+                // SAFETY: `slot_idx < n_unique_slots` stays strictly within the allocated slab.
+                let bp = unsafe { slab_base.add(slot_idx * layout.stride) };
+                ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                    // SAFETY: offset is within one `layout.stride` expert slot.
+                    w1: unsafe { bp.add(layout.w1_off) },
+                    // SAFETY: offset is within one `layout.stride` expert slot.
+                    w1_scale: unsafe { bp.add(layout.w1_sc_off) },
+                    // SAFETY: offset is within one `layout.stride` expert slot.
+                    w2: unsafe { bp.add(layout.w2_off) },
+                    // SAFETY: offset is within one `layout.stride` expert slot.
+                    w2_scale: unsafe { bp.add(layout.w2_sc_off) },
+                    // SAFETY: offset is within one `layout.stride` expert slot.
+                    w3: unsafe { bp.add(layout.w3_off) },
+                    // SAFETY: offset is within one `layout.stride` expert slot.
+                    w3_scale: unsafe { bp.add(layout.w3_sc_off) },
+                    is_hbm: 1,
+                });
+            } else {
+                ptrs.push(ffi::DsMxfp4ExpertPtrs {
+                    w1: std::ptr::null(),
+                    w1_scale: std::ptr::null(),
+                    w2: std::ptr::null(),
+                    w2_scale: std::ptr::null(),
+                    w3: std::ptr::null(),
+                    w3_scale: std::ptr::null(),
+                    is_hbm: 0,
+                });
+            }
+        }
+        ptrs
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum RouteSkew {
+        Balanced,
+        Skewed,
+    }
+
+    fn make_routes(m: usize, skew: RouteSkew) -> (Vec<i32>, Vec<f32>) {
+        let skewed = skew == RouteSkew::Skewed;
+        let mut indices = Vec::with_capacity(m * TP4_MOE_TOPK);
+        let mut weights = Vec::with_capacity(m * TP4_MOE_TOPK);
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (u64::try_from(m).expect("m u64") * 0xBF58_476D);
+        for tok in 0..m {
+            let mut chosen = [0usize; TP4_MOE_TOPK];
+            for sk in 0..TP4_MOE_TOPK {
+                let mut cand = if skewed {
+                    // Realistic C=1/low-batch straggler skew: rank 0 receives ~35-50% more unique
+                    // routed experts (matching observed +34% verify / +53% MTP EP=4 straggler tax).
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let raw = usize::try_from(rng % 384).expect("mod 384");
+                    if sk < 2 || (sk == 2 && tok % 2 == 0) {
+                        raw & !3usize // force rank 0 (`e % 4 == 0`)
+                    } else {
+                        raw
+                    }
+                } else {
+                    // Evenly balanced across ranks 0..4 with distinct experts per token.
+                    let rank_target = (tok * TP4_MOE_TOPK + sk) % 4;
+                    let group_base = ((tok * 11 + sk * 17 + 5) % 96) * 4;
+                    group_base + rank_target
+                };
+                while chosen[..sk].contains(&cand) {
+                    cand = (cand + 4) % TP4_MOE_EXPERTS;
+                }
+                chosen[sk] = cand;
+            }
+            let mut w_sum = 0.0f32;
+            let mut raw_w = [0.0f32; TP4_MOE_TOPK];
+            for (sk, slot) in raw_w.iter_mut().enumerate() {
+                let w = 0.4 + 0.15 * sh((tok + sk * 3) % 7);
+                *slot = w;
+                w_sum += w;
+            }
+            for (&exp_id, &rw) in chosen.iter().zip(raw_w.iter()) {
+                indices.push(d32(exp_id));
+                weights.push(rw * (2.5 / w_sum));
+            }
+        }
+        (indices, weights)
+    }
+
+    fn err_metrics_f32(a: &[f32], b: &[f32]) -> (f64, f64) {
+        assert_eq!(a.len(), b.len());
+        let mut max_abs = 0.0f64;
+        let mut diff_sq = 0.0f64;
+        let mut ref_sq = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            assert!(x.is_finite() && y.is_finite(), "non-finite value detected: {x} vs {y}");
+            let xd = f64::from(x);
+            let yd = f64::from(y);
+            let d = (xd - yd).abs();
+            if d > max_abs {
+                max_abs = d;
+            }
+            diff_sq += d * d;
+            ref_sq += yd * yd;
+        }
+        let rel_l2 = if ref_sq > 0.0 {
+            (diff_sq / ref_sq).sqrt()
+        } else {
+            diff_sq.sqrt()
+        };
+        (max_abs, rel_l2)
+    }
+
+    fn err_metrics_bf16(a: &[u16], b: &[u16]) -> (f64, f64) {
+        let fa: Vec<f32> = a.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+        let fb: Vec<f32> = b.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+        err_metrics_f32(&fa, &fb)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies TP=1 oracle, EP=4, and TP=4 sharded MoE decode & prefill parity across all batch sizes on 4 GPUs"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "parallel EP=4 (`ep`) and TP=4 (`tp`) device/host buffer arrays are intentionally named symmetrically for parity comparison"
+    )]
+    fn run_tp4_sharded_moe_parity(streams: &[CudaStream]) {
+        const N_UNIQUE: usize = 32;
+        const MAX_M_DEC: usize = 45;
+        const MAX_M_PRE: usize = 512;
+
+        let full_layout = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_FULL);
+        let shard_layout = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_LOCAL);
+
+        // Synthesize 32 unique full experts on host (~601 MB) and shard across 4 ranks (~150 MB/rank).
+        let mut h_full_slab = vec![0u8; N_UNIQUE * full_layout.stride];
+        for uid in 0..N_UNIQUE {
+            let off = uid * full_layout.stride;
+            fill_synthetic_full_expert(uid, &mut h_full_slab[off..off + full_layout.stride]);
+        }
+
+        // Upload TP=1 full oracle slab on GPU 0.
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+        let d_oracle_slab = DeviceBuf::from_slice(&h_full_slab, &streams[0]).expect("oracle slab");
+        let h_oracle_ptrs = build_expert_ptrs_from_slab(d_oracle_slab.as_ptr(), full_layout, N_UNIQUE, None);
+        let d_oracle_ptrs = DeviceBuf::from_slice(&h_oracle_ptrs, &streams[0]).expect("oracle ptrs");
+        let d_oracle_mask = DeviceBuf::from_slice(&[u64::MAX; 6], &streams[0]).expect("oracle mask");
+
+        // Upload EP=4 (`8` unique full experts/GPU = 150 MB/GPU) and TP=4 Sharded (`32` unique shards/GPU = 150 MB/GPU).
+        let mut d_ep_slabs = Vec::with_capacity(4);
+        let mut d_ep_ptrs = Vec::with_capacity(4);
+        let mut d_tp_slabs = Vec::with_capacity(4);
+        let mut d_tp_ptrs = Vec::with_capacity(4);
+        let mut d_tp_masks = Vec::with_capacity(4);
+
+        let mut h_ep_rank = vec![0u8; (N_UNIQUE / 4) * full_layout.stride];
+        let mut h_tp_rank = vec![0u8; N_UNIQUE * shard_layout.stride];
+        for (rank, st) in streams.iter().enumerate() {
+            for k in 0..(N_UNIQUE / 4) {
+                let uid = k * 4 + rank;
+                let src = &h_full_slab[uid * full_layout.stride..(uid + 1) * full_layout.stride];
+                h_ep_rank[k * full_layout.stride..(k + 1) * full_layout.stride].copy_from_slice(src);
+            }
+            for uid in 0..N_UNIQUE {
+                let src = &h_full_slab[uid * full_layout.stride..(uid + 1) * full_layout.stride];
+                let dst = &mut h_tp_rank[uid * shard_layout.stride..(uid + 1) * shard_layout.stride];
+                shard_full_expert(src, rank, dst);
+            }
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            let ep_slab = DeviceBuf::from_slice(&h_ep_rank, st).expect("ep slab");
+            let ep_ptrs = build_expert_ptrs_from_slab(ep_slab.as_ptr(), full_layout, N_UNIQUE / 4, Some(rank));
+            d_ep_ptrs.push(DeviceBuf::from_slice(&ep_ptrs, st).expect("ep ptrs"));
+            d_ep_slabs.push(ep_slab);
+
+            let tp_slab = DeviceBuf::from_slice(&h_tp_rank, st).expect("tp slab");
+            let tp_ptrs = build_expert_ptrs_from_slab(tp_slab.as_ptr(), shard_layout, N_UNIQUE, None);
+            d_tp_ptrs.push(DeviceBuf::from_slice(&tp_ptrs, st).expect("tp ptrs"));
+            d_tp_slabs.push(tp_slab);
+            d_tp_masks.push(DeviceBuf::from_slice(&[u64::MAX; 6], st).expect("tp mask"));
+            // Sync before next iteration mutates `h_ep_rank`/`h_tp_rank` or drops `ep_ptrs`/`tp_ptrs`.
+            st.sync().expect("sync parity slab upload");
+        }
+        sync_all_ranks(streams);
+        drop(h_full_slab);
+        drop(h_ep_rank);
+        drop(h_tp_rank);
+
+        // Allocate decode scratch across all 4 GPUs.
+        let mut d_a_bf16 = Vec::with_capacity(4);
+        let mut d_shared = Vec::with_capacity(4);
+        let mut d_indices = Vec::with_capacity(4);
+        let mut d_weights = Vec::with_capacity(4);
+        let mut d_act_full = Vec::with_capacity(4);
+        let mut d_act_sh = Vec::with_capacity(4);
+        let mut d_sub_f32 = Vec::with_capacity(4);
+        let mut d_part_ep = Vec::with_capacity(4);
+        let mut d_part_tp = Vec::with_capacity(4);
+        let mut d_out_ep_f32 = Vec::with_capacity(4);
+        let mut d_out_tp_f32 = Vec::with_capacity(4);
+        let mut d_out_ep_bf16 = Vec::with_capacity(4);
+        let mut d_out_tp_bf16 = Vec::with_capacity(4);
+        let mut d_group_ws = Vec::with_capacity(4);
+        let mut d_hc_in = Vec::with_capacity(4);
+        let mut d_post_mix = Vec::with_capacity(4);
+        let mut d_comb_mix = Vec::with_capacity(4);
+        let mut d_pre_mix = Vec::with_capacity(4);
+        let mut d_norm_w = Vec::with_capacity(4);
+        let mut d_hc_out_ep = Vec::with_capacity(4);
+        let mut d_hc_out_tp = Vec::with_capacity(4);
+        let mut d_norm_out_ep = Vec::with_capacity(4);
+        let mut d_norm_out_tp = Vec::with_capacity(4);
+
+        let h_a_dec: Vec<u16> = (0..MAX_M_DEC * TP4_MOE_HIDDEN)
+            .map(|i| bf16::from_f32((sh((i * 13 + 7) % 37) - 18.0) * 0.045).to_bits())
+            .collect();
+        let h_hc_in: Vec<u16> = (0..MAX_M_DEC * 4 * TP4_MOE_HIDDEN)
+            .map(|i| bf16::from_f32((sh((i * 5 + 3) % 29) - 14.0) * 0.03).to_bits())
+            .collect();
+        let h_post_mix: Vec<f32> = (0..MAX_M_DEC * 4)
+            .map(|i| 0.25 + 0.05 * sh(i % 4))
+            .collect();
+        let h_comb_mix: Vec<f32> = (0..MAX_M_DEC * 16)
+            .map(|i| if (i % 16) % 5 == 0 { 0.85 } else { 0.05 })
+            .collect();
+        let h_pre_mix: Vec<f32> = (0..MAX_M_DEC * 4)
+            .map(|i| 0.30 + 0.05 * sh(i % 4))
+            .collect();
+        let h_norm_w: Vec<u16> = (0..TP4_MOE_HIDDEN)
+            .map(|i| bf16::from_f32(0.8 + 0.02 * sh(i % 20)).to_bits())
+            .collect();
+
+        for (rank, st) in streams.iter().enumerate() {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            let h_sh: Vec<u16> = (0..MAX_M_DEC * TP4_MOE_HIDDEN)
+                .map(|i| {
+                    let v = (sh((i * 7 + rank * 3) % 31) - 15.0) * 0.015;
+                    bf16::from_f32(v).to_bits()
+                })
+                .collect();
+            d_a_bf16.push(DeviceBuf::from_slice(&h_a_dec, st).expect("a_bf16"));
+            d_shared.push(DeviceBuf::from_slice(&h_sh, st).expect("shared"));
+            // Sync before `h_sh` is dropped at the end of this loop iteration.
+            st.sync().expect("sync shared upload");
+            d_indices.push(DeviceBuf::<i32>::alloc(MAX_M_DEC * TP4_MOE_TOPK).expect("idx"));
+            d_weights.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_TOPK).expect("wts"));
+            d_act_full.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_INTER_FULL).expect("act_f"));
+            d_act_sh.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_INTER_LOCAL).expect("act_s"));
+            d_sub_f32.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("sub_f32"));
+            d_part_ep.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_HIDDEN).expect("part_ep"));
+            d_part_tp.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_HIDDEN).expect("part_tp"));
+            d_out_ep_f32.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("out_ep_f32"));
+            d_out_tp_f32.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("out_tp_f32"));
+            d_out_ep_bf16.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("out_ep_bf16"));
+            d_out_tp_bf16.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("out_tp_bf16"));
+            d_group_ws.push(DeviceBuf::<i32>::alloc(8_192).expect("group_ws"));
+            d_hc_in.push(DeviceBuf::from_slice(&h_hc_in, st).expect("hc_in"));
+            d_post_mix.push(DeviceBuf::from_slice(&h_post_mix, st).expect("post_mix"));
+            d_comb_mix.push(DeviceBuf::from_slice(&h_comb_mix, st).expect("comb_mix"));
+            d_pre_mix.push(DeviceBuf::from_slice(&h_pre_mix, st).expect("pre_mix"));
+            d_norm_w.push(DeviceBuf::from_slice(&h_norm_w, st).expect("norm_w"));
+            d_hc_out_ep.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * 4 * TP4_MOE_HIDDEN).expect("hc_ep"));
+            d_hc_out_tp.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * 4 * TP4_MOE_HIDDEN).expect("hc_tp"));
+            d_norm_out_ep.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("norm_ep"));
+            d_norm_out_tp.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("norm_tp"));
+        }
+        // Extra oracle output buffer on GPU 0
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+        let mut d_oracle_f32 = DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("oracle_f32");
+        let mut d_oracle_part =
+            DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_HIDDEN).expect("oracle_part");
+
+        // Validate that `all_slots == 0` rejects null `moe_indices`.
+        // SAFETY: intentionally passing null `moe_indices` with `all_slots=0` to check validation.
+        let bad_rc = unsafe {
+            ffi::ds_p2p_allreduce_f32_moe_partials(
+                0,
+                d_part_tp[0].as_ptr(),
+                std::ptr::null(),
+                d_out_tp_f32[0].as_mut_ptr(),
+                1,
+                d32(TP4_MOE_HIDDEN),
+                d32(TP4_MOE_TOPK),
+                0,
+                streams[0].raw(),
+            )
+        };
+        assert_ne!(bad_rc, 0, "all_slots=0 with null moe_indices must return error");
+        sync_all_ranks(streams);
+
+        // 1. DECODE NUMERICAL PARITY (`m = 1, 5, 6, 12, 16, 32, 45`)
+        for &m in &[1usize, 5, 6, 12, 16, 32, 45] {
+            let (h_idx, h_wts) = make_routes(m, RouteSkew::Skewed);
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                check_cuda(
+                    // SAFETY: copies `m * topk` prefix into live device buffer; synced before `h_idx` drops.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            d_indices[rank].as_mut_ptr().cast(),
+                            h_idx.as_ptr().cast(),
+                            h_idx.len() * std::mem::size_of::<i32>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "h2d_idx",
+                )
+                .expect("h2d idx");
+                check_cuda(
+                    // SAFETY: copies `m * topk` prefix into live device buffer; synced before `h_wts` drops.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            d_weights[rank].as_mut_ptr().cast(),
+                            h_wts.as_ptr().cast(),
+                            h_wts.len() * std::mem::size_of::<f32>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "h2d_wts",
+                )
+                .expect("h2d wts");
+            }
+            sync_all_ranks(streams);
+
+            // TP=1 Full Oracle (`384 x 2304`, GPU 0)
+            // SAFETY: device 0 is valid.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+            d_oracle_f32.zero_async(&streams[0]).expect("zero oracle");
+            check_cuda(
+                // SAFETY: all oracle buffers live on GPU 0 through sync.
+                unsafe {
+                    ffi::ds_moe_grouped_mxfp4_forward(
+                        d_a_bf16[0].as_ptr(),
+                        d_oracle_ptrs.as_ptr(),
+                        d_indices[0].as_ptr(),
+                        d_weights[0].as_ptr(),
+                        d_act_full[0].as_mut_ptr(),
+                        d_oracle_f32.as_mut_ptr(),
+                        d_oracle_part.as_mut_ptr(),
+                        d_group_ws[0].as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        d32(m),
+                        d32(TP4_MOE_TOPK),
+                        d32(TP4_MOE_EXPERTS),
+                        d32(TP4_MOE_HIDDEN),
+                        d32(TP4_MOE_INTER_FULL),
+                        TP4_MOE_SWIGLU_LIMIT,
+                        streams[0].raw(),
+                    )
+                },
+                "oracle_decode",
+            )
+            .expect("oracle decode");
+            let mut h_oracle = vec![0.0f32; m * TP4_MOE_HIDDEN];
+            d_oracle_f32
+                .copy_prefix_to_host(&mut h_oracle, &streams[0])
+                .expect("d2h oracle");
+
+            if m <= 32 {
+                // EP=4 (`96 x 2304`/GPU, direct partials + all_slots=0)
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                    check_cuda(
+                        // SAFETY: EP=4 decode direct-partials launch on rank `rank`.
+                        unsafe {
+                            ffi::ds_moe_grouped_mxfp4_forward(
+                                d_a_bf16[rank].as_ptr(),
+                                d_ep_ptrs[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_weights[rank].as_ptr(),
+                                d_act_full[rank].as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                d_part_ep[rank].as_mut_ptr(),
+                                d_group_ws[rank].as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                d32(m),
+                                d32(TP4_MOE_TOPK),
+                                d32(TP4_MOE_EXPERTS),
+                                d32(TP4_MOE_HIDDEN),
+                                d32(TP4_MOE_INTER_FULL),
+                                TP4_MOE_SWIGLU_LIMIT,
+                                streams[rank].raw(),
+                            )
+                        },
+                        "ep4_decode",
+                    )
+                    .expect("ep4 decode");
+                    check_cuda(
+                        // SAFETY: EP=4 F32 partials allreduce with `all_slots=0`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_f32_moe_partials(
+                                d32(rank),
+                                d_part_ep[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_out_ep_f32[rank].as_mut_ptr(),
+                                d32(m),
+                                d32(TP4_MOE_HIDDEN),
+                                d32(TP4_MOE_TOPK),
+                                0,
+                                streams[rank].raw(),
+                            )
+                        },
+                        "ep4_ar_f32",
+                    )
+                    .expect("ep4 ar f32");
+                    check_cuda(
+                        // SAFETY: EP=4 BF16 partials allreduce with `all_slots=0`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16_moe_partials(
+                                d32(rank),
+                                d_shared[rank].as_ptr(),
+                                d_part_ep[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_out_ep_bf16[rank].as_mut_ptr(),
+                                d32(m),
+                                d32(TP4_MOE_HIDDEN),
+                                d32(TP4_MOE_TOPK),
+                                0,
+                                streams[rank].raw(),
+                            )
+                        },
+                        "ep4_ar_bf16",
+                    )
+                    .expect("ep4 ar bf16");
+                    check_cuda(
+                        // SAFETY: EP=4 fused BF16-HC-RMSNorm allreduce with `all_slots=0`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                                d32(rank),
+                                d_shared[rank].as_ptr(),
+                                d_part_ep[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_hc_in[rank].as_ptr(),
+                                d_post_mix[rank].as_ptr(),
+                                d_comb_mix[rank].as_ptr(),
+                                d_hc_out_ep[rank].as_mut_ptr(),
+                                d_pre_mix[rank].as_ptr(),
+                                d_norm_w[rank].as_ptr(),
+                                d_norm_out_ep[rank].as_mut_ptr(),
+                                d32(m),
+                                d32(TP4_MOE_TOPK),
+                                0,
+                                0,
+                                1e-6,
+                                streams[rank].raw(),
+                            )
+                        },
+                        "ep4_ar_hc",
+                    )
+                    .expect("ep4 ar hc");
+                }
+                sync_all_ranks(streams);
+
+                // TP=4 Sharded MoE (`384 x 576`/GPU, direct partials + all_slots=1 + null `moe_indices`!)
+                let mut h_tp_f32_first = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                let mut h_tp_norm_first = vec![0u16; m * TP4_MOE_HIDDEN];
+                for rep in 0..2usize {
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        check_cuda(
+                            // SAFETY: TP=4 sharded decode direct-partials launch (`inter_dim=576`).
+                            unsafe {
+                                ffi::ds_moe_grouped_mxfp4_forward(
+                                    d_a_bf16[rank].as_ptr(),
+                                    d_tp_ptrs[rank].as_ptr(),
+                                    d_indices[rank].as_ptr(),
+                                    d_weights[rank].as_ptr(),
+                                    d_act_sh[rank].as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    d_part_tp[rank].as_mut_ptr(),
+                                    d_group_ws[rank].as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    d32(m),
+                                    d32(TP4_MOE_TOPK),
+                                    d32(TP4_MOE_EXPERTS),
+                                    d32(TP4_MOE_HIDDEN),
+                                    d32(TP4_MOE_INTER_LOCAL),
+                                    TP4_MOE_SWIGLU_LIMIT,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_decode",
+                        )
+                        .expect("tp4 decode");
+                        check_cuda(
+                            // SAFETY: TP=4 F32 partials allreduce with `all_slots=1` and null `moe_indices`.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_f32_moe_partials(
+                                    d32(rank),
+                                    d_part_tp[rank].as_ptr(),
+                                    std::ptr::null(),
+                                    d_out_tp_f32[rank].as_mut_ptr(),
+                                    d32(m),
+                                    d32(TP4_MOE_HIDDEN),
+                                    d32(TP4_MOE_TOPK),
+                                    1,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_ar_f32",
+                        )
+                        .expect("tp4 ar f32");
+                        check_cuda(
+                            // SAFETY: TP=4 BF16 partials allreduce with `all_slots=1` and null `moe_indices`.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_bf16_moe_partials(
+                                    d32(rank),
+                                    d_shared[rank].as_ptr(),
+                                    d_part_tp[rank].as_ptr(),
+                                    std::ptr::null(),
+                                    d_out_tp_bf16[rank].as_mut_ptr(),
+                                    d32(m),
+                                    d32(TP4_MOE_HIDDEN),
+                                    d32(TP4_MOE_TOPK),
+                                    1,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_ar_bf16",
+                        )
+                        .expect("tp4 ar bf16");
+                        check_cuda(
+                            // SAFETY: TP=4 fused BF16-HC-RMSNorm allreduce with `all_slots=1` and null `moe_indices`.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                                    d32(rank),
+                                    d_shared[rank].as_ptr(),
+                                    d_part_tp[rank].as_ptr(),
+                                    std::ptr::null(),
+                                    d_hc_in[rank].as_ptr(),
+                                    d_post_mix[rank].as_ptr(),
+                                    d_comb_mix[rank].as_ptr(),
+                                    d_hc_out_tp[rank].as_mut_ptr(),
+                                    d_pre_mix[rank].as_ptr(),
+                                    d_norm_w[rank].as_ptr(),
+                                    d_norm_out_tp[rank].as_mut_ptr(),
+                                    d32(m),
+                                    d32(TP4_MOE_TOPK),
+                                    1,
+                                    0,
+                                    1e-6,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_ar_hc",
+                        )
+                        .expect("tp4 ar hc");
+                    }
+                    sync_all_ranks(streams);
+
+                    // Verify cross-rank bit-exactness across all 4 GPUs!
+                    let mut r0_f32 = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                    let mut r0_norm = vec![0u16; m * TP4_MOE_HIDDEN];
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        let mut rf = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                        let mut rn = vec![0u16; m * TP4_MOE_HIDDEN];
+                        d_out_tp_f32[rank].copy_prefix_to_host(&mut rf, &streams[rank]).expect("d2h rf");
+                        d_norm_out_tp[rank].copy_prefix_to_host(&mut rn, &streams[rank]).expect("d2h rn");
+                        if rank == 0 {
+                            r0_f32 = rf;
+                            r0_norm = rn;
+                        } else {
+                            let b0: Vec<u32> = r0_f32.iter().map(|v| v.to_bits()).collect();
+                            let br: Vec<u32> = rf.iter().map(|v| v.to_bits()).collect();
+                            assert_eq!(br, b0, "TP=4 F32 partials mismatch rank {rank} vs rank 0 (m={m})");
+                            assert_eq!(rn, r0_norm, "TP=4 HC-norm mismatch rank {rank} vs rank 0 (m={m})");
+                        }
+                    }
+                    if rep == 0 {
+                        h_tp_f32_first = r0_f32;
+                        h_tp_norm_first = r0_norm;
+                    } else {
+                        let b0: Vec<u32> = h_tp_f32_first.iter().map(|v| v.to_bits()).collect();
+                        let b1: Vec<u32> = r0_f32.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(b1, b0, "TP=4 F32 non-deterministic across runs (m={m})");
+                        assert_eq!(r0_norm, h_tp_norm_first, "TP=4 HC-norm non-deterministic across runs (m={m})");
+                    }
+                }
+
+                // Compare EP=4 & TP=4 against TP=1 Oracle!
+                // SAFETY: device 0 is valid.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+                let mut h_ep_f32 = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                let mut h_ep_bf16 = vec![0u16; m * TP4_MOE_HIDDEN];
+                let mut h_tp_bf16 = vec![0u16; m * TP4_MOE_HIDDEN];
+                let mut h_ep_norm = vec![0u16; m * TP4_MOE_HIDDEN];
+                let mut h_ep_hc = vec![0u16; m * 4 * TP4_MOE_HIDDEN];
+                let mut h_tp_hc = vec![0u16; m * 4 * TP4_MOE_HIDDEN];
+                d_out_ep_f32[0].copy_prefix_to_host(&mut h_ep_f32, &streams[0]).expect("d2h ep_f32");
+                d_out_ep_bf16[0].copy_prefix_to_host(&mut h_ep_bf16, &streams[0]).expect("d2h ep_bf16");
+                d_out_tp_bf16[0].copy_prefix_to_host(&mut h_tp_bf16, &streams[0]).expect("d2h tp_bf16");
+                d_norm_out_ep[0].copy_prefix_to_host(&mut h_ep_norm, &streams[0]).expect("d2h ep_norm");
+                d_hc_out_ep[0].copy_prefix_to_host(&mut h_ep_hc, &streams[0]).expect("d2h ep_hc");
+                d_hc_out_tp[0].copy_prefix_to_host(&mut h_tp_hc, &streams[0]).expect("d2h tp_hc");
+
+                let (ep_max, ep_rel) = err_metrics_f32(&h_ep_f32, &h_oracle);
+                let (tp_max, tp_rel) = err_metrics_f32(&h_tp_f32_first, &h_oracle);
+                let (bf16_max, bf16_rel) = err_metrics_bf16(&h_tp_bf16, &h_ep_bf16);
+                let (hc_max, hc_rel) = err_metrics_bf16(&h_tp_hc, &h_ep_hc);
+                let (norm_max, norm_rel) = err_metrics_bf16(&h_tp_norm_first, &h_ep_norm);
+                eprintln!(
+                    "TP4_MOE_DECODE_PARITY m={m:2}: EP4_f32(max={ep_max:.3e} rel={ep_rel:.3e}) | TP4_f32(max={tp_max:.3e} rel={tp_rel:.3e}) | BF16(max={bf16_max:.3e} rel={bf16_rel:.3e}) | HC(max={hc_max:.3e} rel={hc_rel:.3e}) | NORM(max={norm_max:.3e} rel={norm_rel:.3e})"
+                );
+                assert!(ep_rel < 1e-4, "EP=4 decode rel_l2 too high at m={m}: {ep_rel}");
+                assert!(tp_rel < 5e-4, "TP=4 sharded decode rel_l2 too high at m={m}: {tp_rel}");
+                assert!(bf16_rel < 1e-2, "TP=4 sharded BF16 partials rel_l2 too high at m={m}: {bf16_rel}");
+                assert!(hc_rel < 1e-2, "TP=4 sharded HC rel_l2 too high at m={m}: {hc_rel}");
+                assert!(norm_rel < 1e-2, "TP=4 sharded HC-norm rel_l2 too high at m={m}: {norm_rel}");
+            } else {
+                // `m = 45` (`33..64` small-chunk `bf_stream` path with atomic accumulation + `ds_p2p_allreduce_f32`).
+                // Also compute an exact `bf_stream` FP32 oracle by splitting `45 = 32 + 13` on GPU 0
+                // (since `m = 45, inter = 2304` uses `async_tc` with a BF16 `w13_buf` intermediate, ~0.85% BF16 noise).
+                let mut h_bf_oracle = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                // SAFETY: device 0 is valid.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+                for &(row_off, chunk_m) in &[(0usize, 32usize), (32usize, m - 32)] {
+                    d_oracle_f32.zero_async(&streams[0]).expect("zero bf chunk");
+                    // SAFETY: pointer offsets stay inside `[0..m)` rows of live GPU-0 buffers.
+                    let a_ptr = unsafe { d_a_bf16[0].as_ptr().add(row_off * TP4_MOE_HIDDEN) };
+                    // SAFETY: pointer offsets stay inside `[0..m*topk)` of live GPU-0 buffers.
+                    let idx_ptr = unsafe { d_indices[0].as_ptr().add(row_off * TP4_MOE_TOPK) };
+                    // SAFETY: pointer offsets stay inside `[0..m*topk)` of live GPU-0 buffers.
+                    let wts_ptr = unsafe { d_weights[0].as_ptr().add(row_off * TP4_MOE_TOPK) };
+                    check_cuda(
+                        // SAFETY: chunked `bf_stream` (`chunk_m <= 32`) oracle on GPU 0.
+                        unsafe {
+                            ffi::ds_moe_grouped_mxfp4_forward(
+                                a_ptr,
+                                d_oracle_ptrs.as_ptr(),
+                                idx_ptr,
+                                wts_ptr,
+                                d_act_full[0].as_mut_ptr(),
+                                d_oracle_f32.as_mut_ptr(),
+                                d_oracle_part.as_mut_ptr(),
+                                d_group_ws[0].as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                d32(chunk_m),
+                                d32(TP4_MOE_TOPK),
+                                d32(TP4_MOE_EXPERTS),
+                                d32(TP4_MOE_HIDDEN),
+                                d32(TP4_MOE_INTER_FULL),
+                                TP4_MOE_SWIGLU_LIMIT,
+                                streams[0].raw(),
+                            )
+                        },
+                        "oracle_bf_chunk",
+                    )
+                    .expect("oracle bf chunk");
+                    d_oracle_f32
+                        .copy_prefix_to_host(
+                            &mut h_bf_oracle[row_off * TP4_MOE_HIDDEN..(row_off + chunk_m) * TP4_MOE_HIDDEN],
+                            &streams[0],
+                        )
+                        .expect("d2h bf chunk");
+                }
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                    check_cuda(
+                        // SAFETY: `m = 45` TP=4 sharded small-chunk `bf_stream` forward.
+                        unsafe {
+                            ffi::ds_moe_grouped_mxfp4_forward(
+                                d_a_bf16[rank].as_ptr(),
+                                d_tp_ptrs[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_weights[rank].as_ptr(),
+                                d_act_sh[rank].as_mut_ptr(),
+                                d_sub_f32[rank].as_mut_ptr(),
+                                d_part_tp[rank].as_mut_ptr(),
+                                d_group_ws[rank].as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                d32(m),
+                                d32(TP4_MOE_TOPK),
+                                d32(TP4_MOE_EXPERTS),
+                                d32(TP4_MOE_HIDDEN),
+                                d32(TP4_MOE_INTER_LOCAL),
+                                TP4_MOE_SWIGLU_LIMIT,
+                                streams[rank].raw(),
+                            )
+                        },
+                        "tp4_decode_m45",
+                    )
+                    .expect("tp4 decode m45");
+                    check_cuda(
+                        // SAFETY: P2P FP32 allreduce of `m * hidden` local partial sums.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_f32(
+                                d32(rank),
+                                d_sub_f32[rank].as_ptr(),
+                                d_out_tp_f32[rank].as_mut_ptr(),
+                                d32(m * TP4_MOE_HIDDEN),
+                                streams[rank].raw(),
+                            )
+                        },
+                        "tp4_ar_m45",
+                    )
+                    .expect("tp4 ar m45");
+                }
+                sync_all_ranks(streams);
+                // SAFETY: device 0 is valid.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+                let mut h_tp45 = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                d_out_tp_f32[0].copy_prefix_to_host(&mut h_tp45, &streams[0]).expect("d2h tp45");
+                let (bf_max, bf_rel) = err_metrics_f32(&h_tp45, &h_bf_oracle);
+                let (tc_max, tc_rel) = err_metrics_f32(&h_tp45, &h_oracle);
+                let mut worst_rows = Vec::new();
+                for row in 0..m {
+                    let sl_a = &h_tp45[row * TP4_MOE_HIDDEN..(row + 1) * TP4_MOE_HIDDEN];
+                    let sl_b = &h_bf_oracle[row * TP4_MOE_HIDDEN..(row + 1) * TP4_MOE_HIDDEN];
+                    let (rmax, rrel) = err_metrics_f32(sl_a, sl_b);
+                    if rrel > 1e-4 {
+                        worst_rows.push((row, rmax, rrel));
+                    }
+                }
+                // Also run TP=4 chunked `32 + 13` so each expert has the EXACT same `m_cnt` as `h_bf_oracle`.
+                let mut h_tp45_chunked = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                for &(row_off, chunk_m) in &[(0usize, 32usize), (32usize, m - 32)] {
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        // SAFETY: pointer offsets stay inside `[0..m)` rows of live GPU buffers.
+                        let a_ptr = unsafe { d_a_bf16[rank].as_ptr().add(row_off * TP4_MOE_HIDDEN) };
+                        // SAFETY: pointer offsets stay inside `[0..m*topk)` of live GPU buffers.
+                        let idx_ptr = unsafe { d_indices[rank].as_ptr().add(row_off * TP4_MOE_TOPK) };
+                        // SAFETY: pointer offsets stay inside `[0..m*topk)` of live GPU buffers.
+                        let wts_ptr = unsafe { d_weights[rank].as_ptr().add(row_off * TP4_MOE_TOPK) };
+                        check_cuda(
+                            // SAFETY: chunked TP=4 `bf_stream` forward matching `h_bf_oracle` chunking.
+                            unsafe {
+                                ffi::ds_moe_grouped_mxfp4_forward(
+                                    a_ptr,
+                                    d_tp_ptrs[rank].as_ptr(),
+                                    idx_ptr,
+                                    wts_ptr,
+                                    d_act_sh[rank].as_mut_ptr(),
+                                    d_sub_f32[rank].as_mut_ptr(),
+                                    d_part_tp[rank].as_mut_ptr(),
+                                    d_group_ws[rank].as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    d32(chunk_m),
+                                    d32(TP4_MOE_TOPK),
+                                    d32(TP4_MOE_EXPERTS),
+                                    d32(TP4_MOE_HIDDEN),
+                                    d32(TP4_MOE_INTER_LOCAL),
+                                    TP4_MOE_SWIGLU_LIMIT,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_decode_chunk",
+                        )
+                        .expect("tp4 decode chunk");
+                        check_cuda(
+                            // SAFETY: P2P FP32 allreduce of `chunk_m * hidden` local partial sums.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_f32(
+                                    d32(rank),
+                                    d_sub_f32[rank].as_ptr(),
+                                    d_out_tp_f32[rank].as_mut_ptr(),
+                                    d32(chunk_m * TP4_MOE_HIDDEN),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_ar_chunk",
+                        )
+                        .expect("tp4 ar chunk");
+                    }
+                    sync_all_ranks(streams);
+                    // SAFETY: device 0 is valid.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+                    d_out_tp_f32[0]
+                        .copy_prefix_to_host(
+                            &mut h_tp45_chunked
+                                [row_off * TP4_MOE_HIDDEN..(row_off + chunk_m) * TP4_MOE_HIDDEN],
+                            &streams[0],
+                        )
+                        .expect("d2h tp45 chunk");
+                }
+                let (chk_max, chk_rel) = err_metrics_f32(&h_tp45_chunked, &h_bf_oracle);
+                let (self_max, self_rel) = err_metrics_f32(&h_tp45, &h_tp45_chunked);
+                eprintln!(
+                    "TP4_MOE_DECODE_PARITY m={m:2}: tp45_vs_bf_oracle(max={bf_max:.3e} rel={bf_rel:.3e}, bad_rows={}/{m}, sample={:?}) | tp_chk_vs_bf_oracle(max={chk_max:.3e} rel={chk_rel:.3e}) | tp45_vs_tp_chk(max={self_max:.3e} rel={self_rel:.3e}) | vs_async_tc(max={tc_max:.3e} rel={tc_rel:.3e})",
+                    worst_rows.len(),
+                    &worst_rows[..worst_rows.len().min(5)]
+                );
+                assert!(chk_rel < 1e-4, "TP=4 chunked m=45 vs bf_stream oracle rel_l2 too high: {chk_rel}");
+                assert!(bf_rel < 1e-2, "TP=4 small-chunk m=45 vs bf_stream oracle rel_l2 too high: {bf_rel}");
+                assert!(tc_rel < 2e-2, "TP=4 small-chunk m=45 vs async_tc rel_l2 too high: {tc_rel}");
+            }
+        }
+
+        // 2. PREFILL NUMERICAL PARITY (`m = 64, 512`)
+        let h_a_pre: Vec<u16> = (0..MAX_M_PRE * TP4_MOE_HIDDEN)
+            .map(|i| bf16::from_f32((sh((i * 17 + 11) % 41) - 20.0) * 0.04).to_bits())
+            .collect();
+        let mut d_pre_a = Vec::with_capacity(4);
+        let mut d_pre_af16 = Vec::with_capacity(4);
+        let mut d_pre_act = Vec::with_capacity(4);
+        let mut d_pre_sub = Vec::with_capacity(4);
+        let mut d_pre_out = Vec::with_capacity(4);
+        let mut d_pre_gws = Vec::with_capacity(4);
+        let mut d_pre_idx = Vec::with_capacity(4);
+        let mut d_pre_wts = Vec::with_capacity(4);
+        let mut d_pre_cold = Vec::with_capacity(4);
+        for (rank, st) in streams.iter().enumerate() {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            d_pre_a.push(DeviceBuf::from_slice(&h_a_pre, st).expect("pre_a"));
+            d_pre_af16.push(DeviceBuf::<u16>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("pre_af16"));
+            d_pre_act.push(DeviceBuf::<u16>::alloc(MAX_M_PRE * TP4_MOE_TOPK * TP4_MOE_INTER_FULL).expect("pre_act"));
+            d_pre_sub.push(DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("pre_sub"));
+            d_pre_out.push(DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("pre_out"));
+            d_pre_gws.push(DeviceBuf::<i32>::alloc(65_536).expect("pre_gws"));
+            d_pre_idx.push(DeviceBuf::<i32>::alloc(MAX_M_PRE * TP4_MOE_TOPK).expect("pre_idx"));
+            d_pre_wts.push(DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_TOPK).expect("pre_wts"));
+            d_pre_cold.push(UvaPinnedBuf::<i32>::alloc(1 + 3 * TP4_MOE_EXPERTS).expect("pre_cold"));
+        }
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+        let mut d_pre_oracle = DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("pre_oracle");
+        sync_all_ranks(streams);
+
+        for &m in &[64usize, 512] {
+            let (h_idx, h_wts) = make_routes(m, RouteSkew::Skewed);
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                check_cuda(
+                    // SAFETY: copies `m * topk` routes into live device buffer; synced before `h_idx` drops.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            d_pre_idx[rank].as_mut_ptr().cast(),
+                            h_idx.as_ptr().cast(),
+                            h_idx.len() * std::mem::size_of::<i32>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "pre_h2d_idx",
+                )
+                .expect("pre h2d idx");
+                check_cuda(
+                    // SAFETY: copies `m * topk` weights into live device buffer; synced before `h_wts` drops.
+                    unsafe {
+                        ffi::ds_cuda_memcpy_h2d(
+                            d_pre_wts[rank].as_mut_ptr().cast(),
+                            h_wts.as_ptr().cast(),
+                            h_wts.len() * std::mem::size_of::<f32>(),
+                            streams[rank].raw(),
+                        )
+                    },
+                    "pre_h2d_wts",
+                )
+                .expect("pre h2d wts");
+            }
+            sync_all_ranks(streams);
+
+            // TP=1 Full Prefill Oracle (`384 x 2304`, GPU 0)
+            // SAFETY: device 0 is valid.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_dev0").expect("set dev0");
+            check_cuda(
+                // SAFETY: all oracle prefill buffers live on GPU 0 through sync.
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                        d_pre_a[0].as_ptr(),
+                        d_oracle_ptrs.as_ptr(),
+                        d_oracle_mask.as_ptr(),
+                        d_pre_idx[0].as_ptr(),
+                        d_pre_wts[0].as_ptr(),
+                        d_pre_af16[0].as_mut_ptr(),
+                        d_pre_act[0].as_mut_ptr(),
+                        d_pre_oracle.as_mut_ptr(),
+                        d_pre_gws[0].as_mut_ptr(),
+                        d_pre_cold[0].as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        1,
+                        d32(m),
+                        d32(TP4_MOE_TOPK),
+                        d32(TP4_MOE_EXPERTS),
+                        d32(TP4_MOE_HIDDEN),
+                        d32(TP4_MOE_INTER_FULL),
+                        TP4_MOE_SWIGLU_LIMIT,
+                        streams[0].raw(),
+                    )
+                },
+                "oracle_prefill",
+            )
+            .expect("oracle prefill");
+            let mut h_pre_oracle = vec![0.0f32; m * TP4_MOE_HIDDEN];
+            d_pre_oracle
+                .copy_prefix_to_host(&mut h_pre_oracle, &streams[0])
+                .expect("d2h pre oracle");
+
+            // Test BOTH `ds_moe_prefill_mxfp4_prepare_and_hbm` (path 0) and `ds_moe_prefill_mxfp4_forward` (path 1)
+            for (path_idx, path_name) in ["prepare_and_hbm", "forward"].iter().enumerate() {
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                    if path_idx == 0 {
+                        check_cuda(
+                            // SAFETY: TP=4 sharded prefill `prepare_and_hbm` (`inter_dim=576`).
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                                    d_pre_a[rank].as_ptr(),
+                                    d_tp_ptrs[rank].as_ptr(),
+                                    d_tp_masks[rank].as_ptr(),
+                                    d_pre_idx[rank].as_ptr(),
+                                    d_pre_wts[rank].as_ptr(),
+                                    d_pre_af16[rank].as_mut_ptr(),
+                                    d_pre_act[rank].as_mut_ptr(),
+                                    d_pre_sub[rank].as_mut_ptr(),
+                                    d_pre_gws[rank].as_mut_ptr(),
+                                    d_pre_cold[rank].as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    std::ptr::null_mut(),
+                                    1,
+                                    d32(m),
+                                    d32(TP4_MOE_TOPK),
+                                    d32(TP4_MOE_EXPERTS),
+                                    d32(TP4_MOE_HIDDEN),
+                                    d32(TP4_MOE_INTER_LOCAL),
+                                    TP4_MOE_SWIGLU_LIMIT,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_prefill_hbm",
+                        )
+                        .expect("tp4 prefill hbm");
+                    } else {
+                        check_cuda(
+                            // SAFETY: TP=4 sharded prefill `forward` (`inter_dim=576`).
+                            unsafe {
+                                ffi::ds_moe_prefill_mxfp4_forward(
+                                    d_pre_a[rank].as_ptr(),
+                                    d_tp_ptrs[rank].as_ptr(),
+                                    d_tp_masks[rank].as_ptr(),
+                                    d_pre_idx[rank].as_ptr(),
+                                    d_pre_wts[rank].as_ptr(),
+                                    d_pre_af16[rank].as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    d_pre_act[rank].as_mut_ptr(),
+                                    d_pre_sub[rank].as_mut_ptr(),
+                                    d_pre_gws[rank].as_mut_ptr(),
+                                    d32(m),
+                                    d32(TP4_MOE_TOPK),
+                                    d32(TP4_MOE_EXPERTS),
+                                    d32(TP4_MOE_HIDDEN),
+                                    d32(TP4_MOE_INTER_LOCAL),
+                                    TP4_MOE_SWIGLU_LIMIT,
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "tp4_prefill_fwd",
+                        )
+                        .expect("tp4 prefill fwd");
+                    }
+                    check_cuda(
+                        // SAFETY: P2P FP32 allreduce of `[m, 5120]` local partial sums.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_f32(
+                                d32(rank),
+                                d_pre_sub[rank].as_ptr(),
+                                d_pre_out[rank].as_mut_ptr(),
+                                d32(m * TP4_MOE_HIDDEN),
+                                streams[rank].raw(),
+                            )
+                        },
+                        "tp4_prefill_ar",
+                    )
+                    .expect("tp4 prefill ar");
+                }
+                sync_all_ranks(streams);
+
+                let mut r0 = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                    let mut rr = vec![0.0f32; m * TP4_MOE_HIDDEN];
+                    d_pre_out[rank].copy_prefix_to_host(&mut rr, &streams[rank]).expect("d2h pre_out");
+                    if rank == 0 {
+                        r0 = rr;
+                    } else {
+                        let b0: Vec<u32> = r0.iter().map(|v| v.to_bits()).collect();
+                        let br: Vec<u32> = rr.iter().map(|v| v.to_bits()).collect();
+                        assert_eq!(br, b0, "TP=4 prefill {path_name} rank {rank} vs rank 0 mismatch (m={m})");
+                    }
+                }
+                let (pre_max, pre_rel) = err_metrics_f32(&r0, &h_pre_oracle);
+                eprintln!(
+                    "TP4_MOE_PREFILL_PARITY m={m:3} ({path_name}): max_abs={pre_max:.3e} rel_l2={pre_rel:.3e}"
+                );
+                assert!(
+                    pre_rel < 5e-4,
+                    "TP=4 sharded prefill {path_name} rel_l2 too high at m={m}: {pre_rel}"
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "benchmarks EP=4 (balanced & skewed) vs TP=4 sharded MoE across decode and prefill shapes inside 4-GPU CUDA Graphs"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "parallel EP=4 balanced/skewed and TP=4 timing/buffer bindings are intentionally named symmetrically"
+    )]
+    fn run_tp4_sharded_moe_bench(streams: &[CudaStream]) {
+        // 128 distinct slots => 601.6 MB/GPU for BOTH EP=4 (32 full slots/GPU) and TP=4 (128 shard slots/GPU),
+        // >4.7x larger than 128 MB L2 so both modes stream realistically from GDDR7 while keeping peak VRAM ~1.0 GiB/GPU!
+        const N_SLOTS_EP: usize = 32;
+        const N_SLOTS_TP: usize = 128;
+        const MAX_M_DEC: usize = 32;
+        const MAX_M_PRE: usize = 4_096;
+
+        let full_layout = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_FULL);
+        let shard_layout = MoeTestSlotLayout::for_inter(TP4_MOE_INTER_LOCAL);
+
+        let mut one_full = vec![0u8; full_layout.stride];
+        fill_synthetic_full_expert(0, &mut one_full);
+        let mut one_shard = vec![0u8; shard_layout.stride];
+        shard_full_expert(&one_full, 0, &mut one_shard);
+
+        // Allocate shared decode & prefill scratch across GPUs 0..3 (~340 MB/GPU).
+        let mut d_a_bf16 = Vec::with_capacity(4);
+        let mut d_shared = Vec::with_capacity(4);
+        let mut d_idx = Vec::with_capacity(4);
+        let mut d_wts = Vec::with_capacity(4);
+        let mut d_act_dec = Vec::with_capacity(4);
+        let mut d_part = Vec::with_capacity(4);
+        let mut d_gws_dec = Vec::with_capacity(4);
+        let mut d_hc_in = Vec::with_capacity(4);
+        let mut d_post_mix = Vec::with_capacity(4);
+        let mut d_comb_mix = Vec::with_capacity(4);
+        let mut d_pre_mix = Vec::with_capacity(4);
+        let mut d_norm_w = Vec::with_capacity(4);
+        let mut d_hc_out = Vec::with_capacity(4);
+        let mut d_norm_out = Vec::with_capacity(4);
+
+        let mut d_pre_a = Vec::with_capacity(4);
+        let mut d_pre_af16 = Vec::with_capacity(4);
+        let mut d_pre_act = Vec::with_capacity(4);
+        let mut d_pre_sub = Vec::with_capacity(4);
+        let mut d_pre_out = Vec::with_capacity(4);
+        let mut d_pre_gws = Vec::with_capacity(4);
+        let mut d_pre_idx = Vec::with_capacity(4);
+        let mut d_pre_wts = Vec::with_capacity(4);
+        let mut d_pre_cold = Vec::with_capacity(4);
+        let mut d_hbm_mask = Vec::with_capacity(4);
+
+        for (rank, st) in streams.iter().enumerate() {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            let mut a_b = DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("b_a");
+            a_b.zero_async(st).expect("z");
+            let mut sh_b = DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("b_sh");
+            sh_b.zero_async(st).expect("z");
+            let mut hc_b = DeviceBuf::<u16>::alloc(MAX_M_DEC * 4 * TP4_MOE_HIDDEN).expect("b_hc");
+            hc_b.zero_async(st).expect("z");
+            let mut pm_b = DeviceBuf::<f32>::alloc(MAX_M_DEC * 4).expect("b_pm");
+            pm_b.zero_async(st).expect("z");
+            let mut cm_b = DeviceBuf::<f32>::alloc(MAX_M_DEC * 16).expect("b_cm");
+            cm_b.zero_async(st).expect("z");
+            let mut pr_b = DeviceBuf::<f32>::alloc(MAX_M_DEC * 4).expect("b_pr");
+            pr_b.zero_async(st).expect("z");
+            let mut nw_b = DeviceBuf::<u16>::alloc(TP4_MOE_HIDDEN).expect("b_nw");
+            nw_b.zero_async(st).expect("z");
+            d_a_bf16.push(a_b);
+            d_shared.push(sh_b);
+            d_idx.push(DeviceBuf::<i32>::alloc(MAX_M_DEC * TP4_MOE_TOPK).expect("b_idx"));
+            d_wts.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_TOPK).expect("b_wts"));
+            d_act_dec.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_INTER_FULL).expect("b_act"));
+            d_part.push(DeviceBuf::<f32>::alloc(MAX_M_DEC * TP4_MOE_TOPK * TP4_MOE_HIDDEN).expect("b_part"));
+            d_gws_dec.push(DeviceBuf::<i32>::alloc(8_192).expect("b_gws"));
+            d_hc_in.push(hc_b);
+            d_post_mix.push(pm_b);
+            d_comb_mix.push(cm_b);
+            d_pre_mix.push(pr_b);
+            d_norm_w.push(nw_b);
+            d_hc_out.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * 4 * TP4_MOE_HIDDEN).expect("b_hco"));
+            d_norm_out.push(DeviceBuf::<u16>::alloc(MAX_M_DEC * TP4_MOE_HIDDEN).expect("b_no"));
+
+            let mut pa = DeviceBuf::<u16>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("bp_a");
+            pa.zero_async(st).expect("z");
+            d_pre_a.push(pa);
+            d_pre_af16.push(DeviceBuf::<u16>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("bp_af16"));
+            d_pre_act.push(DeviceBuf::<u16>::alloc(MAX_M_PRE * TP4_MOE_TOPK * TP4_MOE_INTER_FULL).expect("bp_act"));
+            d_pre_sub.push(DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("bp_sub"));
+            d_pre_out.push(DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_HIDDEN).expect("bp_out"));
+            d_pre_gws.push(DeviceBuf::<i32>::alloc(65_536).expect("bp_gws"));
+            d_pre_idx.push(DeviceBuf::<i32>::alloc(MAX_M_PRE * TP4_MOE_TOPK).expect("bp_idx"));
+            d_pre_wts.push(DeviceBuf::<f32>::alloc(MAX_M_PRE * TP4_MOE_TOPK).expect("bp_wts"));
+            d_pre_cold.push(UvaPinnedBuf::<i32>::alloc(1 + 3 * TP4_MOE_EXPERTS).expect("bp_cold"));
+            d_hbm_mask.push(DeviceBuf::from_slice(&[u64::MAX; 6], st).expect("bp_mask"));
+        }
+        sync_all_ranks(streams);
+
+        let dec_ms = [1usize, 5, 6, 12, 16, 32];
+        let pre_ms = [512usize, 4_096];
+
+        // Measure one mode at a time so weight slab VRAM never doubles (~602 MB/GPU peak slab).
+        let mut ep_bal_dec = vec![(0.0f64, 0.0f64); dec_ms.len()];
+        let mut ep_skw_dec = vec![(0.0f64, 0.0f64); dec_ms.len()];
+        let mut tp_bal_dec = vec![(0.0f64, 0.0f64); dec_ms.len()];
+        let mut tp_skw_dec = vec![(0.0f64, 0.0f64); dec_ms.len()];
+        let mut ep_bal_pre = vec![(0.0f64, 0.0f64); pre_ms.len()];
+        let mut ep_skw_pre = vec![(0.0f64, 0.0f64); pre_ms.len()];
+        let mut tp_bal_pre = vec![(0.0f64, 0.0f64); pre_ms.len()];
+        let mut tp_skw_pre = vec![(0.0f64, 0.0f64); pre_ms.len()];
+
+        for mode in 0..2usize {
+            let is_tp = mode == 1;
+            let inter = if is_tp { TP4_MOE_INTER_LOCAL } else { TP4_MOE_INTER_FULL };
+            let all_slots = i32::from(is_tp);
+            let layout = MoeTestSlotLayout::for_inter(inter);
+            let n_slots = if is_tp { N_SLOTS_TP } else { N_SLOTS_EP };
+            let proto = if is_tp { &one_shard } else { &one_full };
+
+            let mut d_slabs = Vec::with_capacity(4);
+            let mut d_ptrs = Vec::with_capacity(4);
+            for (rank, st) in streams.iter().enumerate() {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                let mut slab = DeviceBuf::<u8>::alloc(n_slots * layout.stride).expect("bench slab");
+                for s in 0..n_slots {
+                    // SAFETY: `s * layout.stride + layout.stride <= slab.len()`.
+                    let dst = unsafe { slab.as_mut_ptr().add(s * layout.stride) };
+                    check_cuda(
+                        // SAFETY: copies one expert slot into disjoint slab slice; synced below.
+                        unsafe {
+                            ffi::ds_cuda_memcpy_h2d(
+                                dst.cast(),
+                                proto.as_ptr().cast(),
+                                layout.stride,
+                                st.raw(),
+                            )
+                        },
+                        "bench_slab_h2d",
+                    )
+                    .expect("bench slab h2d");
+                }
+                let ptrs = build_expert_ptrs_from_slab(
+                    slab.as_ptr(),
+                    layout,
+                    n_slots,
+                    if is_tp { None } else { Some(rank) },
+                );
+                d_ptrs.push(DeviceBuf::from_slice(&ptrs, st).expect("bench ptrs"));
+                d_slabs.push(slab);
+                // Sync before `ptrs` drops at the end of this loop iteration.
+                st.sync().expect("sync bench slab upload");
+            }
+            sync_all_ranks(streams);
+
+            for &skew in &[RouteSkew::Balanced, RouteSkew::Skewed] {
+                let skewed = skew == RouteSkew::Skewed;
+                // Decode benchmark
+                for (mi, &m) in dec_ms.iter().enumerate() {
+                    let (h_idx, h_wts) = make_routes(m, skew);
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        check_cuda(
+                            // SAFETY: copies `m * topk` routes into live device buffer; synced before `h_idx` drops.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    d_idx[rank].as_mut_ptr().cast(),
+                                    h_idx.as_ptr().cast(),
+                                    h_idx.len() * std::mem::size_of::<i32>(),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "b_idx",
+                        )
+                        .expect("b idx");
+                        check_cuda(
+                            // SAFETY: copies `m * topk` weights into live device buffer; synced before `h_wts` drops.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    d_wts[rank].as_mut_ptr().cast(),
+                                    h_wts.as_ptr().cast(),
+                                    h_wts.len() * std::mem::size_of::<f32>(),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "b_wts",
+                        )
+                        .expect("b wts");
+                    }
+                    sync_all_ranks(streams);
+
+                    let mut g_moe = Vec::with_capacity(4);
+                    let mut g_full = Vec::with_capacity(4);
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        g_moe.push(
+                            CudaGraphExec::capture(&streams[rank], |st| {
+                                check_cuda(
+                                    // SAFETY: benchmark MoE GEMM inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_moe_grouped_mxfp4_forward(
+                                            d_a_bf16[rank].as_ptr(),
+                                            d_ptrs[rank].as_ptr(),
+                                            d_idx[rank].as_ptr(),
+                                            d_wts[rank].as_ptr(),
+                                            d_act_dec[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            d_part[rank].as_ptr().cast_mut(),
+                                            d_gws_dec[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            d32(m),
+                                            d32(TP4_MOE_TOPK),
+                                            d32(TP4_MOE_EXPERTS),
+                                            d32(TP4_MOE_HIDDEN),
+                                            d32(inter),
+                                            TP4_MOE_SWIGLU_LIMIT,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_moe",
+                                )
+                            })
+                            .expect("capture g_moe"),
+                        );
+                        g_full.push(
+                            CudaGraphExec::capture(&streams[rank], |st| {
+                                check_cuda(
+                                    // SAFETY: benchmark MoE GEMM inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_moe_grouped_mxfp4_forward(
+                                            d_a_bf16[rank].as_ptr(),
+                                            d_ptrs[rank].as_ptr(),
+                                            d_idx[rank].as_ptr(),
+                                            d_wts[rank].as_ptr(),
+                                            d_act_dec[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            d_part[rank].as_ptr().cast_mut(),
+                                            d_gws_dec[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            d32(m),
+                                            d32(TP4_MOE_TOPK),
+                                            d32(TP4_MOE_EXPERTS),
+                                            d32(TP4_MOE_HIDDEN),
+                                            d32(inter),
+                                            TP4_MOE_SWIGLU_LIMIT,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_full_moe",
+                                )?;
+                                check_cuda(
+                                    // SAFETY: benchmark fused P2P AllReduce + HC + RMSNorm inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                                            d32(rank),
+                                            d_shared[rank].as_ptr(),
+                                            d_part[rank].as_ptr(),
+                                            if is_tp { std::ptr::null() } else { d_idx[rank].as_ptr() },
+                                            d_hc_in[rank].as_ptr(),
+                                            d_post_mix[rank].as_ptr(),
+                                            d_comb_mix[rank].as_ptr(),
+                                            d_hc_out[rank].as_ptr().cast_mut(),
+                                            d_pre_mix[rank].as_ptr(),
+                                            d_norm_w[rank].as_ptr(),
+                                            d_norm_out[rank].as_ptr().cast_mut(),
+                                            d32(m),
+                                            d32(TP4_MOE_TOPK),
+                                            all_slots,
+                                            0,
+                                            1e-6,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_full_ar",
+                                )
+                            })
+                            .expect("capture g_full"),
+                        );
+                    }
+                    let moe_us = time_4gpu_graphs(&g_moe, streams, 10, 60);
+                    let full_us = time_4gpu_graphs(&g_full, streams, 10, 60);
+                    if is_tp {
+                        if skewed {
+                            tp_skw_dec[mi] = (moe_us, full_us);
+                        } else {
+                            tp_bal_dec[mi] = (moe_us, full_us);
+                        }
+                    } else if skewed {
+                        ep_skw_dec[mi] = (moe_us, full_us);
+                    } else {
+                        ep_bal_dec[mi] = (moe_us, full_us);
+                    }
+                }
+
+                // Prefill benchmark
+                for (mi, &m) in pre_ms.iter().enumerate() {
+                    let (h_idx, h_wts) = make_routes(m, skew);
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        check_cuda(
+                            // SAFETY: copies `m * topk` routes into live device buffer; synced before `h_idx` drops.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    d_pre_idx[rank].as_mut_ptr().cast(),
+                                    h_idx.as_ptr().cast(),
+                                    h_idx.len() * std::mem::size_of::<i32>(),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "bp_idx",
+                        )
+                        .expect("bp idx");
+                        check_cuda(
+                            // SAFETY: copies `m * topk` weights into live device buffer; synced before `h_wts` drops.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_h2d(
+                                    d_pre_wts[rank].as_mut_ptr().cast(),
+                                    h_wts.as_ptr().cast(),
+                                    h_wts.len() * std::mem::size_of::<f32>(),
+                                    streams[rank].raw(),
+                                )
+                            },
+                            "bp_wts",
+                        )
+                        .expect("bp wts");
+                    }
+                    sync_all_ranks(streams);
+
+                    let mut g_pmoe = Vec::with_capacity(4);
+                    let mut g_pfull = Vec::with_capacity(4);
+                    for rank in 0..4usize {
+                        // SAFETY: `rank` is in `0..4`.
+                        check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+                        g_pmoe.push(
+                            CudaGraphExec::capture(&streams[rank], |st| {
+                                check_cuda(
+                                    // SAFETY: benchmark prefill MoE inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                                            d_pre_a[rank].as_ptr(),
+                                            d_ptrs[rank].as_ptr(),
+                                            d_hbm_mask[rank].as_ptr(),
+                                            d_pre_idx[rank].as_ptr(),
+                                            d_pre_wts[rank].as_ptr(),
+                                            d_pre_af16[rank].as_ptr().cast_mut(),
+                                            d_pre_act[rank].as_ptr().cast_mut(),
+                                            d_pre_sub[rank].as_ptr().cast_mut(),
+                                            d_pre_gws[rank].as_ptr().cast_mut(),
+                                            d_pre_cold[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            std::ptr::null_mut(),
+                                            1,
+                                            d32(m),
+                                            d32(TP4_MOE_TOPK),
+                                            d32(TP4_MOE_EXPERTS),
+                                            d32(TP4_MOE_HIDDEN),
+                                            d32(inter),
+                                            TP4_MOE_SWIGLU_LIMIT,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_pmoe",
+                                )
+                            })
+                            .expect("capture g_pmoe"),
+                        );
+                        g_pfull.push(
+                            CudaGraphExec::capture(&streams[rank], |st| {
+                                check_cuda(
+                                    // SAFETY: benchmark prefill MoE inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
+                                            d_pre_a[rank].as_ptr(),
+                                            d_ptrs[rank].as_ptr(),
+                                            d_hbm_mask[rank].as_ptr(),
+                                            d_pre_idx[rank].as_ptr(),
+                                            d_pre_wts[rank].as_ptr(),
+                                            d_pre_af16[rank].as_ptr().cast_mut(),
+                                            d_pre_act[rank].as_ptr().cast_mut(),
+                                            d_pre_sub[rank].as_ptr().cast_mut(),
+                                            d_pre_gws[rank].as_ptr().cast_mut(),
+                                            d_pre_cold[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            std::ptr::null_mut(),
+                                            1,
+                                            d32(m),
+                                            d32(TP4_MOE_TOPK),
+                                            d32(TP4_MOE_EXPERTS),
+                                            d32(TP4_MOE_HIDDEN),
+                                            d32(inter),
+                                            TP4_MOE_SWIGLU_LIMIT,
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_pfull_moe",
+                                )?;
+                                check_cuda(
+                                    // SAFETY: benchmark prefill FP32-via-BF16 P2P AllReduce inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_p2p_allreduce_f32_via_bf16(
+                                            d32(rank),
+                                            d_pre_sub[rank].as_ptr(),
+                                            d_pre_out[rank].as_ptr().cast_mut(),
+                                            d32(m * TP4_MOE_HIDDEN),
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_pfull_ar",
+                                )
+                            })
+                            .expect("capture g_pfull"),
+                        );
+                    }
+                    let pmoe_us = time_4gpu_graphs(&g_pmoe, streams, 5, 25);
+                    let pfull_us = time_4gpu_graphs(&g_pfull, streams, 5, 25);
+                    if is_tp {
+                        if skewed {
+                            tp_skw_pre[mi] = (pmoe_us, pfull_us);
+                        } else {
+                            tp_bal_pre[mi] = (pmoe_us, pfull_us);
+                        }
+                    } else if skewed {
+                        ep_skw_pre[mi] = (pmoe_us, pfull_us);
+                    } else {
+                        ep_bal_pre[mi] = (pmoe_us, pfull_us);
+                    }
+                }
+            }
+            sync_all_ranks(streams);
+            drop(d_ptrs);
+            drop(d_slabs);
+        }
+
+        for (mi, &m) in dec_ms.iter().enumerate() {
+            let (eb_m, eb_f) = ep_bal_dec[mi];
+            let (es_m, es_f) = ep_skw_dec[mi];
+            let (tb_m, tb_f) = tp_bal_dec[mi];
+            let (ts_m, ts_f) = tp_skw_dec[mi];
+            eprintln!(
+                "TP4_MOE_BENCH DECODE m={m:2}: SKEWED MoE [EP4={es_m:6.1}us TP4={ts_m:6.1}us ({:+.1}%)] MoE+AR [EP4={es_f:6.1}us TP4={ts_f:6.1}us ({:+.1}%)] | BALANCED MoE [EP4={eb_m:6.1}us TP4={tb_m:6.1}us ({:+.1}%)] MoE+AR [EP4={eb_f:6.1}us TP4={tb_f:6.1}us ({:+.1}%)]",
+                (ts_m - es_m) / es_m * 100.0,
+                (ts_f - es_f) / es_f * 100.0,
+                (tb_m - eb_m) / eb_m * 100.0,
+                (tb_f - eb_f) / eb_f * 100.0,
+            );
+        }
+        for (mi, &m) in pre_ms.iter().enumerate() {
+            let (eb_m, eb_f) = ep_bal_pre[mi];
+            let (es_m, es_f) = ep_skw_pre[mi];
+            let (tb_m, tb_f) = tp_bal_pre[mi];
+            let (ts_m, ts_f) = tp_skw_pre[mi];
+            eprintln!(
+                "TP4_MOE_BENCH PREFILL m={m:4}: SKEWED MoE [EP4={es_m:7.1}us TP4={ts_m:7.1}us ({:+.1}%)] MoE+AR [EP4={es_f:7.1}us TP4={ts_f:7.1}us ({:+.1}%)] | BALANCED MoE [EP4={eb_m:7.1}us TP4={tb_m:7.1}us ({:+.1}%)] MoE+AR [EP4={eb_f:7.1}us TP4={tb_f:7.1}us ({:+.1}%)]",
+                (ts_m - es_m) / es_m * 100.0,
+                (ts_f - es_f) / es_f * 100.0,
+                (tb_m - eb_m) / eb_m * 100.0,
+                (tb_f - eb_f) / eb_f * 100.0,
+            );
+        }
+    }
+
+    #[test]
+    fn test_tp4_sharded_moe_parity_and_bench() {
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            return;
+        }
+        let _restore = RestoreDev0;
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init");
+
+        let mut streams = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_dev").expect("set dev");
+            streams.push(CudaStream::new().expect("create stream"));
+        }
+
+        run_tp4_sharded_moe_parity(&streams);
+        run_tp4_sharded_moe_bench(&streams);
     }
 }

@@ -758,11 +758,11 @@ __global__ void moe_gate_topk_and_group_kernel(
     int lane = threadIdx.x & 31;
 
     __shared__ int32_t s_tok_idx[16][8];
-    __shared__ int32_t s_exp[64];
-    __shared__ int32_t s_cnt[64];
-    __shared__ int32_t s_pairs[64][16];
-    __shared__ uint8_t s_is_hbm[64];
-    __shared__ int32_t s_order[64];
+    __shared__ int32_t s_exp[128];
+    __shared__ int32_t s_cnt[128];
+    __shared__ int32_t s_pairs[128][16];
+    __shared__ uint8_t s_is_hbm[128];
+    __shared__ int32_t s_order[128];
     __shared__ int32_t s_num_u;
 
     if (tok < m) {
@@ -833,7 +833,7 @@ __global__ void moe_gate_topk_and_group_kernel(
                         break;
                     }
                 }
-                if (found < 0 && num_u < 64) {
+                if (found < 0 && num_u < 128) {
                     found = num_u++;
                     s_exp[found] = e;
                     s_cnt[found] = 0;

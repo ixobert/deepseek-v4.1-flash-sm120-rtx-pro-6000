@@ -14,7 +14,7 @@ impl Gb300ModelRunner {
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
     pub(super) fn step_async_hot_swap(&mut self, max_swaps: usize, min_hits: u16) -> Result<()> {
-        if self.is_probe_mode || self.in_warmup || self.loaded_uva_experts == 0 {
+        if self.is_probe_mode || self.in_warmup || self.tp_sharded_moe || self.loaded_uva_experts == 0 {
             return Ok(());
         }
         self.swap_step_clock = self.swap_step_clock.wrapping_add(1);

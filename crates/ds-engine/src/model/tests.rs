@@ -701,3 +701,133 @@
             "worst-case 32-slot live GDDR7 KV must be exactly 7.03 GiB/GPU"
         );
     }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies TP=4 expert shard layout constants, mode gating, and full 4-rank round-trip slice reassembly in one test"
+    )]
+    #[expect(
+        clippy::similar_names,
+        reason = "paired weight/scale buffers (`w1/s1/w2/s2/w3/s3`) intentionally mirror safetensors tensor names"
+    )]
+    fn tp4_sharded_moe_layout_and_pack_slices_invariants() {
+        assert_eq!(EXP_SHARD_INTER_TP4, 576);
+        assert_eq!(EXP_SHARD_STRIDE, 4_700_160);
+        assert_eq!(EXP_SHARD_STRIDE * 4, EXP_STRIDE);
+        assert_eq!(
+            ds41::N_ROUTED_EXPERTS * EXP_SHARD_STRIDE,
+            (ds41::N_ROUTED_EXPERTS / 4) * EXP_STRIDE
+        );
+        assert_eq!(
+            ds41::DSPARK_N_ROUTED_EXPERTS * EXP_SHARD_STRIDE,
+            (ds41::DSPARK_N_ROUTED_EXPERTS / 4) * EXP_STRIDE
+        );
+
+        let full_layout = ExpertSlotLayout::for_inter(ds41::MOE_INTERMEDIATE_SIZE);
+        assert_eq!(full_layout.stride, EXP_STRIDE);
+        assert_eq!(full_layout.w1_off, EXP_W1_OFF);
+        assert_eq!(full_layout.w1_sc_off, EXP_W1_SC_OFF);
+        assert_eq!(full_layout.w2_off, EXP_W2_OFF);
+        assert_eq!(full_layout.w2_sc_off, EXP_W2_SC_OFF);
+        assert_eq!(full_layout.w3_off, EXP_W3_OFF);
+        assert_eq!(full_layout.w3_sc_off, EXP_W3_SC_OFF);
+
+        let shard_layout = ExpertSlotLayout::for_inter(EXP_SHARD_INTER_TP4);
+        assert_eq!(shard_layout.stride, EXP_SHARD_STRIDE);
+        assert_eq!(shard_layout.w1_off, EXP_SHARD_W1_OFF);
+        assert_eq!(shard_layout.w1_sc_off, EXP_SHARD_W1_SC_OFF);
+        assert_eq!(shard_layout.w2_off, EXP_SHARD_W2_OFF);
+        assert_eq!(shard_layout.w2_sc_off, EXP_SHARD_W2_SC_OFF);
+        assert_eq!(shard_layout.w3_off, EXP_SHARD_W3_OFF);
+        assert_eq!(shard_layout.w3_sc_off, EXP_SHARD_W3_SC_OFF);
+
+        // Pure TP-sharded MoE policy checks (deterministic, zero env mutation).
+        assert!(should_use_tp_sharded_moe(4, None, None));
+        assert!(should_use_tp_sharded_moe(4, Some("0"), Some("0")));
+        assert!(!should_use_tp_sharded_moe(4, Some("1"), None));
+        assert!(!should_use_tp_sharded_moe(4, None, Some("1")));
+        assert!(!should_use_tp_sharded_moe(4, None, Some("1_legacy")));
+        assert!(!should_use_tp_sharded_moe(1, None, None));
+        assert!(!should_use_tp_sharded_moe(5, None, None));
+        assert!(!should_use_tp_sharded_moe(8, None, None)); // 2304 / 8 = 288, not multiple of 64
+
+        // Build deterministic synthetic full-expert tensors and verify row/column sharding across all 4 ranks.
+        let mut w1 = vec![0u8; EXP_W1_BYTES];
+        let mut s1 = vec![0u8; EXP_W1_SC_BYTES];
+        let mut w2 = vec![0u8; EXP_W2_BYTES];
+        let mut s2 = vec![0u8; EXP_W2_SC_BYTES];
+        let mut w3 = vec![0u8; EXP_W3_BYTES];
+        let mut s3 = vec![0u8; EXP_W3_SC_BYTES];
+        for (i, b) in w1.iter_mut().enumerate() {
+            *b = u8::try_from((i * 13 + 1) & 0xFF).expect("masked u8");
+        }
+        for (i, b) in s1.iter_mut().enumerate() {
+            *b = u8::try_from((i * 7 + 3) & 0xFF).expect("masked u8");
+        }
+        for (i, b) in w2.iter_mut().enumerate() {
+            *b = u8::try_from((i * 17 + 5) & 0xFF).expect("masked u8");
+        }
+        for (i, b) in s2.iter_mut().enumerate() {
+            *b = u8::try_from((i * 19 + 9) & 0xFF).expect("masked u8");
+        }
+        for (i, b) in w3.iter_mut().enumerate() {
+            *b = u8::try_from((i * 23 + 11) & 0xFF).expect("masked u8");
+        }
+        for (i, b) in s3.iter_mut().enumerate() {
+            *b = u8::try_from((i * 29 + 13) & 0xFF).expect("masked u8");
+        }
+
+        let mut re_w1 = vec![0u8; EXP_W1_BYTES];
+        let mut re_s1 = vec![0u8; EXP_W1_SC_BYTES];
+        let mut re_w2 = vec![0u8; EXP_W2_BYTES];
+        let mut re_s2 = vec![0u8; EXP_W2_SC_BYTES];
+        let mut re_w3 = vec![0u8; EXP_W3_BYTES];
+        let mut re_s3 = vec![0u8; EXP_W3_SC_BYTES];
+        let mut slot = vec![0u8; EXP_SHARD_STRIDE];
+        for rank in 0..4usize {
+            pack_expert_shard_slices("test.exp0", &w1, &s1, &w2, &s2, &w3, &s3, rank, 4, &mut slot)
+                .expect("pack shard");
+            // Reassemble row-sharded w1/s1/w3/s3
+            let w1_off = rank * shard_layout.w1_bytes;
+            let s1_off = rank * shard_layout.w1_sc_bytes;
+            re_w1[w1_off..w1_off + shard_layout.w1_bytes]
+                .copy_from_slice(&slot[shard_layout.w1_off..shard_layout.w1_off + shard_layout.w1_bytes]);
+            re_s1[s1_off..s1_off + shard_layout.w1_sc_bytes]
+                .copy_from_slice(&slot[shard_layout.w1_sc_off..shard_layout.w1_sc_off + shard_layout.w1_sc_bytes]);
+            re_w3[w1_off..w1_off + shard_layout.w3_bytes]
+                .copy_from_slice(&slot[shard_layout.w3_off..shard_layout.w3_off + shard_layout.w3_bytes]);
+            re_s3[s1_off..s1_off + shard_layout.w3_sc_bytes]
+                .copy_from_slice(&slot[shard_layout.w3_sc_off..shard_layout.w3_sc_off + shard_layout.w3_sc_bytes]);
+            // Reassemble col-sharded w2/s2
+            let w2_src = &slot[shard_layout.w2_off..shard_layout.w2_off + shard_layout.w2_bytes];
+            let s2_src = &slot[shard_layout.w2_sc_off..shard_layout.w2_sc_off + shard_layout.w2_sc_bytes];
+            for r in 0..ds41::HIDDEN_SIZE {
+                re_w2[r * 1152 + rank * 288..r * 1152 + (rank + 1) * 288]
+                    .copy_from_slice(&w2_src[r * 288..(r + 1) * 288]);
+                re_s2[r * 72 + rank * 18..r * 72 + (rank + 1) * 18]
+                    .copy_from_slice(&s2_src[r * 18..(r + 1) * 18]);
+            }
+        }
+        assert_eq!(re_w1, w1);
+        assert_eq!(re_s1, s1);
+        assert_eq!(re_w2, w2);
+        assert_eq!(re_s2, s2);
+        assert_eq!(re_w3, w3);
+        assert_eq!(re_s3, s3);
+
+        // Short slice must be rejected cleanly by `ensure!`.
+        let err = pack_expert_shard_slices(
+            "test.bad",
+            &w1[..EXP_W1_BYTES - 1],
+            &s1,
+            &w2,
+            &s2,
+            &w3,
+            &s3,
+            0,
+            4,
+            &mut slot,
+        );
+        assert!(err.is_err());
+    }

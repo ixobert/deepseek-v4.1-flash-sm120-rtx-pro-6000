@@ -1247,9 +1247,10 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
-        // On TP>1 (EP4: <=96 local experts/GPU, max groups <= 107 < MAX_MOE_GROUPS=128), zero-atomic
-        // direct partials (`bf_stream` + fused `ds_p2p_allreduce_bf16_moe_partials`) are strictly
-        // lossless and faster across all `b <= 32`; on TP=1 keep `b <= 16` so `m*6 <= 96 <= 128`.
+        // On TP>1 (both TP=4 sharded MoE `<= 192` groups and EP=4 `<= 107` groups fit cleanly inside
+        // `DS_MOE_GROUP_WS_STRIDE = 384`), zero-atomic direct partials (`bf_stream` + fused
+        // `ds_p2p_allreduce_bf16_moe_partials*`) are lossless and faster across all `b <= 32`; on TP=1
+        // keep `b <= 16` so `m * 6 <= 96 <= 128`.
         let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 32);
         if self.tp.world_size > 1 && !use_direct_partials {
             check_cuda(
@@ -1277,7 +1278,7 @@ impl Gb300ModelRunner {
                     self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                 );
                 let pre_grouped = use_router_hc_mega && b >= 2;
-                let moe_max_exp = if pre_grouped && self.tp.world_size > 1 {
+                let moe_max_exp = if pre_grouped && self.tp.world_size > 1 && !self.tp_sharded_moe {
                     n_loaded / count_i32(self.tp.world_size)
                 } else {
                     n_loaded
@@ -1296,7 +1297,7 @@ impl Gb300ModelRunner {
                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
                     moe_max_exp,
                     d,
-                    count_i32(ds41::MOE_INTERMEDIATE_SIZE),
+                    count_i32(self.moe_inter_local),
                     ds41::SWIGLU_LIMIT,
                     s,
                 )
@@ -1359,7 +1360,7 @@ impl Gb300ModelRunner {
             };
             let out_extra = if fuse_next_attn && b >= 2 { 2 } else { 0 };
             check_cuda(
-                // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local TP=4 `shared_w2`
+                // SAFETY: fuses zero-atomic TP-sharded / EP-owned `moe_w2_partial_f32` + local TP=4 `shared_w2`
                 // (`sub_out`) + P2P AllReduce + `hc_post_ffn` + next-layer/final `RMSNorm` in 1 launch.
                 unsafe {
                     ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
@@ -1376,6 +1377,7 @@ impl Gb300ModelRunner {
                         self.scratch.h_norm.as_ptr().cast_mut(),
                         count_i32(b),
                         count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                        i32::from(self.tp_sharded_moe),
                         out_extra,
                         ds41::RMS_NORM_EPS,
                         s,
@@ -1388,7 +1390,7 @@ impl Gb300ModelRunner {
                 if tp_ffn_ar_f32 {
                     if use_direct_partials {
                         check_cuda(
-                            // SAFETY: reduces EP-owned `moe_w2_partial_f32` across ranks in exact FP32
+                            // SAFETY: reduces TP-sharded / EP-owned `moe_w2_partial_f32` across ranks in exact FP32
                             // into `scratch.sub_out_f32` (zero memsets, zero atomicAdd).
                             unsafe {
                                 ffi::ds_p2p_allreduce_f32_moe_partials(
@@ -1399,6 +1401,7 @@ impl Gb300ModelRunner {
                                     count_i32(b),
                                     d,
                                     count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    i32::from(self.tp_sharded_moe),
                                     s,
                                 )
                             },
@@ -1436,7 +1439,7 @@ impl Gb300ModelRunner {
                     )?;
                 } else if use_direct_partials {
                     check_cuda(
-                        // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local `shared_w2`
+                        // SAFETY: fuses zero-atomic TP-sharded / EP-owned `moe_w2_partial_f32` + local `shared_w2`
                         // directly into the Ring-Bijection P2P AllReduce (0 memsets, 0 atomicAdd!).
                         unsafe {
                             ffi::ds_p2p_allreduce_bf16_moe_partials(
@@ -1448,6 +1451,7 @@ impl Gb300ModelRunner {
                                 count_i32(b),
                                 d,
                                 count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                i32::from(self.tp_sharded_moe),
                                 s,
                             )
                         },
@@ -2111,7 +2115,7 @@ impl Gb300ModelRunner {
     /// Uses 1-launch Compute-Engine `ds_patch_expert_tables` over ATS UVA: ZERO H2D Copy-Engine blocking,
     /// ZERO pageable-memory stalls, 100% race-free 2-bank ping-pong!
     pub(super) fn commit_completed_hot_swaps(&mut self) -> Result<()> {
-        if self.is_probe_mode || self.pending_swaps.is_empty() {
+        if self.is_probe_mode || self.tp_sharded_moe || self.pending_swaps.is_empty() {
             return Ok(());
         }
         let n_layers = self.layers.len();
