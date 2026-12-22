@@ -19,6 +19,8 @@ impl Gb300ModelRunner {
     /// Record the pre-MoE portion of layer `lid` (static pointers -> 100% CUDA Graph capturable!).
     /// When `real_kv == true`, executes exact DeepSeek-V4.1 Engram (L1/L14), dual `RoPE` (10k SW / 160k `YaRN`),
     /// per-sequence sliding-window KV scatter, 4-source Compressor, 8-source Lightning Indexer, and dual-KV MLA!
+    /// When `self.tp.world_size > 1`, FFN partials (`sub_out`, `moe_w2_partial_f32`, `sub_out_f32`) remain
+    /// unreduced upon return until `record_layer_post_moe*` reduces them across ranks.
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
@@ -836,37 +838,21 @@ impl Gb300ModelRunner {
             },
             "wo_b",
         )?;
-        if self.tp.world_size > 1 {
-            check_cuda(
-                // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial outputs on each TP rank.
-                unsafe {
-                    ffi::ds_p2p_allreduce_bf16(
-                        count_i32(self.tp.rank),
-                        self.scratch.sub_out.as_ptr(),
-                        std::ptr::null(),
-                        self.scratch.sub_out.as_ptr().cast_mut(),
-                        count_i32(b * ds41::HIDDEN_SIZE),
-                        s,
-                    )
-                },
-                "tp_allreduce_attn",
-            )?;
-        }
-
-        // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
-        self.ev_join_attn.wait_on(stream)?;
-
         let n_loaded = count_i32(layer.n_routed_experts);
         let use_router_hc_mega = b <= 32 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
 
-        // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
-        if use_router_hc_mega {
+        // 4+5. Fused P2P AllReduce + hc_post_attn + hc_pre_ffn_norm on TP=4 when use_router_hc_mega
+        // (eliminates 40 launches + 40x sub_out GDDR7 write+read round-trips per step!).
+        if self.tp.world_size == 4 && use_router_hc_mega && (1..=32).contains(&b) {
+            // Wait for hc_attn_mixes (finished ~28us ago!) before fused P2P AllReduce + hc_post_attn.
+            self.ev_join_attn.wait_on(stream)?;
             check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                // SAFETY: `sub_out` holds `[b, HIDDEN_SIZE]` BF16 local partials on each TP=4 rank;
+                // fuses P2P AllReduce + `hc_post_attn` + `hc_pre_ffn_norm` directly in registers.
                 unsafe {
-                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                    ffi::ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+                        count_i32(self.tp.rank),
                         self.scratch.sub_out.as_ptr(),
-                        std::ptr::null_mut(),
                         h_a,
                         self.scratch.post_mix.as_ptr(),
                         self.scratch.comb_mix.as_ptr(),
@@ -875,92 +861,137 @@ impl Gb300ModelRunner {
                         layer.ffn_norm.as_ptr(),
                         self.scratch.h_norm.as_ptr().cast_mut(),
                         count_i32(b),
-                        0,
-                        0,
                         if b >= 2 { 3 } else { 0 },
                         ds41::RMS_NORM_EPS,
                         s,
                     )
                 },
-                "hc_post_attn_pre_ffn_norm",
+                "tp_allreduce_hc_post_attn_pre_ffn_norm",
             )?;
         } else {
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_hc_post_bf16(
-                        self.scratch.sub_out.as_ptr(),
-                        h_a,
-                        self.scratch.post_mix.as_ptr(),
-                        self.scratch.comb_mix.as_ptr(),
-                        h_b,
-                        count_i32(b),
-                        d,
-                        hc,
-                        s,
-                    )
-                },
-                "hc_post_attn",
-            )?;
-            self.ev_fork_ffn.record(stream)?;
-            self.ev_fork_ffn.wait_on(&self.aux_stream)?;
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    if (2..=16).contains(&b) {
-                        ffi::ds_hc_pre_rmsnorm_bf16_and_moe_f16(
+            if self.tp.world_size > 1 {
+                check_cuda(
+                    // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial outputs on each TP rank.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16(
+                            count_i32(self.tp.rank),
+                            self.scratch.sub_out.as_ptr(),
+                            std::ptr::null(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "tp_allreduce_attn",
+                )?;
+            }
+
+            // Wait for hc_attn_mixes (finished ~28us ago!) before hc_post_attn
+            self.ev_join_attn.wait_on(stream)?;
+
+            // 4+5. Fused hc_post_attn + hc_pre_ffn_norm when use_router_hc_mega (saves 40 launches + 40x 40KB*B round-trips!)
+            if use_router_hc_mega {
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                            self.scratch.sub_out.as_ptr(),
+                            std::ptr::null_mut(),
+                            h_a,
+                            self.scratch.post_mix.as_ptr(),
+                            self.scratch.comb_mix.as_ptr(),
                             h_b,
                             pm_b,
                             layer.ffn_norm.as_ptr(),
                             self.scratch.h_norm.as_ptr().cast_mut(),
                             count_i32(b),
-                            d,
-                            hc,
+                            0,
+                            0,
+                            if b >= 2 { 3 } else { 0 },
                             ds41::RMS_NORM_EPS,
                             s,
                         )
-                    } else {
-                        ffi::ds_hc_pre_rmsnorm_bf16(
+                    },
+                    "hc_post_attn_pre_ffn_norm",
+                )?;
+            } else {
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_hc_post_bf16(
+                            self.scratch.sub_out.as_ptr(),
+                            h_a,
+                            self.scratch.post_mix.as_ptr(),
+                            self.scratch.comb_mix.as_ptr(),
                             h_b,
-                            pm_b,
-                            layer.ffn_norm.as_ptr(),
-                            self.scratch.h_norm.as_ptr().cast_mut(),
                             count_i32(b),
                             d,
                             hc,
-                            ds41::RMS_NORM_EPS,
                             s,
                         )
-                    }
-                },
-                "hc_pre_ffn_norm",
-            )?;
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_hc_mixes_sinkhorn_bf16(
-                        h_b,
-                        layer.hc_ffn_fn.as_ptr(),
-                        layer.hc_ffn_scale.as_ptr(),
-                        layer.hc_ffn_base.as_ptr(),
-                        pm_a,
-                        self.scratch.post_mix.as_ptr().cast_mut(),
-                        self.scratch.comb_mix.as_ptr().cast_mut(),
-                        count_i32(b),
-                        d,
-                        hc,
-                        count_i32(ds41::HC_SINKHORN_ITERS),
-                        ds41::RMS_NORM_EPS,
-                        ds41::HC_EPS,
-                        self.aux_stream.raw(),
-                    )
-                },
-                "hc_ffn_mixes_aux",
-            )?;
+                    },
+                    "hc_post_attn",
+                )?;
+                self.ev_fork_ffn.record(stream)?;
+                self.ev_fork_ffn.wait_on(&self.aux_stream)?;
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        if (2..=16).contains(&b) {
+                            ffi::ds_hc_pre_rmsnorm_bf16_and_moe_f16(
+                                h_b,
+                                pm_b,
+                                layer.ffn_norm.as_ptr(),
+                                self.scratch.h_norm.as_ptr().cast_mut(),
+                                count_i32(b),
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_hc_pre_rmsnorm_bf16(
+                                h_b,
+                                pm_b,
+                                layer.ffn_norm.as_ptr(),
+                                self.scratch.h_norm.as_ptr().cast_mut(),
+                                count_i32(b),
+                                d,
+                                hc,
+                                ds41::RMS_NORM_EPS,
+                                s,
+                            )
+                        }
+                    },
+                    "hc_pre_ffn_norm",
+                )?;
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_bf16(
+                            h_b,
+                            layer.hc_ffn_fn.as_ptr(),
+                            layer.hc_ffn_scale.as_ptr(),
+                            layer.hc_ffn_base.as_ptr(),
+                            pm_a,
+                            self.scratch.post_mix.as_ptr().cast_mut(),
+                            self.scratch.comb_mix.as_ptr().cast_mut(),
+                            count_i32(b),
+                            d,
+                            hc,
+                            count_i32(ds41::HC_SINKHORN_ITERS),
+                            ds41::RMS_NORM_EPS,
+                            ds41::HC_EPS,
+                            self.aux_stream.raw(),
+                        )
+                    },
+                    "hc_ffn_mixes_aux",
+                )?;
+            }
         }
 
         self.ev_fork_shared.record(stream)?;
@@ -1273,108 +1304,10 @@ impl Gb300ModelRunner {
             "moe_grouped_mxfp4_forward",
         )?;
         self.ev_join_ffn.wait_on(stream)?;
-        if self.tp.world_size > 1 {
-            if decode_ffn_ar_f32() {
-                if use_direct_partials {
-                    check_cuda(
-                        // SAFETY: reduces EP-owned `moe_w2_partial_f32` across ranks in exact FP32
-                        // into `scratch.sub_out_f32` (zero memsets, zero atomicAdd).
-                        unsafe {
-                            ffi::ds_p2p_allreduce_f32_moe_partials(
-                                count_i32(self.tp.rank),
-                                self.scratch.moe_w2_partial_f32.as_ptr(),
-                                self.scratch.moe_indices.as_ptr(),
-                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
-                                count_i32(b),
-                                d,
-                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                                s,
-                            )
-                        },
-                        "tp_allreduce_ffn_moe_partials_f32",
-                    )?;
-                } else {
-                    check_cuda(
-                        // SAFETY: reduces local EP routed MoE `sub_out_f32` across ranks in exact FP32.
-                        unsafe {
-                            ffi::ds_p2p_allreduce_f32(
-                                count_i32(self.tp.rank),
-                                self.scratch.sub_out_f32.as_ptr(),
-                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
-                                count_i32(b * ds41::HIDDEN_SIZE),
-                                s,
-                            )
-                        },
-                        "tp_allreduce_ffn_moe_f32",
-                    )?;
-                }
-                check_cuda(
-                    // SAFETY: reduces TP-sharded `shared_w2` (`sub_out`) across ranks;
-                    // `record_layer_post_moe_opts` adds `sub_out + sub_out_f32` in FP32.
-                    unsafe {
-                        ffi::ds_p2p_allreduce_bf16(
-                            count_i32(self.tp.rank),
-                            self.scratch.sub_out.as_ptr(),
-                            std::ptr::null(),
-                            self.scratch.sub_out.as_ptr().cast_mut(),
-                            count_i32(b * ds41::HIDDEN_SIZE),
-                            s,
-                        )
-                    },
-                    "tp_allreduce_shared_ffn_bf16",
-                )?;
-            } else if use_direct_partials {
-                check_cuda(
-                    // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local `shared_w2`
-                    // directly into the Ring-Bijection P2P AllReduce (0 memsets, 0 atomicAdd!).
-                    unsafe {
-                        ffi::ds_p2p_allreduce_bf16_moe_partials(
-                            count_i32(self.tp.rank),
-                            self.scratch.sub_out.as_ptr(),
-                            self.scratch.moe_w2_partial_f32.as_ptr(),
-                            self.scratch.moe_indices.as_ptr(),
-                            self.scratch.sub_out.as_ptr().cast_mut(),
-                            count_i32(b),
-                            d,
-                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                            s,
-                        )
-                    },
-                    "tp_allreduce_ffn_moe_partials",
-                )?;
-            } else {
-                check_cuda(
-                    // SAFETY: combines local `shared_w2` (`sub_out`) + local EP routed MoE (`sub_out_f32`).
-                    unsafe {
-                        ffi::ds_add_f32_to_bf16_inplace(
-                            self.scratch.sub_out.as_ptr().cast_mut(),
-                            self.scratch.sub_out_f32.as_ptr(),
-                            count_i32(b * ds41::HIDDEN_SIZE),
-                            s,
-                        )
-                    },
-                    "tp_combine_shared_and_moe",
-                )?;
-                check_cuda(
-                    // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial FFN outputs on every rank.
-                    unsafe {
-                        ffi::ds_p2p_allreduce_bf16(
-                            count_i32(self.tp.rank),
-                            self.scratch.sub_out.as_ptr(),
-                            std::ptr::null(),
-                            self.scratch.sub_out.as_ptr().cast_mut(),
-                            count_i32(b * ds41::HIDDEN_SIZE),
-                            s,
-                        )
-                    },
-                    "tp_allreduce_ffn",
-                )?;
-            }
-        }
         Ok(())
     }
 
-    /// Record the post-MoE portion of layer `lid` (cross-layer fused `hc_post` + `next_attn_norm` / `final_norm`!).
+    /// Record the post-MoE portion of layer `lid` (cross-layer fused P2P `AllReduce` + `hc_post` + `next_attn_norm` / `final_norm`!).
     #[expect(
         clippy::fn_params_excessive_bools,
         reason = "the flags select the devic path (KV, `DSpark`, or graph variant) for the same stage and are consumed as branch conditions at the call site; an enum would add a conversion at every caller without removing the branch"
@@ -1411,21 +1344,14 @@ impl Gb300ModelRunner {
         let is_last = lid + 1 == self.layers.len();
         let fuse_next_attn = !(is_last || (real_kv && self.layers[lid + 1].engram.is_some()));
         let tp_ffn_ar_f32 = self.tp.world_size > 1 && decode_ffn_ar_f32();
-        let (f32_ptr, add_mode, topk_p) = if tp_ffn_ar_f32 {
-            (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
-        } else if self.tp.world_size > 1 {
-            (std::ptr::null_mut(), 0, 0)
-        } else if b <= 16 {
-            (
-                self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
-                2,
-                count_i32(ds41::NUM_EXPERTS_PER_TOK),
-            )
-        } else {
-            (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
-        };
+        let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 32);
 
-        if is_last || fuse_next_attn {
+        if self.tp.world_size == 4
+            && !tp_ffn_ar_f32
+            && use_direct_partials
+            && (1..=32).contains(&b)
+            && (is_last || fuse_next_attn)
+        {
             let norm_w = if is_last {
                 self.final_norm.as_ptr()
             } else {
@@ -1433,11 +1359,14 @@ impl Gb300ModelRunner {
             };
             let out_extra = if fuse_next_attn && b >= 2 { 2 } else { 0 };
             check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local TP=4 `shared_w2`
+                // (`sub_out`) + P2P AllReduce + `hc_post_ffn` + next-layer/final `RMSNorm` in 1 launch.
                 unsafe {
-                    ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                    ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                        count_i32(self.tp.rank),
                         self.scratch.sub_out.as_ptr(),
-                        f32_ptr,
+                        self.scratch.moe_w2_partial_f32.as_ptr(),
+                        self.scratch.moe_indices.as_ptr(),
                         h_b,
                         self.scratch.post_mix.as_ptr(),
                         self.scratch.comb_mix.as_ptr(),
@@ -1446,66 +1375,210 @@ impl Gb300ModelRunner {
                         norm_w,
                         self.scratch.h_norm.as_ptr().cast_mut(),
                         count_i32(b),
-                        add_mode,
-                        topk_p,
+                        count_i32(ds41::NUM_EXPERTS_PER_TOK),
                         out_extra,
                         ds41::RMS_NORM_EPS,
                         s,
                     )
                 },
-                "hc_post_ffn_pre_next_norm",
+                "tp_allreduce_ffn_moe_partials_hc_post_pre_next_norm",
             )?;
         } else {
-            check_cuda(
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
-                )]
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    if self.tp.world_size > 1 && !tp_ffn_ar_f32 {
-                        ffi::ds_hc_post_bf16(
-                            self.scratch.sub_out.as_ptr(),
-                            h_b,
-                            self.scratch.post_mix.as_ptr(),
-                            self.scratch.comb_mix.as_ptr(),
-                            h_a,
-                            count_i32(b),
-                            d,
-                            hc,
-                            s,
-                        )
-                    } else if self.tp.world_size == 1 && b <= 16 {
-                        ffi::ds_hc_post_add_moe_partials_batch_bf16(
-                            self.scratch.sub_out.as_ptr(),
-                            self.scratch.moe_w2_partial_f32.as_ptr(),
-                            h_b,
-                            self.scratch.post_mix.as_ptr(),
-                            self.scratch.comb_mix.as_ptr(),
-                            h_a,
-                            count_i32(b),
-                            count_i32(ds41::NUM_EXPERTS_PER_TOK),
-                            d,
-                            hc,
-                            s,
-                        )
+            if self.tp.world_size > 1 {
+                if tp_ffn_ar_f32 {
+                    if use_direct_partials {
+                        check_cuda(
+                            // SAFETY: reduces EP-owned `moe_w2_partial_f32` across ranks in exact FP32
+                            // into `scratch.sub_out_f32` (zero memsets, zero atomicAdd).
+                            unsafe {
+                                ffi::ds_p2p_allreduce_f32_moe_partials(
+                                    count_i32(self.tp.rank),
+                                    self.scratch.moe_w2_partial_f32.as_ptr(),
+                                    self.scratch.moe_indices.as_ptr(),
+                                    self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                                    count_i32(b),
+                                    d,
+                                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                    s,
+                                )
+                            },
+                            "tp_allreduce_ffn_moe_partials_f32",
+                        )?;
                     } else {
-                        ffi::ds_hc_post_add_f32_bf16(
+                        check_cuda(
+                            // SAFETY: reduces local EP routed MoE `sub_out_f32` across ranks in exact FP32.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_f32(
+                                    count_i32(self.tp.rank),
+                                    self.scratch.sub_out_f32.as_ptr(),
+                                    self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                                    count_i32(b * ds41::HIDDEN_SIZE),
+                                    s,
+                                )
+                            },
+                            "tp_allreduce_ffn_moe_f32",
+                        )?;
+                    }
+                    check_cuda(
+                        // SAFETY: reduces TP-sharded `shared_w2` (`sub_out`) across ranks;
+                        // `ds_hc_post_*` below adds `sub_out + sub_out_f32` in FP32.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                count_i32(self.tp.rank),
+                                self.scratch.sub_out.as_ptr(),
+                                std::ptr::null(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                count_i32(b * ds41::HIDDEN_SIZE),
+                                s,
+                            )
+                        },
+                        "tp_allreduce_shared_ffn_bf16",
+                    )?;
+                } else if use_direct_partials {
+                    check_cuda(
+                        // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local `shared_w2`
+                        // directly into the Ring-Bijection P2P AllReduce (0 memsets, 0 atomicAdd!).
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16_moe_partials(
+                                count_i32(self.tp.rank),
+                                self.scratch.sub_out.as_ptr(),
+                                self.scratch.moe_w2_partial_f32.as_ptr(),
+                                self.scratch.moe_indices.as_ptr(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                count_i32(b),
+                                d,
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                s,
+                            )
+                        },
+                        "tp_allreduce_ffn_moe_partials",
+                    )?;
+                } else {
+                    check_cuda(
+                        // SAFETY: combines local `shared_w2` (`sub_out`) + local EP routed MoE (`sub_out_f32`).
+                        unsafe {
+                            ffi::ds_add_f32_to_bf16_inplace(
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                self.scratch.sub_out_f32.as_ptr(),
+                                count_i32(b * ds41::HIDDEN_SIZE),
+                                s,
+                            )
+                        },
+                        "tp_combine_shared_and_moe",
+                    )?;
+                    check_cuda(
+                        // SAFETY: `sub_out` holds `b * HIDDEN_SIZE` BF16 partial FFN outputs on every rank.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                count_i32(self.tp.rank),
+                                self.scratch.sub_out.as_ptr(),
+                                std::ptr::null(),
+                                self.scratch.sub_out.as_ptr().cast_mut(),
+                                count_i32(b * ds41::HIDDEN_SIZE),
+                                s,
+                            )
+                        },
+                        "tp_allreduce_ffn",
+                    )?;
+                }
+            }
+
+            let (f32_ptr, add_mode, topk_p) = if tp_ffn_ar_f32 {
+                (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
+            } else if self.tp.world_size > 1 {
+                (std::ptr::null_mut(), 0, 0)
+            } else if b <= 16 {
+                (
+                    self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
+                    2,
+                    count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                )
+            } else {
+                (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
+            };
+
+            if is_last || fuse_next_attn {
+                let norm_w = if is_last {
+                    self.final_norm.as_ptr()
+                } else {
+                    self.layers[lid + 1].attn_norm.as_ptr()
+                };
+                let out_extra = if fuse_next_attn && b >= 2 { 2 } else { 0 };
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
                             self.scratch.sub_out.as_ptr(),
-                            self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                            f32_ptr,
                             h_b,
                             self.scratch.post_mix.as_ptr(),
                             self.scratch.comb_mix.as_ptr(),
                             h_a,
+                            pm_a,
+                            norm_w,
+                            self.scratch.h_norm.as_ptr().cast_mut(),
                             count_i32(b),
-                            d,
-                            hc,
+                            add_mode,
+                            topk_p,
+                            out_extra,
+                            ds41::RMS_NORM_EPS,
                             s,
                         )
-                    }
-                },
-                "hc_post_ffn_add_f32",
-            )?;
+                    },
+                    "hc_post_ffn_pre_next_norm",
+                )?;
+            } else {
+                check_cuda(
+                    #[expect(
+                        clippy::multiple_unsafe_ops_per_block,
+                        reason = "the MoE launcher reads the expert slab through offsets computed in its argument list, so the arithmetic and the lauch are one devic step"
+                    )]
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        if self.tp.world_size > 1 && !tp_ffn_ar_f32 {
+                            ffi::ds_hc_post_bf16(
+                                self.scratch.sub_out.as_ptr(),
+                                h_b,
+                                self.scratch.post_mix.as_ptr(),
+                                self.scratch.comb_mix.as_ptr(),
+                                h_a,
+                                count_i32(b),
+                                d,
+                                hc,
+                                s,
+                            )
+                        } else if self.tp.world_size == 1 && b <= 16 {
+                            ffi::ds_hc_post_add_moe_partials_batch_bf16(
+                                self.scratch.sub_out.as_ptr(),
+                                self.scratch.moe_w2_partial_f32.as_ptr(),
+                                h_b,
+                                self.scratch.post_mix.as_ptr(),
+                                self.scratch.comb_mix.as_ptr(),
+                                h_a,
+                                count_i32(b),
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                d,
+                                hc,
+                                s,
+                            )
+                        } else {
+                            ffi::ds_hc_post_add_f32_bf16(
+                                self.scratch.sub_out.as_ptr(),
+                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                                h_b,
+                                self.scratch.post_mix.as_ptr(),
+                                self.scratch.comb_mix.as_ptr(),
+                                h_a,
+                                count_i32(b),
+                                d,
+                                hc,
+                                s,
+                            )
+                        }
+                    },
+                    "hc_post_ffn_add_f32",
+                )?;
+            }
         }
 
         if is_last {

@@ -1290,6 +1290,39 @@ int ds_p2p_allreduce_f32_moe_partials(
     int topk,
     ds_stream_t stream);
 
+int ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+    int rank,
+    const uint16_t* in_bf16,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int out_extra,
+    float eps,
+    ds_stream_t stream);
+
+int ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+    int rank,
+    const uint16_t* shared_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int topk,
+    int out_extra,
+    float eps,
+    ds_stream_t stream);
+
 int ds_argmax_val_idx_f32(
     const float* logits,
     float* out_val,

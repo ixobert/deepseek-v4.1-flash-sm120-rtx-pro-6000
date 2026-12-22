@@ -3213,13 +3213,29 @@ sparse_mla_tc_fused_kv32_kernel(
 }
 
 static inline int choose_mla_splits(int m, int n_heads, int topk) {
-    int n_tiles = (topk + 15) >> 4;
-    int n_hgrp = n_heads >> 4;
+    int n_tiles = max(1, (topk + 15) >> 4);
+    int n_hgrp = max(1, n_heads >> 4);
     int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, m));
     int want_sp = (128 + m * n_hgrp - 1) / (m * n_hgrp);
-    if (m == 1 && n_tiles == 40) want_sp = 20; // exact 2 tiles/CTA, 80 CTAs, zero wave tail
-    if (m == 2 && n_tiles == 40) want_sp = 10; // exact 4 tiles/CTA, 80 CTAs
-    int sp = min(n_tiles, min(max_sp, want_sp));
+    if (n_tiles == 40) {
+        if (m == 1) {
+            want_sp = 20; // exact 2 tiles/CTA, 4x-aligned Stage-2 merge
+        } else if (m == 2) {
+            // TP=4 (n_hgrp=1): sp=20 -> 40 CTAs x 2 tiles/CTA + 4x merge fast path.
+            // TP=1 (n_hgrp=4): sp=10 -> 80 CTAs x 4 tiles/CTA (exact divisor of 40).
+            want_sp = (n_hgrp == 1) ? 20 : 10;
+        } else if (m <= 6 && n_hgrp == 1 && max_sp >= 20) {
+            // TP=4 m=3..6: exact sp=20 (60..120 CTAs, 1 wave on 188-SM SM120, 2 tiles/CTA,
+            // zero empty splits, hits Stage-2 4x-unrolled float4 merge fast path).
+            want_sp = 20;
+        }
+    }
+    int sp = max(1, min(n_tiles, min(max_sp, want_sp)));
+    // Drop trailing empty splits whenever ceil(n_tiles / sp) leaves unused splits
+    // (Stage 1 assigns tiles_per_sp = ceil(n_tiles / sp), so splits with idx*tiles_per_sp >= n_tiles
+    // do zero work and defeat Stage 2's active-all fast path).
+    int tiles_per_sp = (n_tiles + sp - 1) / sp;
+    sp = (n_tiles + tiles_per_sp - 1) / tiles_per_sp;
     return max(1, sp);
 }
 
@@ -4120,7 +4136,8 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                 // HBM + >32k Grace-C2C traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
                 int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
                 sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
-                if (sub_m == 6 && n_tiles == 40) sp = 20;
+                int tiles_per_sp = (n_tiles + sp - 1) / sp;
+                sp = max(1, (n_tiles + tiles_per_sp - 1) / tiles_per_sp);
                 auto k64 = sparse_mla_tc_splitkv_64h_stage1_kernel<true, true>;
                 ensure_mla_smem_attr(reinterpret_cast<const void*>(k64), sizeof(MlaWgSmem<4>));
                 dim3 g1(sp, sub_m);

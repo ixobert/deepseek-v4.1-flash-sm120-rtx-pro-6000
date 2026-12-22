@@ -202,6 +202,41 @@ pub mod ffi {
             topk: i32,
             stream: DsStream,
         ) -> i32;
+        /// Fused 4-GPU `PCIe` P2P BF16 `AllReduce` + `hc_post_pre_rmsnorm_5120` (zero `sub_out` round-trip).
+        pub fn ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+            rank: i32,
+            in_bf16: *const u16,
+            residual: *const u16,
+            post_mix: *const f32,
+            comb_mix: *const f32,
+            out_hc: *mut u16,
+            next_pre_mix: *const f32,
+            norm_weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            out_extra: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Fused 4-GPU zero-atomic EP `MoE` partials + shared BF16 P2P `AllReduce` + `hc_post_pre_rmsnorm_5120`.
+        pub fn ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+            rank: i32,
+            shared_bf16: *const u16,
+            moe_partials_f32: *const f32,
+            moe_indices: *const i32,
+            residual: *const u16,
+            post_mix: *const f32,
+            comb_mix: *const f32,
+            out_hc: *mut u16,
+            next_pre_mix: *const f32,
+            norm_weight: *const u16,
+            out_norm: *mut u16,
+            n_tokens: i32,
+            topk: i32,
+            out_extra: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Queues a host-to-device copy on `stream` (asynchronous when the source is not cached-pinned).
         pub fn ds_cuda_memcpy_h2d(
             dst: *mut c_void,
@@ -4771,6 +4806,776 @@ mod tests {
                 "in-place f32 B=1 mismatch rank={rank}"
             );
         }
+    }
+
+    unsafe extern "C" {
+        fn ds_moe_get_a_f16_ptr() -> *mut u16;
+        fn ds_cublaslt_get_main_act_ptrs(out_fp8: *mut *mut u8, out_sf: *mut *mut u8);
+        fn ds_cublaslt_get_aux_act_ptrs(out_fp8: *mut *mut u8, out_sf: *mut *mut u8);
+    }
+
+    struct ExtraActSnapshot {
+        f16: Vec<u16>,
+        fp8: Vec<u8>,
+        sf: Vec<u8>,
+    }
+
+    fn zero_extra_act_buffers(b: usize, out_extra: i32, stream: &CudaStream) {
+        const HIDDEN: usize = 5_120;
+        const SF_BYTES: usize = 40 * 512; // 128-row tile x 160 col blocks (covers all b <= 32)
+        let s = stream.raw();
+        if out_extra == 1 || out_extra == 3 {
+            // SAFETY: returns per-device persistent MoE FP16 scratch buffer (>= 64 * 6 * 5120 u16).
+            let f16_ptr = unsafe { ds_moe_get_a_f16_ptr() };
+            check_cuda(
+                // SAFETY: `f16_ptr` is live device memory on active GPU for at least `b * HIDDEN` u16s.
+                unsafe { ffi::ds_cuda_memset_async(f16_ptr.cast(), 0, b * HIDDEN * 2, s) },
+                "zero_extra_f16",
+            )
+            .expect("zero extra f16");
+        }
+        if out_extra == 2 || out_extra == 3 {
+            let mut fp8_ptr = std::ptr::null_mut();
+            let mut sf_ptr = std::ptr::null_mut();
+            if out_extra == 2 {
+                // SAFETY: out pointers are stack locals; initializes per-device cuBLASLt main scratch.
+                unsafe { ds_cublaslt_get_main_act_ptrs(&raw mut fp8_ptr, &raw mut sf_ptr) };
+            } else {
+                // SAFETY: out pointers are stack locals; initializes per-device cuBLASLt aux scratch.
+                unsafe { ds_cublaslt_get_aux_act_ptrs(&raw mut fp8_ptr, &raw mut sf_ptr) };
+            }
+            check_cuda(
+                // SAFETY: `fp8_ptr` is live device memory for at least `b * HIDDEN` bytes.
+                unsafe { ffi::ds_cuda_memset_async(fp8_ptr.cast(), 0, b * HIDDEN, s) },
+                "zero_extra_fp8",
+            )
+            .expect("zero extra fp8");
+            check_cuda(
+                // SAFETY: `sf_ptr` is live device memory for at least `SF_BYTES` scale bytes.
+                unsafe { ffi::ds_cuda_memset_async(sf_ptr.cast(), 0, SF_BYTES, s) },
+                "zero_extra_sf",
+            )
+            .expect("zero extra sf");
+        }
+    }
+
+    fn read_extra_act_buffers(b: usize, out_extra: i32, stream: &CudaStream) -> ExtraActSnapshot {
+        const HIDDEN: usize = 5_120;
+        const SF_BYTES: usize = 40 * 512;
+        let s = stream.raw();
+        let mut snap = ExtraActSnapshot {
+            f16: Vec::new(),
+            fp8: Vec::new(),
+            sf: Vec::new(),
+        };
+        if out_extra == 1 || out_extra == 3 {
+            snap.f16.resize(b * HIDDEN, 0u16);
+            // SAFETY: returns per-device persistent MoE FP16 scratch buffer.
+            let f16_ptr = unsafe { ds_moe_get_a_f16_ptr() };
+            check_cuda(
+                // SAFETY: `snap.f16` and `f16_ptr` are valid for `b * HIDDEN * 2` bytes.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        snap.f16.as_mut_ptr().cast(),
+                        f16_ptr.cast(),
+                        b * HIDDEN * 2,
+                        s,
+                    )
+                },
+                "d2h_extra_f16",
+            )
+            .expect("d2h extra f16");
+        }
+        if out_extra == 2 || out_extra == 3 {
+            snap.fp8.resize(b * HIDDEN, 0u8);
+            snap.sf.resize(SF_BYTES, 0u8);
+            let mut fp8_ptr = std::ptr::null_mut();
+            let mut sf_ptr = std::ptr::null_mut();
+            if out_extra == 2 {
+                // SAFETY: out pointers are stack locals.
+                unsafe { ds_cublaslt_get_main_act_ptrs(&raw mut fp8_ptr, &raw mut sf_ptr) };
+            } else {
+                // SAFETY: out pointers are stack locals.
+                unsafe { ds_cublaslt_get_aux_act_ptrs(&raw mut fp8_ptr, &raw mut sf_ptr) };
+            }
+            check_cuda(
+                // SAFETY: `snap.fp8` and `fp8_ptr` are valid for `b * HIDDEN` bytes.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        snap.fp8.as_mut_ptr().cast(),
+                        fp8_ptr.cast(),
+                        b * HIDDEN,
+                        s,
+                    )
+                },
+                "d2h_extra_fp8",
+            )
+            .expect("d2h extra fp8");
+            check_cuda(
+                // SAFETY: `snap.sf` and `sf_ptr` are valid for `SF_BYTES` bytes.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        snap.sf.as_mut_ptr().cast(),
+                        sf_ptr.cast(),
+                        SF_BYTES,
+                        s,
+                    )
+                },
+                "d2h_extra_sf",
+            )
+            .expect("d2h extra sf");
+        }
+        stream.sync().expect("sync extra snapshot");
+        snap
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps 4-GPU setup, bit-exact unfused-vs-fused verification across all out_extra modes, and synced CUDA-Graph benchmarking together per batch size"
+    )]
+    fn run_p2p_4gpu_fused_hc_5120_case(b: usize, topk: usize) {
+        const HIDDEN: usize = 5_120;
+        const HC_MULT: usize = 4;
+        const EPS: f32 = 1e-6;
+
+        let n_elems = b * HIDDEN;
+        let n_hc = b * HC_MULT * HIDDEN;
+        let mut h_indices = vec![0i32; b * topk];
+        for r in 0..b {
+            for sk in 0..topk {
+                h_indices[r * topk + sk] = d32((r * 17 + sk * 13 + 3) % 384);
+            }
+        }
+        let h_residual: Vec<u16> = (0..n_hc)
+            .map(|i| bf16::from_f32((sh(i % 41) - 20.0) * 0.03125).to_bits())
+            .collect();
+        let h_post_mix: Vec<f32> = (0..b * HC_MULT)
+            .map(|i| 0.4 + 0.15 * sh(i % 7))
+            .collect();
+        let h_comb_mix: Vec<f32> = (0..b * HC_MULT * HC_MULT)
+            .map(|i| 0.12 + 0.03 * sh((i * 5 + 1) % 11))
+            .collect();
+        let h_next_pre_mix: Vec<f32> = (0..b * HC_MULT)
+            .map(|i| 0.25 + 0.1 * sh((i * 3 + 2) % 9))
+            .collect();
+        let h_norm_weight: Vec<u16> = (0..HIDDEN)
+            .map(|i| bf16::from_f32(0.75 + (sh(i % 23) - 11.0) * 0.05).to_bits())
+            .collect();
+
+        let mut streams = Vec::with_capacity(4);
+        let mut d_in_bf16 = Vec::with_capacity(4);
+        let mut d_sub_out = Vec::with_capacity(4);
+        let mut d_partials = Vec::with_capacity(4);
+        let mut d_indices = Vec::with_capacity(4);
+        let mut d_residual = Vec::with_capacity(4);
+        let mut d_post_mix = Vec::with_capacity(4);
+        let mut d_comb_mix = Vec::with_capacity(4);
+        let mut d_next_pre_mix = Vec::with_capacity(4);
+        let mut d_norm_weight = Vec::with_capacity(4);
+        let mut d_out_hc = Vec::with_capacity(4);
+        let mut d_out_norm = Vec::with_capacity(4);
+
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`, matching `dev_count >= 4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let st = CudaStream::new().expect("create stream");
+            let h_in: Vec<u16> = (0..n_elems)
+                .map(|i| {
+                    let v = (sh(i % 31) - 15.0) * 0.0625 + (sh(rank) - 1.5) * 0.375;
+                    bf16::from_f32(v).to_bits()
+                })
+                .collect();
+            let h_part: Vec<f32> = (0..b * topk * HIDDEN)
+                .map(|i| {
+                    let sk = (i / HIDDEN) % topk;
+                    let col = i % HIDDEN;
+                    (sh(col % 19) - 9.0) * 0.03125 * (1.0 + 0.1 * sh(sk))
+                        + 0.05 * (sh(rank) + 1.0)
+                })
+                .collect();
+            d_in_bf16.push(DeviceBuf::from_slice(&h_in, &st).expect("upload in_bf16"));
+            d_sub_out.push(DeviceBuf::<u16>::alloc(n_elems).expect("alloc sub_out"));
+            d_partials.push(DeviceBuf::from_slice(&h_part, &st).expect("upload partials"));
+            d_indices.push(DeviceBuf::from_slice(&h_indices, &st).expect("upload indices"));
+            d_residual.push(DeviceBuf::from_slice(&h_residual, &st).expect("upload residual"));
+            d_post_mix.push(DeviceBuf::from_slice(&h_post_mix, &st).expect("upload post_mix"));
+            d_comb_mix.push(DeviceBuf::from_slice(&h_comb_mix, &st).expect("upload comb_mix"));
+            d_next_pre_mix
+                .push(DeviceBuf::from_slice(&h_next_pre_mix, &st).expect("upload next_pre_mix"));
+            d_norm_weight
+                .push(DeviceBuf::from_slice(&h_norm_weight, &st).expect("upload norm_weight"));
+            d_out_hc.push(DeviceBuf::<u16>::alloc(n_hc).expect("alloc out_hc"));
+            d_out_norm.push(DeviceBuf::<u16>::alloc(n_elems).expect("alloc out_norm"));
+            // Eagerly initialize persistent extra-output buffers before any CUDA Graph capture.
+            zero_extra_act_buffers(b, 2, &st);
+            zero_extra_act_buffers(b, 3, &st);
+            st.sync().expect("sync setup");
+            streams.push(st);
+        }
+
+        // 1. Verify 100% BIT-EXACT equality across out_extra in [0, 1, 2, 3] for BOTH plain BF16 and MoE partials.
+        let attn_extra = if b >= 2 { 3 } else { 0 };
+        let moe_extra = if b >= 2 { 2 } else { 0 };
+        let mut graph_ref_moe_hc = Vec::new();
+        let mut graph_ref_moe_norm = Vec::new();
+        for &is_moe in &[false, true] {
+            let kind = if is_moe { "moe_partials" } else { "bf16" };
+            for &out_extra in &[0i32, 1i32, 2i32, 3i32] {
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let s = streams[rank].raw();
+                    check_cuda(
+                        // SAFETY: `d_out_hc[rank]` has `n_hc` u16s on active GPU.
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                d_out_hc[rank].as_mut_ptr().cast(),
+                                0,
+                                n_hc * 2,
+                                s,
+                            )
+                        },
+                        "zero_hc",
+                    )
+                    .expect("zero hc");
+                    check_cuda(
+                        // SAFETY: `d_out_norm[rank]` has `n_elems` u16s on active GPU.
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                d_out_norm[rank].as_mut_ptr().cast(),
+                                0,
+                                n_elems * 2,
+                                s,
+                            )
+                        },
+                        "zero_norm",
+                    )
+                    .expect("zero norm");
+                    zero_extra_act_buffers(b, out_extra, &streams[rank]);
+                }
+                // Launch P2P AllReduce across all 4 GPUs back-to-back before queuing another CUDA module
+                // so CUDA lazy module loading on rank 0 can never block while rank 0 spins for peers!
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let s = streams[rank].raw();
+                    if is_moe {
+                        check_cuda(
+                            // SAFETY: buffers sized for `(b, HIDDEN, topk)` on `rank`, 4 ranks lockstep.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_bf16_moe_partials(
+                                    d32(rank),
+                                    d_in_bf16[rank].as_ptr(),
+                                    d_partials[rank].as_ptr(),
+                                    d_indices[rank].as_ptr(),
+                                    d_sub_out[rank].as_mut_ptr(),
+                                    d32(b),
+                                    d32(HIDDEN),
+                                    d32(topk),
+                                    s,
+                                )
+                            },
+                            "unfused_p2p_moe",
+                        )
+                        .expect("unfused p2p moe");
+                    } else {
+                        check_cuda(
+                            // SAFETY: buffers sized for `n_elems` on `rank`, 4 ranks lockstep.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_bf16(
+                                    d32(rank),
+                                    d_in_bf16[rank].as_ptr(),
+                                    std::ptr::null(),
+                                    d_sub_out[rank].as_mut_ptr(),
+                                    d32(n_elems),
+                                    s,
+                                )
+                            },
+                            "unfused_p2p_bf16",
+                        )
+                        .expect("unfused p2p bf16");
+                    }
+                }
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let s = streams[rank].raw();
+                    check_cuda(
+                        // SAFETY: buffers sized for `(b, 5120, hc=4)` on `rank`.
+                        unsafe {
+                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                d_sub_out[rank].as_ptr(),
+                                std::ptr::null_mut(),
+                                d_residual[rank].as_ptr(),
+                                d_post_mix[rank].as_ptr(),
+                                d_comb_mix[rank].as_ptr(),
+                                d_out_hc[rank].as_mut_ptr(),
+                                d_next_pre_mix[rank].as_ptr(),
+                                d_norm_weight[rank].as_ptr(),
+                                d_out_norm[rank].as_mut_ptr(),
+                                d32(b),
+                                0,
+                                0,
+                                out_extra,
+                                EPS,
+                                s,
+                            )
+                        },
+                        "unfused_hc_5120",
+                    )
+                    .expect("unfused hc 5120");
+                }
+                sync_all_ranks(&streams);
+
+                let mut ref_hc = Vec::with_capacity(4);
+                let mut ref_norm = Vec::with_capacity(4);
+                let mut ref_extra = Vec::with_capacity(4);
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let mut hc = vec![0u16; n_hc];
+                    let mut nm = vec![0u16; n_elems];
+                    d_out_hc[rank]
+                        .copy_to_host(&mut hc, &streams[rank])
+                        .expect("d2h ref hc");
+                    d_out_norm[rank]
+                        .copy_to_host(&mut nm, &streams[rank])
+                        .expect("d2h ref norm");
+                    let ex = read_extra_act_buffers(b, out_extra, &streams[rank]);
+                    ref_hc.push(hc);
+                    ref_norm.push(nm);
+                    ref_extra.push(ex);
+                }
+
+                // Now zero outputs and run the FUSED kernel across all 4 ranks back-to-back!
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let s = streams[rank].raw();
+                    check_cuda(
+                        // SAFETY: `d_out_hc[rank]` has `n_hc` u16s on active GPU.
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                d_out_hc[rank].as_mut_ptr().cast(),
+                                0,
+                                n_hc * 2,
+                                s,
+                            )
+                        },
+                        "zero_hc_fused",
+                    )
+                    .expect("zero hc fused");
+                    check_cuda(
+                        // SAFETY: `d_out_norm[rank]` has `n_elems` u16s on active GPU.
+                        unsafe {
+                            ffi::ds_cuda_memset_async(
+                                d_out_norm[rank].as_mut_ptr().cast(),
+                                0,
+                                n_elems * 2,
+                                s,
+                            )
+                        },
+                        "zero_norm_fused",
+                    )
+                    .expect("zero norm fused");
+                    zero_extra_act_buffers(b, out_extra, &streams[rank]);
+                }
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let s = streams[rank].raw();
+                    if is_moe {
+                        check_cuda(
+                            // SAFETY: all buffers sized for `(b, 5120, hc=4, topk)` on `rank`, 4 ranks lockstep.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                                    d32(rank),
+                                    d_in_bf16[rank].as_ptr(),
+                                    d_partials[rank].as_ptr(),
+                                    d_indices[rank].as_ptr(),
+                                    d_residual[rank].as_ptr(),
+                                    d_post_mix[rank].as_ptr(),
+                                    d_comb_mix[rank].as_ptr(),
+                                    d_out_hc[rank].as_mut_ptr(),
+                                    d_next_pre_mix[rank].as_ptr(),
+                                    d_norm_weight[rank].as_ptr(),
+                                    d_out_norm[rank].as_mut_ptr(),
+                                    d32(b),
+                                    d32(topk),
+                                    out_extra,
+                                    EPS,
+                                    s,
+                                )
+                            },
+                            "fused_p2p_moe_hc_5120",
+                        )
+                        .expect("fused p2p moe hc 5120");
+                    } else {
+                        check_cuda(
+                            // SAFETY: all buffers sized for `(b, 5120, hc=4)` on `rank`, 4 ranks lockstep.
+                            unsafe {
+                                ffi::ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+                                    d32(rank),
+                                    d_in_bf16[rank].as_ptr(),
+                                    d_residual[rank].as_ptr(),
+                                    d_post_mix[rank].as_ptr(),
+                                    d_comb_mix[rank].as_ptr(),
+                                    d_out_hc[rank].as_mut_ptr(),
+                                    d_next_pre_mix[rank].as_ptr(),
+                                    d_norm_weight[rank].as_ptr(),
+                                    d_out_norm[rank].as_mut_ptr(),
+                                    d32(b),
+                                    out_extra,
+                                    EPS,
+                                    s,
+                                )
+                            },
+                            "fused_p2p_bf16_hc_5120",
+                        )
+                        .expect("fused p2p bf16 hc 5120");
+                    }
+                }
+                sync_all_ranks(&streams);
+
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    let mut hc = vec![0u16; n_hc];
+                    let mut nm = vec![0u16; n_elems];
+                    d_out_hc[rank]
+                        .copy_to_host(&mut hc, &streams[rank])
+                        .expect("d2h got hc");
+                    d_out_norm[rank]
+                        .copy_to_host(&mut nm, &streams[rank])
+                        .expect("d2h got norm");
+                    let ex = read_extra_act_buffers(b, out_extra, &streams[rank]);
+                    assert_eq!(
+                        hc, ref_hc[rank],
+                        "out_hc bit-exact mismatch kind={kind} b={b} topk={topk} out_extra={out_extra} rank={rank}"
+                    );
+                    assert_eq!(
+                        nm, ref_norm[rank],
+                        "out_norm bit-exact mismatch kind={kind} b={b} topk={topk} out_extra={out_extra} rank={rank}"
+                    );
+                    assert_eq!(
+                        ex.f16, ref_extra[rank].f16,
+                        "out_f16 bit-exact mismatch kind={kind} b={b} topk={topk} out_extra={out_extra} rank={rank}"
+                    );
+                    assert_eq!(
+                        ex.fp8, ref_extra[rank].fp8,
+                        "out_fp8 bit-exact mismatch kind={kind} b={b} topk={topk} out_extra={out_extra} rank={rank}"
+                    );
+                    assert_eq!(
+                        ex.sf, ref_extra[rank].sf,
+                        "out_sf bit-exact mismatch kind={kind} b={b} topk={topk} out_extra={out_extra} rank={rank}"
+                    );
+                    assert_eq!(
+                        hc, ref_hc[0],
+                        "cross-rank out_hc mismatch kind={kind} b={b} out_extra={out_extra} rank={rank}"
+                    );
+                    assert_eq!(
+                        nm, ref_norm[0],
+                        "cross-rank out_norm mismatch kind={kind} b={b} out_extra={out_extra} rank={rank}"
+                    );
+                }
+                if is_moe && out_extra == moe_extra {
+                    graph_ref_moe_hc = ref_hc[0].clone();
+                    graph_ref_moe_norm = ref_norm[0].clone();
+                }
+            }
+        }
+
+        // 2. Synced 4-GPU CUDA-Graph timing: unfused pair vs fused kernel!
+        let mut g_unfused_bf16 = Vec::with_capacity(4);
+        let mut g_fused_bf16 = Vec::with_capacity(4);
+        let mut g_unfused_moe = Vec::with_capacity(4);
+        let mut g_fused_moe = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            g_unfused_bf16.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: buffers sized for `n_elems` on `rank`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16(
+                                d32(rank),
+                                d_in_bf16[rank].as_ptr(),
+                                std::ptr::null(),
+                                d_sub_out[rank].as_mut_ptr(),
+                                d32(n_elems),
+                                st.raw(),
+                            )
+                        },
+                        "g_unfused_bf16_ar",
+                    )?;
+                    check_cuda(
+                        // SAFETY: buffers sized for `(b, 5120, hc=4)` on `rank`.
+                        unsafe {
+                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                d_sub_out[rank].as_ptr(),
+                                std::ptr::null_mut(),
+                                d_residual[rank].as_ptr(),
+                                d_post_mix[rank].as_ptr(),
+                                d_comb_mix[rank].as_ptr(),
+                                d_out_hc[rank].as_mut_ptr(),
+                                d_next_pre_mix[rank].as_ptr(),
+                                d_norm_weight[rank].as_ptr(),
+                                d_out_norm[rank].as_mut_ptr(),
+                                d32(b),
+                                0,
+                                0,
+                                attn_extra,
+                                EPS,
+                                st.raw(),
+                            )
+                        },
+                        "g_unfused_bf16_hc",
+                    )
+                })
+                .expect("capture unfused bf16 graph"),
+            );
+            g_fused_bf16.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: buffers sized for `(b, 5120, hc=4)` on `rank`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+                                d32(rank),
+                                d_in_bf16[rank].as_ptr(),
+                                d_residual[rank].as_ptr(),
+                                d_post_mix[rank].as_ptr(),
+                                d_comb_mix[rank].as_ptr(),
+                                d_out_hc[rank].as_mut_ptr(),
+                                d_next_pre_mix[rank].as_ptr(),
+                                d_norm_weight[rank].as_ptr(),
+                                d_out_norm[rank].as_mut_ptr(),
+                                d32(b),
+                                attn_extra,
+                                EPS,
+                                st.raw(),
+                            )
+                        },
+                        "g_fused_bf16",
+                    )
+                })
+                .expect("capture fused bf16 graph"),
+            );
+            g_unfused_moe.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: buffers sized for `(b, HIDDEN, topk)` on `rank`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16_moe_partials(
+                                d32(rank),
+                                d_in_bf16[rank].as_ptr(),
+                                d_partials[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_sub_out[rank].as_mut_ptr(),
+                                d32(b),
+                                d32(HIDDEN),
+                                d32(topk),
+                                st.raw(),
+                            )
+                        },
+                        "g_unfused_moe_ar",
+                    )?;
+                    check_cuda(
+                        // SAFETY: buffers sized for `(b, 5120, hc=4)` on `rank`.
+                        unsafe {
+                            ffi::ds_hc_post_pre_rmsnorm_5120_bf16(
+                                d_sub_out[rank].as_ptr(),
+                                std::ptr::null_mut(),
+                                d_residual[rank].as_ptr(),
+                                d_post_mix[rank].as_ptr(),
+                                d_comb_mix[rank].as_ptr(),
+                                d_out_hc[rank].as_mut_ptr(),
+                                d_next_pre_mix[rank].as_ptr(),
+                                d_norm_weight[rank].as_ptr(),
+                                d_out_norm[rank].as_mut_ptr(),
+                                d32(b),
+                                0,
+                                0,
+                                moe_extra,
+                                EPS,
+                                st.raw(),
+                            )
+                        },
+                        "g_unfused_moe_hc",
+                    )
+                })
+                .expect("capture unfused moe graph"),
+            );
+            g_fused_moe.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: buffers sized for `(b, 5120, hc=4, topk)` on `rank`.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                                d32(rank),
+                                d_in_bf16[rank].as_ptr(),
+                                d_partials[rank].as_ptr(),
+                                d_indices[rank].as_ptr(),
+                                d_residual[rank].as_ptr(),
+                                d_post_mix[rank].as_ptr(),
+                                d_comb_mix[rank].as_ptr(),
+                                d_out_hc[rank].as_mut_ptr(),
+                                d_next_pre_mix[rank].as_ptr(),
+                                d_norm_weight[rank].as_ptr(),
+                                d_out_norm[rank].as_mut_ptr(),
+                                d32(b),
+                                d32(topk),
+                                moe_extra,
+                                EPS,
+                                st.raw(),
+                            )
+                        },
+                        "g_fused_moe",
+                    )
+                })
+                .expect("capture fused moe graph"),
+            );
+        }
+
+        let unfused_bf16_us = time_4gpu_graphs(&g_unfused_bf16, &streams, 20, 100);
+        let fused_bf16_us = time_4gpu_graphs(&g_fused_bf16, &streams, 20, 100);
+        let unfused_moe_us = time_4gpu_graphs(&g_unfused_moe, &streams, 20, 100);
+        let fused_moe_us = time_4gpu_graphs(&g_fused_moe, &streams, 20, 100);
+
+        // Verify 100% bit-exact outputs remain intact after 120 back-to-back CUDA-Graph replays!
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let mut hc = vec![0u16; n_hc];
+            let mut nm = vec![0u16; n_elems];
+            d_out_hc[rank]
+                .copy_to_host(&mut hc, &streams[rank])
+                .expect("d2h post-graph hc");
+            d_out_norm[rank]
+                .copy_to_host(&mut nm, &streams[rank])
+                .expect("d2h post-graph norm");
+            assert_eq!(
+                hc, graph_ref_moe_hc,
+                "post-CUDA-Graph replay out_hc mismatch b={b} topk={topk} rank={rank}"
+            );
+            assert_eq!(
+                nm, graph_ref_moe_norm,
+                "post-CUDA-Graph replay out_norm mismatch b={b} topk={topk} rank={rank}"
+            );
+        }
+
+        eprintln!(
+            "P2P+HC5120 4-GPU b={b:2} topk={topk}: bf16(ex={attn_extra}) unfused={unfused_bf16_us:.2}us fused={fused_bf16_us:.2}us delta={:+.2}us | moe(ex={moe_extra}) unfused={unfused_moe_us:.2}us fused={fused_moe_us:.2}us delta={:+.2}us",
+            fused_bf16_us - unfused_bf16_us,
+            fused_moe_us - unfused_moe_us,
+        );
+    }
+
+    fn assert_p2p_fused_hc_5120_preconditions() {
+        // Verify range guards (`n_tokens == 0`, `n_tokens == 33`, `out_extra == 4`) with valid
+        // non-null device pointers so range checks are tested independently of null checks.
+        // SAFETY: device 0 is valid (`dev_count >= 4`).
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let mut act_buf = DeviceBuf::<u16>::alloc(16).expect("alloc act_buf");
+        let mix_buf = DeviceBuf::<f32>::alloc(16).expect("alloc mix_buf");
+        let idx_buf = DeviceBuf::<i32>::alloc(16).expect("alloc idx_buf");
+        for &(n_tokens, out_extra, label) in &[
+            (0i32, 0i32, "n_tokens=0"),
+            (33i32, 0i32, "n_tokens=33"),
+            (1i32, 4i32, "out_extra=4"),
+        ] {
+            // SAFETY: invalid range arguments return `cudaErrorInvalidValue` before launching any kernel.
+            let rc_bf16 = unsafe {
+                ffi::ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+                    0,
+                    act_buf.as_ptr(),
+                    act_buf.as_ptr(),
+                    mix_buf.as_ptr(),
+                    mix_buf.as_ptr(),
+                    act_buf.as_mut_ptr(),
+                    mix_buf.as_ptr(),
+                    act_buf.as_ptr(),
+                    act_buf.as_mut_ptr(),
+                    n_tokens,
+                    out_extra,
+                    1e-6,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(
+                rc_bf16, 0,
+                "{label} with valid pointers must return cudaErrorInvalidValue (bf16)"
+            );
+            // SAFETY: invalid range arguments return `cudaErrorInvalidValue` before launching any kernel.
+            let rc_moe = unsafe {
+                ffi::ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+                    0,
+                    act_buf.as_ptr(),
+                    mix_buf.as_ptr(),
+                    idx_buf.as_ptr(),
+                    act_buf.as_ptr(),
+                    mix_buf.as_ptr(),
+                    mix_buf.as_ptr(),
+                    act_buf.as_mut_ptr(),
+                    mix_buf.as_ptr(),
+                    act_buf.as_ptr(),
+                    act_buf.as_mut_ptr(),
+                    n_tokens,
+                    6,
+                    out_extra,
+                    1e-6,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(
+                rc_moe, 0,
+                "{label} with valid pointers must return cudaErrorInvalidValue (moe)"
+            );
+        }
+    }
+
+    #[test]
+    fn test_p2p_4gpu_fused_hc_post_pre_rmsnorm_5120_exact_and_bench() {
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            return;
+        }
+        let _restore = RestoreDev0;
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init");
+
+        assert_p2p_fused_hc_5120_preconditions();
+
+        // Backbone shapes (`topk=6`): One-Shot (b=1), Two-Shot SYNC_STEPS=false (b=2,5,6), SYNC_STEPS=true (b=12).
+        for &b in &[1usize, 2usize, 5usize, 6usize, 12usize] {
+            run_p2p_4gpu_fused_hc_5120_case(b, 6);
+        }
+        // DSpark shape (`b=5, topk=3`):
+        run_p2p_4gpu_fused_hc_5120_case(5, 3);
     }
 
     #[test]

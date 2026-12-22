@@ -293,12 +293,13 @@ impl Gb300ModelRunner {
         };
         validate_forward_step_inputs(token_ids, pos_ids, self.scratch.max_batch, max_pos_len)?;
         let b = token_ids.len();
-        let mut next_tokens = vec![0u32; b];
+        let mut next_tokens = if self.tp.rank == 0 {
+            vec![0u32; b]
+        } else {
+            Vec::new()
+        };
         if let Some(ref followers) = self.tp_followers {
-            followers.send_all(|| tp4::TpCmd::ForwardStep {
-                token_ids: token_ids.to_vec(),
-                pos_ids: pos_ids.to_vec(),
-            })?;
+            followers.send_forward_step(token_ids, pos_ids)?;
         }
 
         let local_res = (|| -> Result<()> {
@@ -371,19 +372,36 @@ impl Gb300ModelRunner {
         top_ps: &[f32],
         rng_state: &mut u64,
     ) -> Result<Vec<u32>> {
-        let mut per_row = vec![0u64; token_ids.len()];
-        for r in &mut per_row {
-            *r = init_rng_state(None, rng_state);
+        let b = token_ids.len();
+        if b <= tp4::INLINE_STEP_CAP {
+            let mut per_row = [0u64; tp4::INLINE_STEP_CAP];
+            for r in &mut per_row[..b] {
+                *r = init_rng_state(None, rng_state);
+            }
+            self.forward_real_step_per_seq_rng(
+                token_ids,
+                pos_ids,
+                seq_slots,
+                engram_histories,
+                temperatures,
+                top_ps,
+                &mut per_row[..b],
+            )
+        } else {
+            let mut per_row = vec![0u64; b];
+            for r in &mut per_row {
+                *r = init_rng_state(None, rng_state);
+            }
+            self.forward_real_step_per_seq_rng(
+                token_ids,
+                pos_ids,
+                seq_slots,
+                engram_histories,
+                temperatures,
+                top_ps,
+                &mut per_row,
+            )
         }
-        self.forward_real_step_per_seq_rng(
-            token_ids,
-            pos_ids,
-            seq_slots,
-            engram_histories,
-            temperatures,
-            top_ps,
-            &mut per_row,
-        )
     }
 
     /// Stages optional per-row `llguidance` allowed-token bitmasks for the upcoming decode batch.
@@ -420,10 +438,6 @@ impl Gb300ModelRunner {
         clippy::too_many_arguments,
         reason = "the per-row decode step needs the row shape, positions, KV table and stream in one call site"
     )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     pub fn forward_real_step_per_seq_rng(
         &mut self,
         token_ids: &[u32],
@@ -451,13 +465,9 @@ impl Gb300ModelRunner {
         )
     }
 
-    /// Runs a full 40-layer decode/verify step with Layer-39 P2P logits AllGather fused inside
+    /// Runs a full 40-layer decode/verify step with Layer-39 P2P logits `AllGather` fused inside
     /// `real_allgather_graphs[&b]` (leaves full `[b, VOCAB_SIZE]` logits in `scratch.logits` without
     /// sampling or running a dead argmax + extra `TpCmd::AllGatherLogits` round-trip).
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors forward_real_step_per_seq_rng inputs for batched stochastic DSpark verify"
-    )]
     pub(super) fn forward_real_step_allgather_only(
         &mut self,
         token_ids: &[u32],
@@ -466,20 +476,37 @@ impl Gb300ModelRunner {
         engram_histories: &[[i64; 3]],
     ) -> Result<()> {
         let b = token_ids.len();
-        let zero_temps = vec![0.0f32; b];
-        let one_top_ps = vec![1.0f32; b];
-        let mut dummy_rng = vec![0u64; b];
-        let _ = self.forward_real_step_impl(
-            token_ids,
-            pos_ids,
-            seq_slots,
-            engram_histories,
-            &zero_temps,
-            &one_top_ps,
-            &mut dummy_rng,
-            true,
-            None,
-        )?;
+        if b <= tp4::INLINE_STEP_CAP {
+            let zero_temps = [0.0f32; tp4::INLINE_STEP_CAP];
+            let one_top_ps = [1.0f32; tp4::INLINE_STEP_CAP];
+            let mut dummy_rng = [0u64; tp4::INLINE_STEP_CAP];
+            let _ = self.forward_real_step_impl(
+                token_ids,
+                pos_ids,
+                seq_slots,
+                engram_histories,
+                &zero_temps[..b],
+                &one_top_ps[..b],
+                &mut dummy_rng[..b],
+                true,
+                None,
+            )?;
+        } else {
+            let zero_temps = vec![0.0f32; b];
+            let one_top_ps = vec![1.0f32; b];
+            let mut dummy_rng = vec![0u64; b];
+            let _ = self.forward_real_step_impl(
+                token_ids,
+                pos_ids,
+                seq_slots,
+                engram_histories,
+                &zero_temps,
+                &one_top_ps,
+                &mut dummy_rng,
+                true,
+                None,
+            )?;
+        }
         Ok(())
     }
 
@@ -511,6 +538,7 @@ impl Gb300ModelRunner {
         allgather_logits: bool,
         explicit_epoch: Option<u32>,
     ) -> Result<Vec<u32>> {
+        static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         ensure!(
             rng_states.len() == token_ids.len(),
             "rng_states len {} != token_ids len {}",
@@ -555,7 +583,6 @@ impl Gb300ModelRunner {
             self.real_graphs.contains_key(&b)
         };
         if has_graph {
-            static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             let prof = self.tp.rank == 0 && *PROF_STEP.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
             let t_s0 = if prof { Some(std::time::Instant::now()) } else { None };
             if !self.pending_swaps.is_empty() {
@@ -566,14 +593,14 @@ impl Gb300ModelRunner {
                 uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
             }
             if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealStep {
-                    token_ids: token_ids.to_vec(),
-                    pos_ids: pos_ids.to_vec(),
-                    seq_slots: seq_slots.to_vec(),
-                    engram_histories: engram_histories.to_vec(),
-                    temperatures: temperatures.to_vec(),
-                    top_ps: top_ps.to_vec(),
-                    rng_states: rng_states.to_vec(),
+                followers.send_forward_real_step(&tp4::ForwardRealStepView {
+                    token_ids,
+                    pos_ids,
+                    seq_slots,
+                    engram_histories,
+                    temperatures,
+                    top_ps,
+                    rng_states,
                     allgather_logits: use_ag_graph,
                     engram_epoch: epoch,
                 })?;
@@ -638,11 +665,16 @@ impl Gb300ModelRunner {
                 if let Some(t) = te1 { t_e1_us = t.elapsed().as_micros(); }
                 guard.done1 = true;
             } else if !self.engram_external_feeder {
-                // SAFETY: unblock any wait flag when Engram tables are disabled.
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                // SAFETY: `rp` points to word 0 of the runner's live 2-word pinned host ready flag array.
                 unsafe {
-                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
                     uva_store_release(rp, epoch);
-                    uva_store_release(rp.add(1), epoch);
+                }
+                // SAFETY: `rp` points to a 2-word pinned host array, so `.add(1)` is in-bounds.
+                let rp1 = unsafe { rp.add(1) };
+                // SAFETY: `rp1` points to word 1 of the runner's live 2-word pinned host ready flag array.
+                unsafe {
+                    uva_store_release(rp1, epoch);
                 }
                 if let Some(ref followers) = self.tp_followers {
                     followers.signal_engram_ready(0, epoch);
@@ -659,19 +691,20 @@ impl Gb300ModelRunner {
                 Ok(())
             };
             sync_res.and(follow_res)?;
-            if let (Some(ts0), Some(tl), Some(tps), Some(tpos)) = (t_s0, t_launched, t_pre_sync, t_post_sync) {
-                if (epoch % 16) == 0 {
-                    tracing::info!(
-                        b,
-                        total_us = ts0.elapsed().as_micros(),
-                        launch_us = tl.duration_since(ts0).as_micros(),
-                        engram0_us = t_e0_us,
-                        engram1_us = t_e1_us,
-                        wait_gpu_us = tpos.duration_since(tps).as_micros(),
-                        wait_follow_us = tpos.elapsed().as_micros(),
-                        "PROFILE_DECODE_STEP"
-                    );
-                }
+            if let (Some(ts0), Some(tl), Some(tps), Some(tpos)) =
+                (t_s0, t_launched, t_pre_sync, t_post_sync)
+                && epoch.is_multiple_of(16)
+            {
+                tracing::info!(
+                    b,
+                    total_us = ts0.elapsed().as_micros(),
+                    launch_us = tl.duration_since(ts0).as_micros(),
+                    engram0_us = t_e0_us,
+                    engram1_us = t_e1_us,
+                    wait_gpu_us = tpos.duration_since(tps).as_micros(),
+                    wait_follow_us = tpos.elapsed().as_micros(),
+                    "PROFILE_DECODE_STEP"
+                );
             }
         } else {
             // Commit `epoch` before `populate_decode_engram_layer` can publish `epoch` into
@@ -694,22 +727,27 @@ impl Gb300ModelRunner {
                 followers.signal_engram_ready(1, epoch);
             }
             if !self.engram_external_feeder {
-                // SAFETY: `rp` holds 2 pinned host flag words owned by this runner.
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                // SAFETY: `rp` points to word 0 of the runner's live 2-word pinned host ready flag array.
                 unsafe {
-                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
                     uva_store_release(rp, epoch);
-                    uva_store_release(rp.add(1), epoch);
+                }
+                // SAFETY: `rp` points to a 2-word pinned host array, so `.add(1)` is in-bounds.
+                let rp1 = unsafe { rp.add(1) };
+                // SAFETY: `rp1` points to word 1 of the runner's live 2-word pinned host ready flag array.
+                unsafe {
+                    uva_store_release(rp1, epoch);
                 }
             }
             if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealStep {
-                    token_ids: token_ids.to_vec(),
-                    pos_ids: pos_ids.to_vec(),
-                    seq_slots: seq_slots.to_vec(),
-                    engram_histories: engram_histories.to_vec(),
-                    temperatures: temperatures.to_vec(),
-                    top_ps: top_ps.to_vec(),
-                    rng_states: rng_states.to_vec(),
+                followers.send_forward_real_step(&tp4::ForwardRealStepView {
+                    token_ids,
+                    pos_ids,
+                    seq_slots,
+                    engram_histories,
+                    temperatures,
+                    top_ps,
+                    rng_states,
                     allgather_logits: use_ag_graph,
                     engram_epoch: epoch,
                 })?;
@@ -782,7 +820,12 @@ impl Gb300ModelRunner {
             self.step_async_hot_swap(max_sw, min_h)?;
         }
 
-        let mut next_tokens = vec![0u32; b];
+        let mut next_tokens =
+            if self.tp.rank == 0 && !(use_ag_graph && temperatures.iter().all(|&t| t <= 1e-4)) {
+                vec![0u32; b]
+            } else {
+                Vec::new()
+            };
         let mask_rows = self.logit_mask_rows;
         self.logit_mask_rows = 0;
         let force_full = self.force_full_logits;
@@ -984,11 +1027,11 @@ impl Gb300ModelRunner {
 
         if has_graph {
             if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealVerifyProbB6 {
-                    token_ids: *token_ids,
-                    pos_ids: *pos_ids,
-                    seq_slots: *seq_slots,
-                    engram_histories: *engram_histories,
+                followers.send_forward_real_verify_prob_b6(&tp4::ForwardRealVerifyProbB6View {
+                    token_ids,
+                    pos_ids,
+                    seq_slots,
+                    engram_histories,
                     temperature,
                     top_p,
                     rng_state: rng_snapshot,
@@ -1086,19 +1129,24 @@ impl Gb300ModelRunner {
                 followers.signal_engram_ready(1, epoch);
             }
             if !self.engram_external_feeder {
-                // SAFETY: `rp` holds 2 pinned host flag words owned by this runner.
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                // SAFETY: `rp` points to word 0 of the runner's live 2-word pinned host ready flag array.
                 unsafe {
-                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
                     uva_store_release(rp, epoch);
-                    uva_store_release(rp.add(1), epoch);
+                }
+                // SAFETY: `rp` points to a 2-word pinned host array, so `.add(1)` is in-bounds.
+                let rp1 = unsafe { rp.add(1) };
+                // SAFETY: `rp1` points to word 1 of the runner's live 2-word pinned host ready flag array.
+                unsafe {
+                    uva_store_release(rp1, epoch);
                 }
             }
             if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealVerifyProbB6 {
-                    token_ids: *token_ids,
-                    pos_ids: *pos_ids,
-                    seq_slots: *seq_slots,
-                    engram_histories: *engram_histories,
+                followers.send_forward_real_verify_prob_b6(&tp4::ForwardRealVerifyProbB6View {
+                    token_ids,
+                    pos_ids,
+                    seq_slots,
+                    engram_histories,
                     temperature,
                     top_p,
                     rng_state: rng_snapshot,
@@ -1217,13 +1265,13 @@ impl Gb300ModelRunner {
                 uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
             }
             if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
-                    token_ids: token_ids.to_vec(),
-                    pos_ids: pos_ids.to_vec(),
-                    seq_slots: seq_slots.to_vec(),
-                    engram_histories: engram_histories.to_vec(),
-                    engram_epoch: epoch,
-                })?;
+                followers.send_forward_real_prefill_step(
+                    token_ids,
+                    pos_ids,
+                    seq_slots,
+                    engram_histories,
+                    epoch,
+                )?;
             }
             self.engram_epoch = epoch;
             if let Err(err) = self.real_prefill_graphs[&b].launch(&self.stream) {
@@ -1307,21 +1355,26 @@ impl Gb300ModelRunner {
                 followers.signal_engram_ready(1, epoch);
             }
             if !self.engram_external_feeder {
-                // SAFETY: `rp` holds 2 pinned host flag words owned by this runner.
+                let rp = self.scratch.d_engram_ready.as_mut_ptr();
+                // SAFETY: `rp` points to word 0 of the runner's live 2-word pinned host ready flag array.
                 unsafe {
-                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
                     uva_store_release(rp, epoch);
-                    uva_store_release(rp.add(1), epoch);
+                }
+                // SAFETY: `rp` points to a 2-word pinned host array, so `.add(1)` is in-bounds.
+                let rp1 = unsafe { rp.add(1) };
+                // SAFETY: `rp1` points to word 1 of the runner's live 2-word pinned host ready flag array.
+                unsafe {
+                    uva_store_release(rp1, epoch);
                 }
             }
             if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
-                    token_ids: token_ids.to_vec(),
-                    pos_ids: pos_ids.to_vec(),
-                    seq_slots: seq_slots.to_vec(),
-                    engram_histories: engram_histories.to_vec(),
-                    engram_epoch: epoch,
-                })?;
+                followers.send_forward_real_prefill_step(
+                    token_ids,
+                    pos_ids,
+                    seq_slots,
+                    engram_histories,
+                    epoch,
+                )?;
             }
             let local_res = (|| -> Result<()> {
                 self.record_real_prefill_step(b, &self.stream)?;

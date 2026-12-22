@@ -43,9 +43,9 @@ static size_t g_p2p_sync_step_min_bytes = 96ULL * 1024ULL;
 
 struct P2pPeerTable {
     void*     recv_buf[P2P_MAX_RANKS];   // recv_buf[dst] on GPU dst: [2 banks][4 senders][P2P_SLOT_BYTES]
-    uint32_t* arrived[P2P_MAX_RANKS];    // arrived[dst] on GPU dst: [P2P_MAX_PHASES][2 banks][4 senders]
+    uint64_t* arrived[P2P_MAX_RANKS];    // arrived[dst] on GPU dst: [P2P_MAX_PHASES][2 banks][4 senders]
     uint32_t* local_done;                // [P2P_MAX_PHASES] per-GPU CTA arrival counters
-    uint32_t* local_epoch;               // [1] per-GPU monotonic epoch counter (device-side, CG-safe!)
+    uint64_t* local_epoch;               // [1] per-GPU monotonic 64-bit epoch counter (device-side, CG-safe!)
     int       rank;
     int       world_size;
 };
@@ -54,9 +54,9 @@ struct P2pContext {
     int       world_size = 0;
     int       device_ids[P2P_MAX_RANKS] = {-1, -1, -1, -1};
     void*     recv_buf[P2P_MAX_RANKS] = {};
-    uint32_t* arrived[P2P_MAX_RANKS] = {};
+    uint64_t* arrived[P2P_MAX_RANKS] = {};
     uint32_t* local_done[P2P_MAX_RANKS] = {};
-    uint32_t* local_epoch[P2P_MAX_RANKS] = {};
+    uint64_t* local_epoch[P2P_MAX_RANKS] = {};
     bool      initialized = false;
 };
 
@@ -69,13 +69,13 @@ __device__ __forceinline__ uint32_t p2p_atom_sys_add(uint32_t* p, uint32_t v) {
     return old;
 }
 
-__device__ __forceinline__ void p2p_st_release_sys(uint32_t* p, uint32_t v) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" :: "l"(p), "r"(v) : "memory");
+__device__ __forceinline__ void p2p_st_release_sys(uint64_t* p, uint64_t v) {
+    asm volatile("st.release.sys.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
 }
 
-__device__ __forceinline__ uint32_t p2p_ld_acquire_sys(const uint32_t* p) {
-    uint32_t v;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
+__device__ __forceinline__ uint64_t p2p_ld_acquire_sys(const uint64_t* p) {
+    uint64_t v;
+    asm volatile("ld.acquire.sys.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
     return v;
 }
 
@@ -110,23 +110,25 @@ __device__ __forceinline__ void p2p_st128_wt(uint4* p, uint4 v) {
                  :: "l"(p), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w) : "memory");
 }
 
-template <bool BACKOFF = false>
-__device__ __forceinline__ void p2p_barrier_phase(
+__device__ __forceinline__ void p2p_barrier_signal(
     P2pPeerTable& pt,
     int phase,
     int bank,
-    uint32_t epoch,
+    uint64_t epoch,
     int n_ctas,
-    bool bump_epoch) {
+    bool bump_epoch,
+    bool active_writer = true) {
     const int rank = pt.rank;
     const int ws = pt.world_size;
-    uint32_t* const* flags = pt.arrived;
+    uint64_t* const* flags = pt.arrived;
     const int phase_off = (phase * P2P_BANKS + bank) * P2P_MAX_RANKS;
-    // Every thread in every CTA orders its posted remote PCIe writes (`st.global.wt`) to
+    // Every writer thread in every CTA orders its posted remote PCIe writes (`st.global.wt`) to
     // system scope via `fence.acq_rel.sys` before thread 0 signals CTA arrival on
     // `pt.local_done[phase]` (`atom.global.acq_rel.sys`), and the last CTA publishes to peers via
     // `st.release.sys` (which already carries release-sys semantics without a redundant 2nd fence).
-    asm volatile("fence.acq_rel.sys;" ::: "memory");
+    if (active_writer) {
+        asm volatile("fence.acq_rel.sys;" ::: "memory");
+    }
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t old = (n_ctas == 1) ? 0u : p2p_atom_sys_add(&pt.local_done[phase], 1u);
@@ -143,11 +145,24 @@ __device__ __forceinline__ void p2p_barrier_phase(
             }
             p2p_st_release_sys(&flags[rank][flag_base], epoch);
         }
-        const uint32_t* my_flags = &flags[rank][phase_off];
+    }
+}
+
+template <bool BACKOFF = false>
+__device__ __forceinline__ void p2p_barrier_wait(
+    P2pPeerTable& pt,
+    int phase,
+    int bank,
+    uint64_t epoch) {
+    const int rank = pt.rank;
+    const int ws = pt.world_size;
+    const int phase_off = (phase * P2P_BANKS + bank) * P2P_MAX_RANKS;
+    if (threadIdx.x == 0) {
+        const uint64_t* my_flags = &pt.arrived[rank][phase_off];
 #pragma unroll
         for (int p = 0; p < P2P_MAX_RANKS; ++p) {
             if (p < ws) {
-                while (static_cast<int32_t>(p2p_ld_acquire_sys(&my_flags[p]) - epoch) < 0) {
+                while (static_cast<int64_t>(p2p_ld_acquire_sys(&my_flags[p]) - epoch) < 0) {
                     if constexpr (BACKOFF) {
                         __nanosleep(64);
                     }
@@ -156,6 +171,19 @@ __device__ __forceinline__ void p2p_barrier_phase(
         }
     }
     __syncthreads();
+}
+
+template <bool BACKOFF = false>
+__device__ __forceinline__ void p2p_barrier_phase(
+    P2pPeerTable& pt,
+    int phase,
+    int bank,
+    uint64_t epoch,
+    int n_ctas,
+    bool bump_epoch,
+    bool active_writer = true) {
+    p2p_barrier_signal(pt, phase, bank, epoch, n_ctas, bump_epoch, active_writer);
+    p2p_barrier_wait<BACKOFF>(pt, phase, bank, epoch);
 }
 
 // =============================================================================
@@ -173,11 +201,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_oneshot_bf16_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n8 = n_elems >> 3;
     const uint4* src4 = reinterpret_cast<const uint4*>(in_bf16);
@@ -293,11 +321,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_bf16_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n8 = n_elems >> 3;
     const int slice8 = (n8 + ws - 1) / ws;
@@ -458,11 +486,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_oneshot_f32_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n4 = n_elems >> 2;
     const uint4* src4 = reinterpret_cast<const uint4*>(in_f32);
@@ -547,11 +575,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_f32_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n4 = n_elems >> 2;
     const int slice4 = (n4 + ws - 1) / ws;
@@ -725,11 +753,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_f32_via_bf16_ker
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n8 = n_elems >> 3;
     const int slice8 = (n8 + ws - 1) / ws;
@@ -890,17 +918,17 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_f32_via_bf16_ker
 //    and AllReduces across all 4 GPUs in 1 launch (eliminates 40 memsets + 40
 //    add launches + all atomicAdd non-determinism!).
 // =============================================================================
-__device__ __forceinline__ uint4 p2p_combine_shared_and_owned_partials_bf16(
-    const uint4* __restrict__ shared4,
-    const float* __restrict__ moe_partials_f32,
-    const int32_t* __restrict__ moe_indices,
-    int elem8_idx,
+__device__ __forceinline__ uint4 p2p_combine_shared_and_owned_partials_bf16_rc(
+    const uint4* shared4,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    int row,
+    int col8,
     int hidden_dim8,
     int topk,
     int rank,
     int ws) {
-    const int row = elem8_idx / hidden_dim8;
-    const int col8 = elem8_idx - row * hidden_dim8;
+    const int elem8_idx = row * hidden_dim8 + col8;
     uint4 sv = p2p_ld128_nc(shared4 + elem8_idx);
     const __nv_bfloat162* sb2 = reinterpret_cast<const __nv_bfloat162*>(&sv);
     float acc[8];
@@ -932,6 +960,21 @@ __device__ __forceinline__ uint4 p2p_combine_shared_and_owned_partials_bf16(
     return out_v;
 }
 
+__device__ __forceinline__ uint4 p2p_combine_shared_and_owned_partials_bf16(
+    const uint4* __restrict__ shared4,
+    const float* __restrict__ moe_partials_f32,
+    const int32_t* __restrict__ moe_indices,
+    int elem8_idx,
+    int hidden_dim8,
+    int topk,
+    int rank,
+    int ws) {
+    const int row = elem8_idx / hidden_dim8;
+    const int col8 = elem8_idx - row * hidden_dim8;
+    return p2p_combine_shared_and_owned_partials_bf16_rc(
+        shared4, moe_partials_f32, moe_indices, row, col8, hidden_dim8, topk, rank, ws);
+}
+
 __global__ void __launch_bounds__(256, 2) p2p_allreduce_oneshot_bf16_moe_partials_kernel(
     const uint16_t* __restrict__ shared_bf16,
     const float* __restrict__ moe_partials_f32,
@@ -947,11 +990,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_oneshot_bf16_moe_partial
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n8 = n_elems >> 3;
     const int hidden_dim8 = hidden_dim >> 3;
@@ -1038,11 +1081,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_bf16_moe_partial
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n8 = n_elems >> 3;
     const int hidden_dim8 = hidden_dim >> 3;
@@ -1209,11 +1252,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allreduce_twoshot_f32_moe_partials
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n4 = n_elems >> 2;
     const int hidden_dim4 = hidden_dim >> 2;
@@ -1349,11 +1392,11 @@ __global__ void p2p_argmax_reduce_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
     const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
     const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
 
@@ -1408,11 +1451,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allgather_logits_f32_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int n4 = (m * local_vocab) >> 2;
     const uint4* src4 = reinterpret_cast<const uint4*>(local_logits);
@@ -1470,11 +1513,11 @@ __global__ void __launch_bounds__(256, 2) p2p_allgather_rows_i32_kernel(
     const int rank = pt.rank;
     const int ws = pt.world_size;
 
-    __shared__ uint32_t s_epoch;
-    if (tid == 0) s_epoch = pt.local_epoch[0] + 1u;
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
     __syncthreads();
-    const uint32_t epoch = s_epoch;
-    const int bank = static_cast<int>(epoch & 1u);
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
 
     const int row4 = row_elems >> 2;
     const int my_r0 = min(total_rows, rank * chunk_rows);
@@ -1561,6 +1604,804 @@ __global__ void p2p_sum_f32_moe_partials_ws1_kernel(
         moe_partials_f32, moe_indices, i, hidden_dim4, topk, 0, 1);
 }
 
+// =============================================================================
+// 9. Fused 4-GPU P2P AllReduce + hc_post_pre_rmsnorm_5120 (EXP #14)
+//    Fuses 84/86 P2P AllReduces per speculative step directly into the hc_post + hc_pre + RMSNorm
+//    (+ optional F16 / MXFP8) epilogue in registers, eliminating sub_out GDDR7 round-trips!
+//    - Path 1 (b == 1, 1 CTA x 640t): One-Shot push (bypasses atom.add in barrier).
+//    - Path 2 (3 <= b <= 9, <96 KiB, SYNC_STEPS=false, b CTAs x 320t): Hybrid flat Two-Shot
+//      (256t P2P 4096B/CTA WC bursts + register-only 2-pass x 320t epilogue, exact s_warp[0..19]).
+//    - Path 3 (b == 2 or 10 <= b <= 32 SYNC_STEPS=true, b CTAs x 640t): Token-quarter SMEM
+//      Two-Shot (160 uint4s/tok/rank = exact 640 / 4, s_own[160] SMEM, 1-pass 640t epilogue).
+//    - 100% bit-exact vs unfused ds_p2p_allreduce_* + ds_hc_post_pre_rmsnorm_5120_bf16.
+// =============================================================================
+extern "C" __half* ds_moe_get_a_f16_ptr();
+extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+extern "C" void ds_cublaslt_get_aux_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
+
+template <bool WRITE_F16, bool WRITE_MXFP8>
+__device__ __forceinline__ void p2p_hc_post_pre_rmsnorm_5120_epilogue(
+    uint4 su,
+    const uint16_t* residual,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    uint16_t* out_hc,
+    const float* __restrict__ next_pre_mix,
+    const uint16_t* __restrict__ norm_weight,
+    uint16_t* __restrict__ out_norm,
+    __half* __restrict__ out_f16,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_sf,
+    int tok,
+    int tid,
+    float eps) {
+    constexpr int DIM = 5120;
+    constexpr int DIM8 = 640;
+
+    const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * 4 * DIM);
+    const float* post = post_mix + static_cast<size_t>(tok) * 4;
+    const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
+    const float* pm = next_pre_mix + static_cast<size_t>(tok) * 4;
+    uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * 4 * DIM);
+
+    const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
+    uint4 r0 = __ldg(rt4 + tid);
+    uint4 r1 = __ldg(rt4 + DIM8 + tid);
+    uint4 r2 = __ldg(rt4 + 2 * DIM8 + tid);
+    uint4 r3 = __ldg(rt4 + 3 * DIM8 + tid);
+    const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
+    const __nv_bfloat162* rb3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
+
+    float2 sv[4], v0[4], v1[4], v2[4], v3[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sv[j] = __bfloat1622float2(sb[j]);
+        v0[j] = __bfloat1622float2(rb0[j]);
+        v1[j] = __bfloat1622float2(rb1[j]);
+        v2[j] = __bfloat1622float2(rb2[j]);
+        v3[j] = __bfloat1622float2(rb3[j]);
+    }
+
+    float2 vals[4] = {
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
+    };
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        float2 pk = make_float2(__ldg(post + k), __ldg(post + k));
+        float2 c0 = make_float2(__ldg(comb + 0 * 4 + k), __ldg(comb + 0 * 4 + k));
+        float2 c1 = make_float2(__ldg(comb + 1 * 4 + k), __ldg(comb + 1 * 4 + k));
+        float2 c2 = make_float2(__ldg(comb + 2 * 4 + k), __ldg(comb + 2 * 4 + k));
+        float2 c3 = make_float2(__ldg(comb + 3 * 4 + k), __ldg(comb + 3 * 4 + k));
+        float2 pmk = make_float2(__ldg(pm + k), __ldg(pm + k));
+        uint4 ov;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 res = nr_fma_f32x2(
+                c3, v3[j],
+                nr_fma_f32x2(
+                    c2, v2[j],
+                    nr_fma_f32x2(
+                        c1, v1[j],
+                        nr_fma_f32x2(c0, v0[j], nr_mul_f32x2(pk, sv[j])))));
+            __nv_bfloat162 b_out = __floats2bfloat162_rn(res.x, res.y);
+            ob[j] = b_out;
+            vals[j] = nr_fma_f32x2(pmk, __bfloat1622float2(b_out), vals[j]);
+        }
+        dst4[k * DIM8 + tid] = ov;
+    }
+
+    float2 sq2 = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sq2 = nr_fma_f32x2(vals[j], vals[j], sq2);
+    float sum_sq = sq2.x + sq2.y;
+
+    __shared__ float s_warp[20];
+    int lane = tid & 31;
+    int warp = tid >> 5;
+    sum_sq = warp_reduce_sum(sum_sq);
+    if (lane == 0) s_warp[warp] = sum_sq;
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 20) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_warp[0] = rsqrtf(tot * (1.0f / 5120.0f) + eps);
+    }
+    __syncthreads();
+
+    float inv_rms = s_warp[0];
+    uint4 wv = __ldg(reinterpret_cast<const uint4*>(norm_weight) + tid);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 ob, of16;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
+    __half2* oh2 = reinterpret_cast<__half2*>(&of16);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 wf = __bfloat1622float2(wb[j]);
+        float ox = vals[j].x * inv_rms * wf.x;
+        float oy = vals[j].y * inv_rms * wf.y;
+        ob2[j] = __floats2bfloat162_rn(ox, oy);
+        if constexpr (WRITE_F16) oh2[j] = __floats2half2_rn(ox, oy);
+    }
+    reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(tok) * DIM)[tid] = ob;
+    if constexpr (WRITE_F16) {
+        reinterpret_cast<uint4*>(out_f16 + static_cast<size_t>(tok) * DIM)[tid] = of16;
+    }
+    if constexpr (WRITE_MXFP8) {
+        emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, tid);
+    }
+}
+
+template <bool MOE_PARTIALS, bool WRITE_F16, bool WRITE_MXFP8>
+__global__ void __launch_bounds__(640, 1) p2p_allreduce_oneshot_hc_5120_kernel(
+    const uint16_t* in_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    __half* out_f16,
+    uint8_t* out_fp8,
+    uint8_t* out_sf,
+    P2pPeerTable pt,
+    int topk,
+    float eps) {
+    const int tid = threadIdx.x; // 0..639 (640 * 8 = 5120)
+    const int rank = pt.rank;
+    constexpr int DIM8 = 640;
+
+    __shared__ uint64_t s_epoch;
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
+    __syncthreads();
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+
+    const uint4* src4 = reinterpret_cast<const uint4*>(in_bf16);
+    uint4 my_val;
+    if constexpr (MOE_PARTIALS) {
+        my_val = p2p_combine_shared_and_owned_partials_bf16_rc(
+            src4, moe_partials_f32, moe_indices, 0, tid, DIM8, topk, rank, P2P_MAX_RANKS);
+    } else {
+        my_val = p2p_ld128_nc(src4 + tid);
+    }
+
+    // Ring-bijection outer loop: `#pragma unroll 1` + `__syncthreads()` prevents ptxas from
+    // interleaving peer BAR `st.global.wt` across steps (which fragments PCIe WC buffers and
+    // triggers 3-to-1 root-complex ingress incast on SM120 PCIe Gen5 NODE).
+    __syncthreads();
+#pragma unroll 1
+    for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+        const int p = (rank + step) % P2P_MAX_RANKS;
+        uint4* dst4 = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(pt.recv_buf[p]) + bank_off_bytes + sender_off_bytes);
+        p2p_st128_wt(dst4 + tid, my_val);
+        if (step < P2P_MAX_RANKS - 1) __syncthreads();
+    }
+
+    p2p_barrier_phase<false>(pt, 0, bank, epoch, 1, true);
+
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int p = 0; p < P2P_MAX_RANKS; ++p) {
+        uint4 v;
+        if (p == rank) {
+            v = my_val;
+        } else {
+            const uint4* peer_in = reinterpret_cast<const uint4*>(
+                static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                + static_cast<size_t>(p) * P2P_SLOT_BYTES);
+            v = p2p_ld128_cs(peer_in + tid);
+        }
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f = __bfloat1622float2(b2[j]);
+            acc[2 * j]     += f.x;
+            acc[2 * j + 1] += f.y;
+        }
+    }
+    uint4 su;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&su);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        ob2[j] = __floats2bfloat162_rn(acc[2 * j], acc[2 * j + 1]);
+    }
+
+    p2p_hc_post_pre_rmsnorm_5120_epilogue<WRITE_F16, WRITE_MXFP8>(
+        su, residual, post_mix, comb_mix, out_hc,
+        next_pre_mix, norm_weight, out_norm, out_f16, out_fp8, out_sf,
+        0, tid, eps);
+}
+
+// Helper for one 320-thread pass (`idx = tid` or `tid + 320`) of the bit-exact 2-pass
+// `hc_post_pre_rmsnorm_5120` epilogue (`3 <= b <= 9`): computes `out_hc`, accumulates `out_vals[0..3]`,
+// and records the exact 20-warp `s_warp[warp]` (pass 0) / `s_warp[10 + warp]` (pass 1) sum of squares.
+__device__ __forceinline__ void p2p_hc_5120_pass1(
+    const uint8_t* recv_bg,
+    int slice8,
+    const uint4* rt4,
+    const float2 pk_arr[4],
+    const float2 c0_arr[4],
+    const float2 c1_arr[4],
+    const float2 c2_arr[4],
+    const float2 c3_arr[4],
+    const float2 pmk_arr[4],
+    uint4* dst4,
+    float* s_warp,
+    int tok,
+    int idx,
+    int warp_slot,
+    int lane,
+    float2 out_vals[4]) {
+    constexpr int DIM8 = 640;
+    const int elem8 = tok * DIM8 + idx;
+    int owner = 0;
+    int off = elem8;
+    if (off >= slice8) { off -= slice8; owner = 1; }
+    if (off >= slice8) { off -= slice8; owner = 2; }
+    if (off >= slice8) { off -= slice8; owner = 3; }
+    const uint4* sp = reinterpret_cast<const uint4*>(
+        recv_bg + static_cast<size_t>(owner) * P2P_SLOT_BYTES);
+    const uint4 su = p2p_ld128_cs(sp + off);
+
+    const uint4 r0 = __ldg(rt4 + idx);
+    const uint4 r1 = __ldg(rt4 + DIM8 + idx);
+    const uint4 r2 = __ldg(rt4 + 2 * DIM8 + idx);
+    const uint4 r3 = __ldg(rt4 + 3 * DIM8 + idx);
+    const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
+    const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
+    const __nv_bfloat162* rb3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
+
+    float2 sv[4], v0[4], v1[4], v2[4], v3[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sv[j] = __bfloat1622float2(sb[j]);
+        v0[j] = __bfloat1622float2(rb0[j]);
+        v1[j] = __bfloat1622float2(rb1[j]);
+        v2[j] = __bfloat1622float2(rb2[j]);
+        v3[j] = __bfloat1622float2(rb3[j]);
+        out_vals[j] = make_float2(0.0f, 0.0f);
+    }
+
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        uint4 ov;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 res = nr_fma_f32x2(
+                c3_arr[k], v3[j],
+                nr_fma_f32x2(
+                    c2_arr[k], v2[j],
+                    nr_fma_f32x2(
+                        c1_arr[k], v1[j],
+                        nr_fma_f32x2(c0_arr[k], v0[j], nr_mul_f32x2(pk_arr[k], sv[j])))));
+            __nv_bfloat162 b_out = __floats2bfloat162_rn(res.x, res.y);
+            ob[j] = b_out;
+            out_vals[j] = nr_fma_f32x2(pmk_arr[k], __bfloat1622float2(b_out), out_vals[j]);
+        }
+        dst4[k * DIM8 + idx] = ov;
+    }
+
+    float2 sq2 = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        sq2 = nr_fma_f32x2(out_vals[j], out_vals[j], sq2);
+    }
+    float sum_sq = warp_reduce_sum(sq2.x + sq2.y);
+    if (lane == 0) s_warp[warp_slot] = sum_sq;
+}
+
+template <bool WRITE_F16, bool WRITE_MXFP8>
+__device__ __forceinline__ void p2p_hc_5120_pass2(
+    const float2 vals[4],
+    float inv_rms,
+    const uint4* nw4,
+    uint4* on4,
+    __half* __restrict__ out_f16,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_sf,
+    int tok,
+    int idx) {
+    constexpr int DIM = 5120;
+    const uint4 wv = __ldg(nw4 + idx);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 ob, of16;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
+    __half2* oh2 = reinterpret_cast<__half2*>(&of16);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        float2 wf = __bfloat1622float2(wb[j]);
+        float ox = vals[j].x * inv_rms * wf.x;
+        float oy = vals[j].y * inv_rms * wf.y;
+        ob2[j] = __floats2bfloat162_rn(ox, oy);
+        if constexpr (WRITE_F16) oh2[j] = __floats2half2_rn(ox, oy);
+    }
+    on4[idx] = ob;
+    if constexpr (WRITE_F16) {
+        reinterpret_cast<uint4*>(out_f16 + static_cast<size_t>(tok) * DIM)[idx] = of16;
+    }
+    if constexpr (WRITE_MXFP8) {
+        emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, idx);
+    }
+}
+
+// Fast medium-batch (3 <= b <= 9, < 96 KiB, SYNC_STEPS=false) hybrid 320-thread fused Two-Shot kernel:
+// - Launches `b` CTAs x `320` threads (10 warps/CTA, 80-93 regs, 84 B SMEM, ZERO register spills!).
+// - P2P phases execute with `tid < 256` (`4096 B/CTA` contiguous WC bursts matching standalone
+//   `p2p_allreduce_twoshot_bf16`, `stride = b * 256 > b * 160 = slice8`, ZERO early Phase-2 spinners!).
+// - `MOE_PARTIALS`: signals Phase-1 peers FIRST via `p2p_barrier_signal`, then overlaps local
+//   `my_own_comb` EP combine behind peer PCIe flight latency before `p2p_barrier_wait`!
+// - Phase 2b executes a register-only 2-pass x 320-thread epilogue (`320 + 320 = 640`), reproducing
+//   the exact 20-warp `s_warp[0..19]` reduction order of `hc_post_pre_rmsnorm_5120_kernel` (100% bit-exact!).
+template <bool MOE_PARTIALS, bool WRITE_F16, bool WRITE_MXFP8>
+__global__ void __launch_bounds__(320, 2) p2p_allreduce_twoshot_flat_hc_5120_kernel(
+    const uint16_t* in_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* __restrict__ post_mix,
+    const float* __restrict__ comb_mix,
+    uint16_t* out_hc,
+    const float* __restrict__ next_pre_mix,
+    const uint16_t* __restrict__ norm_weight,
+    uint16_t* __restrict__ out_norm,
+    __half* __restrict__ out_f16,
+    uint8_t* __restrict__ out_fp8,
+    uint8_t* __restrict__ out_sf,
+    P2pPeerTable pt,
+    int topk,
+    float eps) {
+    const int tid = threadIdx.x; // 0..319
+    const int bid = blockIdx.x;  // 0..b-1
+    const int n_ctas = gridDim.x;
+    const int rank = pt.rank;
+    const int ws = pt.world_size;
+    constexpr int DIM = 5120;
+    constexpr int DIM8 = 640;
+
+    __shared__ uint64_t s_epoch;
+    __shared__ float s_warp[20];
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
+    __syncthreads();
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+    const size_t gather_off = P2P_SLOT_BYTES >> 1;
+
+    const int slice8 = n_ctas * 160;
+    const int stride = n_ctas * 256;
+    const int my_i0 = bid * 256 + tid;
+    const bool active_t = (tid < 256);
+    const bool is_writer = active_t && (my_i0 < slice8);
+    const uint4* src4 = reinterpret_cast<const uint4*>(in_bf16);
+
+    // Phase 1a (Reduce-Scatter): exact ring-bijection outer `step` loop (4096 B/CTA WC bursts!)
+    if (active_t) {
+#pragma unroll
+        for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+            if (step >= ws) break;
+            const int dst = (rank + step) % ws;
+            const int start8 = dst * slice8;
+            uint4* dst_ptr = reinterpret_cast<uint4*>(
+                static_cast<uint8_t*>(pt.recv_buf[dst]) + bank_off_bytes + sender_off_bytes);
+            for (int i = my_i0; i < slice8; i += stride) {
+                uint4 v;
+                if constexpr (MOE_PARTIALS) {
+                    v = p2p_combine_shared_and_owned_partials_bf16(
+                        src4, moe_partials_f32, moe_indices, start8 + i, DIM8, topk, rank, ws);
+                } else {
+                    v = p2p_ld128_nc(src4 + start8 + i);
+                }
+                p2p_st128_wt(dst_ptr + i, v);
+            }
+        }
+    }
+
+    const int my_start8 = rank * slice8;
+    uint4 my_own_comb = make_uint4(0u, 0u, 0u, 0u);
+    if constexpr (MOE_PARTIALS) {
+        // Signal Phase-1 peers immediately, then hide local EP combine behind PCIe flight time!
+        p2p_barrier_signal(pt, 0, bank, epoch, n_ctas, false, is_writer);
+        if (is_writer) {
+            my_own_comb = p2p_combine_shared_and_owned_partials_bf16(
+                src4, moe_partials_f32, moe_indices, my_start8 + my_i0, DIM8, topk, rank, ws);
+        }
+        p2p_barrier_wait<false>(pt, 0, bank, epoch);
+    } else {
+        p2p_barrier_phase<false>(pt, 0, bank, epoch, n_ctas, false, is_writer);
+    }
+
+    // Phase 1b + 2a: Reduce owned slice `rank` in strict order 0+1+2+3 into L2-hot `self_g4` & push!
+    if (active_t) {
+        uint4* self_g4 = reinterpret_cast<uint4*>(
+            static_cast<uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes + sender_off_bytes + gather_off);
+        const uint4* local_slice4[P2P_MAX_RANKS];
+#pragma unroll
+        for (int p = 0; p < P2P_MAX_RANKS; ++p) {
+            if (p == rank && !MOE_PARTIALS) {
+                local_slice4[p] = src4 + my_start8;
+            } else {
+                local_slice4[p] = reinterpret_cast<const uint4*>(
+                    static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                    + static_cast<size_t>(p) * P2P_SLOT_BYTES);
+            }
+        }
+        for (int i = my_i0; i < slice8; i += stride) {
+            float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+            for (int p = 0; p < P2P_MAX_RANKS; ++p) {
+                uint4 v = (MOE_PARTIALS && p == rank) ? my_own_comb : p2p_ld128_cs(local_slice4[p] + i);
+                const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 f = __bfloat1622float2(b2[j]);
+                    acc[2 * j]     += f.x;
+                    acc[2 * j + 1] += f.y;
+                }
+            }
+            uint4 out_v;
+            __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                ob2[j] = __floats2bfloat162_rn(acc[2 * j], acc[2 * j + 1]);
+            }
+            self_g4[i] = out_v;
+        }
+
+        // Keep L2-paced `self_g4[i]` reads in the ring-bijection push (identical to standalone
+        // `p2p_allreduce_twoshot_bf16_kernel`): pushing `out_v` directly from registers regresses
+        // `b=6` by `+3.3 us` on SM120 PCIe Gen5 NODE due to faster cross-step root-complex incast
+        // (and raises register pressure from 80 -> 96 regs + a 2nd barrier).
+#pragma unroll
+        for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+            if (step >= ws) break;
+            const int p = (rank + step) % ws;
+            uint4* peer_g = reinterpret_cast<uint4*>(
+                static_cast<uint8_t*>(pt.recv_buf[p]) + bank_off_bytes
+                + sender_off_bytes + gather_off);
+            for (int i = my_i0; i < slice8; i += stride) {
+                p2p_st128_wt(peer_g + i, self_g4[i]);
+            }
+        }
+    }
+
+    // Signal Phase-2 peers FIRST, preload per-token HC mix scalars while waiting for peer delivery!
+    p2p_barrier_signal(pt, 1, bank, epoch, n_ctas, true, is_writer);
+
+    const int tok = bid;
+    const float* post = post_mix + static_cast<size_t>(tok) * 4;
+    const float* comb = comb_mix + static_cast<size_t>(tok) * 16;
+    const float* pm = next_pre_mix + static_cast<size_t>(tok) * 4;
+    float2 pk_arr[4], c0_arr[4], c1_arr[4], c2_arr[4], c3_arr[4], pmk_arr[4];
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        pk_arr[k]  = make_float2(__ldg(post + k), __ldg(post + k));
+        c0_arr[k]  = make_float2(__ldg(comb + k), __ldg(comb + k));
+        c1_arr[k]  = make_float2(__ldg(comb + 4 + k), __ldg(comb + 4 + k));
+        c2_arr[k]  = make_float2(__ldg(comb + 8 + k), __ldg(comb + 8 + k));
+        c3_arr[k]  = make_float2(__ldg(comb + 12 + k), __ldg(comb + 12 + k));
+        pmk_arr[k] = make_float2(__ldg(pm + k), __ldg(pm + k));
+    }
+
+    p2p_barrier_wait<false>(pt, 1, bank, epoch);
+
+    // Phase 2b: Register-only 2-pass x 320-thread bit-exact `hc_post_pre_rmsnorm_5120` epilogue!
+    const uint8_t* recv_bg = static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes + gather_off;
+    const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * (4 * DIM));
+    uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * (4 * DIM));
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    float2 vals0[4], vals1[4];
+    p2p_hc_5120_pass1(
+        recv_bg, slice8, rt4, pk_arr, c0_arr, c1_arr, c2_arr, c3_arr, pmk_arr,
+        dst4, s_warp, tok, tid, warp, lane, vals0);
+    p2p_hc_5120_pass1(
+        recv_bg, slice8, rt4, pk_arr, c0_arr, c1_arr, c2_arr, c3_arr, pmk_arr,
+        dst4, s_warp, tok, tid + 320, 10 + warp, lane, vals1);
+
+    __syncthreads();
+    if (warp == 0) {
+        float tot = (lane < 20) ? s_warp[lane] : 0.0f;
+        tot = warp_reduce_sum(tot);
+        if (lane == 0) s_warp[0] = rsqrtf(tot * (1.0f / 5120.0f) + eps);
+    }
+    __syncthreads();
+
+    const float inv_rms = s_warp[0];
+    const uint4* nw4 = reinterpret_cast<const uint4*>(norm_weight);
+    uint4* on4 = reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(tok) * DIM);
+    p2p_hc_5120_pass2<WRITE_F16, WRITE_MXFP8>(vals0, inv_rms, nw4, on4, out_f16, out_fp8, out_sf, tok, tid);
+    p2p_hc_5120_pass2<WRITE_F16, WRITE_MXFP8>(vals1, inv_rms, nw4, on4, out_f16, out_fp8, out_sf, tok, tid + 320);
+}
+
+// Token-quarter SMEM fused Two-Shot kernel (optimal for b==2 and SYNC_STEPS=true b>=10!):
+// Each CTA owns one token `tok = blockIdx.x`, keeping rank's own reduced quarter in `s_own[160]`
+// SMEM (zero GDDR7 `self_slice4`/`self_g4` traffic!).
+template <bool MOE_PARTIALS, bool SYNC_STEPS, bool WRITE_F16, bool WRITE_MXFP8>
+__global__ void __launch_bounds__(640, 1) p2p_allreduce_twoshot_hc_5120_kernel(
+    const uint16_t* in_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    __half* out_f16,
+    uint8_t* out_fp8,
+    uint8_t* out_sf,
+    P2pPeerTable pt,
+    int topk,
+    float eps) {
+    const int tid = threadIdx.x; // 0..639 (640 * 8 = 5120)
+    const int tok = blockIdx.x;  // 0..b-1
+    const int n_ctas = gridDim.x;
+    const int rank = pt.rank;
+    constexpr int DIM8 = 640;
+    constexpr int Q8 = 160;      // exact 640 / 4 = 160 uint4s/tok/rank
+
+    __shared__ uint64_t s_epoch;
+    __shared__ uint4 s_own[Q8];  // 2.5 KiB SMEM for rank's own reduced quarter
+    if (tid == 0) s_epoch = pt.local_epoch[0] + 1ULL;
+    __syncthreads();
+    const uint64_t epoch = s_epoch;
+    const int bank = static_cast<int>(epoch & 1ULL);
+    const size_t bank_off_bytes = static_cast<size_t>(bank) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
+    const size_t sender_off_bytes = static_cast<size_t>(rank) * P2P_SLOT_BYTES;
+    const size_t gather_off = P2P_SLOT_BYTES >> 1;
+
+    const uint4* src4 = reinterpret_cast<const uint4*>(in_bf16);
+    const int tok_in_base8 = tok * DIM8;
+    const int tok_slot_base8 = tok * Q8;
+    const bool is_writer = (tid < Q8);
+
+#pragma unroll 1
+    for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+        if (is_writer) {
+            const int dst = (rank + step) % P2P_MAX_RANKS;
+            const int col8 = dst * Q8 + tid;
+            uint4 v;
+            if constexpr (MOE_PARTIALS) {
+                v = p2p_combine_shared_and_owned_partials_bf16_rc(
+                    src4, moe_partials_f32, moe_indices, tok, col8, DIM8, topk, rank, P2P_MAX_RANKS);
+            } else {
+                const int elem8 = tok_in_base8 + col8;
+                v = SYNC_STEPS ? p2p_ld128_cs(src4 + elem8) : p2p_ld128_nc(src4 + elem8);
+            }
+            uint4* dst_ptr = reinterpret_cast<uint4*>(
+                static_cast<uint8_t*>(pt.recv_buf[dst]) + bank_off_bytes + sender_off_bytes);
+            p2p_st128_wt(dst_ptr + tok_slot_base8 + tid, v);
+        }
+        if constexpr (SYNC_STEPS) {
+            if (step < P2P_MAX_RANKS - 1) {
+                p2p_barrier_phase<true>(pt, step - 1, bank, epoch, n_ctas, false, is_writer);
+            }
+        } else {
+            if (step < P2P_MAX_RANKS - 1) __syncthreads();
+        }
+    }
+
+    // Signal Phase-1 peers immediately, then hide local owned-quarter combine behind PCIe flight!
+    const int p1_phase = SYNC_STEPS ? (P2P_MAX_RANKS - 2) : 0;
+    p2p_barrier_signal(pt, p1_phase, bank, epoch, n_ctas, false, is_writer);
+
+    uint4 my_own_comb = make_uint4(0u, 0u, 0u, 0u);
+    if (is_writer) {
+        const int my_col8 = rank * Q8 + tid;
+        if constexpr (MOE_PARTIALS) {
+            my_own_comb = p2p_combine_shared_and_owned_partials_bf16_rc(
+                src4, moe_partials_f32, moe_indices, tok, my_col8, DIM8, topk, rank, P2P_MAX_RANKS);
+        } else {
+            my_own_comb = p2p_ld128_cs(src4 + tok_in_base8 + my_col8);
+        }
+    }
+
+    p2p_barrier_wait<SYNC_STEPS>(pt, p1_phase, bank, epoch);
+
+    uint4 reduced = make_uint4(0u, 0u, 0u, 0u);
+    if (is_writer) {
+        float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int p = 0; p < P2P_MAX_RANKS; ++p) {
+            uint4 v;
+            if (p == rank) {
+                v = my_own_comb;
+            } else {
+                const uint4* peer_in = reinterpret_cast<const uint4*>(
+                    static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+                    + static_cast<size_t>(p) * P2P_SLOT_BYTES);
+                v = p2p_ld128_cs(peer_in + tok_slot_base8 + tid);
+            }
+            const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&v);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f = __bfloat1622float2(b2[j]);
+                acc[2 * j]     += f.x;
+                acc[2 * j + 1] += f.y;
+            }
+        }
+        __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&reduced);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            ob2[j] = __floats2bfloat162_rn(acc[2 * j], acc[2 * j + 1]);
+        }
+        s_own[tid] = reduced;
+    }
+
+#pragma unroll 1
+    for (int step = 1; step < P2P_MAX_RANKS; ++step) {
+        if (is_writer) {
+            const int p = (rank + step) % P2P_MAX_RANKS;
+            uint4* peer_g = reinterpret_cast<uint4*>(
+                static_cast<uint8_t*>(pt.recv_buf[p]) + bank_off_bytes
+                + sender_off_bytes + gather_off);
+            p2p_st128_wt(peer_g + tok_slot_base8 + tid, reduced);
+        }
+        if constexpr (SYNC_STEPS) {
+            p2p_barrier_phase<true>(pt, 3 + (step - 1), bank, epoch, n_ctas, step == P2P_MAX_RANKS - 1, is_writer);
+        } else {
+            if (step < P2P_MAX_RANKS - 1) __syncthreads();
+        }
+    }
+    if constexpr (!SYNC_STEPS) {
+        p2p_barrier_phase<false>(pt, 1, bank, epoch, n_ctas, true, is_writer);
+    }
+
+    const int q = tid / Q8;
+    const int qt = tid - q * Q8;
+    uint4 su;
+    if (q == rank) {
+        su = s_own[qt];
+    } else {
+        const uint4* src_ptr = reinterpret_cast<const uint4*>(
+            static_cast<const uint8_t*>(pt.recv_buf[rank]) + bank_off_bytes
+            + static_cast<size_t>(q) * P2P_SLOT_BYTES + gather_off);
+        su = p2p_ld128_cs(src_ptr + tok_slot_base8 + qt);
+    }
+
+    p2p_hc_post_pre_rmsnorm_5120_epilogue<WRITE_F16, WRITE_MXFP8>(
+        su, residual, post_mix, comb_mix, out_hc,
+        next_pre_mix, norm_weight, out_norm, out_f16, out_fp8, out_sf,
+        tok, tid, eps);
+}
+
+template <bool MOE_PARTIALS, bool WRITE_F16, bool WRITE_MXFP8>
+static int launch_p2p_allreduce_hc_5120_typed(
+    const uint16_t* in_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    __half* dst_f16,
+    uint8_t* dst_fp8,
+    uint8_t* dst_sf,
+    const P2pPeerTable& pt,
+    int n_tokens,
+    int topk,
+    float eps,
+    cudaStream_t st) {
+    if (n_tokens == 1) {
+        p2p_allreduce_oneshot_hc_5120_kernel<MOE_PARTIALS, WRITE_F16, WRITE_MXFP8>
+            <<<1, 640, 0, st>>>(
+                in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+                next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, pt, topk, eps);
+    } else {
+        const size_t bytes = static_cast<size_t>(n_tokens) * 5120ULL * sizeof(uint16_t);
+        if (bytes >= g_p2p_sync_step_min_bytes) {
+            p2p_allreduce_twoshot_hc_5120_kernel<MOE_PARTIALS, true, WRITE_F16, WRITE_MXFP8>
+                <<<n_tokens, 640, 0, st>>>(
+                    in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+                    next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, pt, topk, eps);
+        } else if (n_tokens >= 3 && n_tokens <= 9) {
+            p2p_allreduce_twoshot_flat_hc_5120_kernel<MOE_PARTIALS, WRITE_F16, WRITE_MXFP8>
+                <<<n_tokens, 320, 0, st>>>(
+                    in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+                    next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, pt, topk, eps);
+        } else {
+            p2p_allreduce_twoshot_hc_5120_kernel<MOE_PARTIALS, false, WRITE_F16, WRITE_MXFP8>
+                <<<n_tokens, 640, 0, st>>>(
+                    in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+                    next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, pt, topk, eps);
+        }
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+template <bool MOE_PARTIALS>
+static int launch_p2p_allreduce_hc_5120(
+    int rank,
+    const uint16_t* in_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int topk,
+    int out_extra,
+    float eps,
+    ds_stream_t stream) {
+    if (!g_p2p.initialized || g_p2p.world_size != P2P_MAX_RANKS
+        || rank < 0 || rank >= P2P_MAX_RANKS
+        || n_tokens < 1 || n_tokens > 32
+        || out_extra < 0 || out_extra > 3
+        || in_bf16 == nullptr || residual == nullptr || post_mix == nullptr
+        || comb_mix == nullptr || out_hc == nullptr || next_pre_mix == nullptr
+        || norm_weight == nullptr || out_norm == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if constexpr (MOE_PARTIALS) {
+        if (topk < 0 || (topk > 0 && (moe_partials_f32 == nullptr || moe_indices == nullptr))) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+    }
+
+    P2pPeerTable pt{};
+    for (int i = 0; i < P2P_MAX_RANKS; ++i) {
+        pt.recv_buf[i] = g_p2p.recv_buf[i];
+        pt.arrived[i]  = g_p2p.arrived[i];
+    }
+    pt.local_done  = g_p2p.local_done[rank];
+    pt.local_epoch = g_p2p.local_epoch[rank];
+    pt.rank = rank;
+    pt.world_size = P2P_MAX_RANKS;
+
+    auto st = static_cast<cudaStream_t>(stream);
+    __half* dst_f16 = (out_extra == 1 || out_extra == 3) ? ds_moe_get_a_f16_ptr() : nullptr;
+    uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
+    if (out_extra == 2) ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
+    if (out_extra == 3) ds_cublaslt_get_aux_act_ptrs(&dst_fp8, &dst_sf);
+    if ((out_extra == 1 || out_extra == 3) && dst_f16 == nullptr) {
+        return static_cast<int>(cudaErrorMemoryAllocation);
+    }
+    if ((out_extra == 2 || out_extra == 3) && (dst_fp8 == nullptr || dst_sf == nullptr)) {
+        return static_cast<int>(cudaErrorMemoryAllocation);
+    }
+
+    if (out_extra == 0) {
+        return launch_p2p_allreduce_hc_5120_typed<MOE_PARTIALS, false, false>(
+            in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm, nullptr, nullptr, nullptr, pt, n_tokens, topk, eps, st);
+    } else if (out_extra == 1) {
+        return launch_p2p_allreduce_hc_5120_typed<MOE_PARTIALS, true, false>(
+            in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm, dst_f16, nullptr, nullptr, pt, n_tokens, topk, eps, st);
+    } else if (out_extra == 2) {
+        return launch_p2p_allreduce_hc_5120_typed<MOE_PARTIALS, false, true>(
+            in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm, nullptr, dst_fp8, dst_sf, pt, n_tokens, topk, eps, st);
+    } else {
+        return launch_p2p_allreduce_hc_5120_typed<MOE_PARTIALS, true, true>(
+            in_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+            next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, pt, n_tokens, topk, eps, st);
+    }
+}
+
 extern "C" {
 
 int ds_p2p_init(const int* device_ids, int world_size) {
@@ -1605,7 +2446,7 @@ int ds_p2p_init(const int* device_ids, int world_size) {
     const size_t total_recv_bytes =
         static_cast<size_t>(P2P_BANKS) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
     const size_t flag_bytes =
-        static_cast<size_t>(P2P_MAX_PHASES) * P2P_BANKS * P2P_MAX_RANKS * sizeof(uint32_t);
+        static_cast<size_t>(P2P_MAX_PHASES) * P2P_BANKS * P2P_MAX_RANKS * sizeof(uint64_t);
     const size_t done_bytes = static_cast<size_t>(P2P_MAX_PHASES) * sizeof(uint32_t);
 
     for (int i = 0; i < world_size; ++i) {
@@ -1617,12 +2458,12 @@ int ds_p2p_init(const int* device_ids, int world_size) {
         if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
         err = cudaMalloc(&g_p2p.local_done[i], done_bytes);
         if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
-        err = cudaMalloc(&g_p2p.local_epoch[i], sizeof(uint32_t));
+        err = cudaMalloc(&g_p2p.local_epoch[i], sizeof(uint64_t));
         if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
 
         cudaMemset(g_p2p.arrived[i], 0, flag_bytes);
         cudaMemset(g_p2p.local_done[i], 0, done_bytes);
-        cudaMemset(g_p2p.local_epoch[i], 0, sizeof(uint32_t));
+        cudaMemset(g_p2p.local_epoch[i], 0, sizeof(uint64_t));
         cudaDeviceSynchronize();
     }
 
@@ -2066,6 +2907,47 @@ int ds_p2p_allgather_rows_i32(
             buf_i32, pt, total_rows, row_elems, chunk_rows);
     }
     return static_cast<int>(cudaGetLastError());
+}
+
+int ds_p2p_allreduce_bf16_hc_post_pre_rmsnorm_5120(
+    int rank,
+    const uint16_t* in_bf16,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int out_extra,
+    float eps,
+    ds_stream_t stream) {
+    return launch_p2p_allreduce_hc_5120<false>(
+        rank, in_bf16, nullptr, nullptr, residual, post_mix, comb_mix, out_hc,
+        next_pre_mix, norm_weight, out_norm, n_tokens, 0, out_extra, eps, stream);
+}
+
+int ds_p2p_allreduce_bf16_moe_partials_hc_post_pre_rmsnorm_5120(
+    int rank,
+    const uint16_t* shared_bf16,
+    const float* moe_partials_f32,
+    const int32_t* moe_indices,
+    const uint16_t* residual,
+    const float* post_mix,
+    const float* comb_mix,
+    uint16_t* out_hc,
+    const float* next_pre_mix,
+    const uint16_t* norm_weight,
+    uint16_t* out_norm,
+    int n_tokens,
+    int topk,
+    int out_extra,
+    float eps,
+    ds_stream_t stream) {
+    return launch_p2p_allreduce_hc_5120<true>(
+        rank, shared_bf16, moe_partials_f32, moe_indices, residual, post_mix, comb_mix, out_hc,
+        next_pre_mix, norm_weight, out_norm, n_tokens, topk, out_extra, eps, stream);
 }
 
 int ds_cuda_set_device(int device_id) {
