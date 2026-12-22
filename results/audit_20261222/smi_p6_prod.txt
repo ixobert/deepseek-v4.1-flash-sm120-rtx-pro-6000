@@ -1,0 +1,5 @@
+index, name, memory.used [MiB], memory.free [MiB], memory.total [MiB], clocks.current.sm [MHz], clocks.current.memory [MHz], power.draw [W], temperature.gpu
+0, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 92616 MiB, 4635 MiB, 97887 MiB, 2370 MHz, 13365 MHz, 276.21 W, 59
+1, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 94014 MiB, 3237 MiB, 97887 MiB, 2377 MHz, 13365 MHz, 259.84 W, 44
+2, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 92616 MiB, 4635 MiB, 97887 MiB, 2362 MHz, 13365 MHz, 268.28 W, 52
+3, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 92616 MiB, 4635 MiB, 97887 MiB, 2377 MHz, 13365 MHz, 289.69 W, 67
