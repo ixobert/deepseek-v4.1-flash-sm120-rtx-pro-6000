@@ -76,10 +76,10 @@ fn configuration(state: &AppState, origin: &str) -> Value {
                 "name": if id == "current" { state.engine.model_name.as_str() } else { id.as_str() },
                 "api": "openai-responses",
                 "reasoning": true,
-                "input": ["text"],
+                "input": ["text", "image"],
                 "contextWindow": context,
                 "maxTokens": context,
-                "thinkingLevelMap": {"off": "none", "minimal": null, "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
+                "thinkingLevelMap": {"off": "none", "minimal": "minimal", "low": "low", "medium": "medium", "high": "high", "xhigh": "xhigh", "max": "max"},
                 "samplingParams": {"temperature": 1.0, "top_p": 1.0},
                 "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0},
                 "compat": {"supportsLongCacheRetention": false, "supportsStrictMode": false}

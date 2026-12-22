@@ -303,6 +303,7 @@ struct PendingJob {
     readout_spec: Option<ReadoutSpec>,
     readout_tx: Option<flume::Sender<std::result::Result<ReadoutOutput, String>>>,
     stop_token_ids: Vec<u32>,
+    constraint: Option<crate::structured::StructuredConstraint>,
     queued_at: Instant,
 }
 
@@ -373,6 +374,8 @@ struct EngineCore {
     submit_tx: Option<flume::Sender<PendingJob>>,
     stats_tx: StatsBus,
     metrics: Arc<EngineMetrics>,
+    structured_factory: Option<Arc<crate::structured::StructuredFactory>>,
+    has_real_runner: bool,
     join: Option<thread::JoinHandle<()>>,
 }
 
@@ -621,15 +624,27 @@ impl EngineHandle {
         let engram_hasher_for_thread = runner.as_ref().and_then(|r| r.engram_hasher.clone());
         let tok_for_thread = tokenizer.map(Arc::new);
 
+        let has_real_runner = runner.is_some();
         let think_close_id = tok_for_thread
             .as_ref()
             .and_then(|t| t.encode("</think>").ok())
             .and_then(|ids| ids.last().copied());
-        let structured_factory = crate::structured::StructuredFactory::from_tokenizer_file(
+        let structured_factory = match crate::structured::StructuredFactory::from_tokenizer_file(
             &model_dir.join("tokenizer.json"),
             think_close_id,
-        )
-        .ok();
+        ) {
+            Ok(sf) => Some(Arc::new(sf)),
+            Err(err) => {
+                if has_real_runner {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to initialize llguidance StructuredFactory; structured_output requests will be rejected"
+                    );
+                }
+                None
+            }
+        };
+        let structured_factory_for_core = structured_factory.as_ref().map(Arc::clone);
 
         let join = thread::Builder::new()
             .name("ds-engine-core".to_string())
@@ -1017,6 +1032,7 @@ impl EngineHandle {
                                                             &mut active,
                                                             idx,
                                                             &[pred_tok],
+                                                            GrammarStop::Continue,
                                                             &mut kv,
                                                             &mut free_slots,
                                                             &mut reserved_decode_blocks,
@@ -1098,15 +1114,40 @@ impl EngineHandle {
                                 }
                                 if active[p_idx].constraint.is_none()
                                     && let Some(ref spec) = active[p_idx].req.structured_output
-                                    && let Some(ref sf) = structured_factory
                                 {
-                                    let tmode = if active[p_idx].req.thinking_enabled {
-                                        crate::structured::ThinkingMode::Enabled
-                                    } else {
-                                        crate::structured::ThinkingMode::Disabled
+                                    let compile_res = match structured_factory {
+                                        Some(ref sf) => {
+                                            let tmode = if active[p_idx].req.thinking_enabled {
+                                                crate::structured::ThinkingMode::Enabled
+                                            } else {
+                                                crate::structured::ThinkingMode::Disabled
+                                            };
+                                            sf.build_constraint(spec, tmode)
+                                        }
+                                        None => Err(anyhow::anyhow!(
+                                            "structured output constraint compiler is unavailable"
+                                        )),
                                     };
-                                    if let Ok(c) = sf.build_constraint(spec, tmode) {
-                                        active[p_idx].constraint = Some(c);
+                                    match compile_res {
+                                        Ok(c) => active[p_idx].constraint = Some(c),
+                                        Err(e) => {
+                                            let msg =
+                                                format!("structured output compile failed: {e:#}");
+                                            let seq = active.remove(p_idx);
+                                            record_aborted_seq(
+                                                &seq,
+                                                &slot_dspark_steps,
+                                                &slot_dspark_drafts,
+                                                &slot_dspark_accepted,
+                                                &metrics_thread,
+                                            );
+                                            kv.release_blocks(&seq.kv_blocks);
+                                            reserved_decode_blocks = reserved_decode_blocks
+                                                .saturating_sub(seq.reserved_decode_blocks);
+                                            free_slots.insert(seq.seq_slot);
+                                            seq.send_error(msg);
+                                            continue;
+                                        }
                                     }
                                 }
                                 let seq_plen = active[p_idx].req.prompt_tokens.len();
@@ -1391,13 +1432,20 @@ impl EngineHandle {
                                                 let pred_tok = pred_tok_opt.expect(
                                                     "final prefill chunk must return predicted token",
                                                 );
+                                                let mut grammar_stop = GrammarStop::Continue;
                                                 if let Some(ref mut c) = active[p_idx].constraint {
                                                     let _ = c.on_token(pred_tok);
+                                                    if c.phase()
+                                                        == crate::structured::ConstraintPhase::Done
+                                                    {
+                                                        grammar_stop = GrammarStop::Complete;
+                                                    }
                                                 }
                                                 emit_gb300_tokens_and_retire(
                                                     &mut active,
                                                     p_idx,
                                                     &[pred_tok],
+                                                    grammar_stop,
                                                     &mut kv,
                                                     &mut free_slots,
                                                     &mut reserved_decode_blocks,
@@ -1460,23 +1508,51 @@ impl EngineHandle {
                                 // (greedy when temperature <= 1e-4; probabilistic drafting + exact rejection
                                 // sampling when temperature > 1e-4 per J-M-Recipes Card BR4!).
                                 // Lazily compile any structured-output constraint before checking DSpark eligibility.
+                                let mut failed_constraint_seq: Option<(usize, String)> = None;
                                 for &d_idx in &decode_indices {
                                     if active[d_idx].constraint.is_none()
                                         && let Some(ref spec) = active[d_idx].req.structured_output
-                                        && let Some(ref sf) = structured_factory
                                     {
-                                        let tmode = if active[d_idx].req.thinking_enabled {
-                                            crate::structured::ThinkingMode::Enabled
-                                        } else {
-                                            crate::structured::ThinkingMode::Disabled
+                                        let compile_res = match structured_factory {
+                                            Some(ref sf) => {
+                                                let tmode = if active[d_idx].req.thinking_enabled {
+                                                    crate::structured::ThinkingMode::Enabled
+                                                } else {
+                                                    crate::structured::ThinkingMode::Disabled
+                                                };
+                                                sf.build_constraint(spec, tmode)
+                                            }
+                                            None => Err(anyhow::anyhow!(
+                                                "structured output constraint compiler is unavailable"
+                                            )),
                                         };
-                                        match sf.build_constraint(spec, tmode) {
+                                        match compile_res {
                                             Ok(c) => active[d_idx].constraint = Some(c),
                                             Err(e) => {
-                                                tracing::warn!(error = %e, "structured output compile failed");
+                                                failed_constraint_seq = Some((
+                                                    d_idx,
+                                                    format!("structured output compile failed: {e:#}"),
+                                                ));
+                                                break;
                                             }
                                         }
                                     }
+                                }
+                                if let Some((bad_idx, msg)) = failed_constraint_seq {
+                                    let seq = active.remove(bad_idx);
+                                    record_aborted_seq(
+                                        &seq,
+                                        &slot_dspark_steps,
+                                        &slot_dspark_drafts,
+                                        &slot_dspark_accepted,
+                                        &metrics_thread,
+                                    );
+                                    kv.release_blocks(&seq.kv_blocks);
+                                    reserved_decode_blocks = reserved_decode_blocks
+                                        .saturating_sub(seq.reserved_decode_blocks);
+                                    free_slots.insert(seq.seq_slot);
+                                    seq.send_error(msg);
+                                    continue;
                                 }
                                 let any_constrained = decode_indices
                                     .iter()
@@ -1557,6 +1633,7 @@ impl EngineHandle {
                                                     &mut active,
                                                     d_idx,
                                                     &emitted,
+                                                    GrammarStop::Continue,
                                                     &mut kv,
                                                     &mut free_slots,
                                                     &mut reserved_decode_blocks,
@@ -1707,6 +1784,7 @@ impl EngineHandle {
                                                         &mut active,
                                                         d_idx,
                                                         emitted,
+                                                        GrammarStop::Continue,
                                                         &mut kv,
                                                         &mut free_slots,
                                                         &mut reserved_decode_blocks,
@@ -1866,24 +1944,20 @@ impl EngineHandle {
                                         // Emit & retire in reverse active index order so swap_remove is safe!
                                         for (bi, &idx) in decode_indices.iter().enumerate().rev() {
                                             let tok = toks[bi];
-                                            let mut forced_eos = false;
+                                            let mut grammar_stop = GrammarStop::Continue;
                                             if let Some(ref mut c) = active[idx].constraint {
                                                 let _ = c.on_token(tok);
-                                                if c.phase() == crate::structured::ConstraintPhase::Done
-                                                    && tok != ds41::EOS_TOKEN_ID
+                                                if c.phase()
+                                                    == crate::structured::ConstraintPhase::Done
                                                 {
-                                                    forced_eos = true;
+                                                    grammar_stop = GrammarStop::Complete;
                                                 }
                                             }
-                                            let emit_slice: &[u32] = if forced_eos {
-                                                &[tok, ds41::EOS_TOKEN_ID]
-                                            } else {
-                                                &[tok]
-                                            };
                                             emit_gb300_tokens_and_retire(
                                                 &mut active,
                                                 idx,
-                                                emit_slice,
+                                                &[tok],
+                                                grammar_stop,
                                                 &mut kv,
                                                 &mut free_slots,
                                                 &mut reserved_decode_blocks,
@@ -2050,6 +2124,8 @@ impl EngineHandle {
                 submit_tx: Some(submit_tx),
                 stats_tx,
                 metrics,
+                structured_factory: structured_factory_for_core,
+                has_real_runner,
                 join: Some(join),
             }),
             mode,
@@ -2071,6 +2147,53 @@ impl EngineHandle {
         validate_admission_bounds(self.mode, prompt_tokens, max_output_tokens)
     }
 
+    /// Compiles a [`ds_frontend::StructuredOutputSpec`] once against the loaded `llguidance`
+    /// grammar compiler so invalid JSON Schemas fail fast with HTTP 400 and the single-threaded
+    /// GPU scheduler thread never compiles schemas on its hot path.
+    ///
+    /// Returns `Ok(None)` in mock mode when no `tokenizer.json` compiler is loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when the schema is malformed or rejected by `llguidance`, or when
+    /// a real engine started without an initialized `llguidance` compiler.
+    pub fn compile_structured_output(
+        &self,
+        spec: &ds_frontend::StructuredOutputSpec,
+        thinking: crate::structured::ThinkingMode,
+    ) -> std::result::Result<Option<crate::structured::StructuredConstraint>, String> {
+        if let ds_frontend::StructuredOutputSpec::JsonSchema(schema) = spec
+            && !schema.is_object()
+            && !schema.is_boolean()
+        {
+            return Err("json_schema must be a JSON object or boolean schema".to_string());
+        }
+        if let Some(ref sf) = self.core.structured_factory {
+            sf.build_constraint(spec, thinking)
+                .map(Some)
+                .map_err(|e| format!("invalid structured output JSON schema: {e:#}"))
+        } else if self.core.has_real_runner {
+            Err("structured output constraint compiler is unavailable on this engine".to_string())
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Validates a [`ds_frontend::StructuredOutputSpec`] against the loaded `llguidance` grammar
+    /// compiler at request admission.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message when the schema is malformed or rejected by `llguidance`, or when
+    /// a real engine started without an initialized `llguidance` compiler.
+    pub fn validate_structured_output(
+        &self,
+        spec: &ds_frontend::StructuredOutputSpec,
+    ) -> std::result::Result<(), String> {
+        self.compile_structured_output(spec, crate::structured::ThinkingMode::Disabled)
+            .map(|_| ())
+    }
+
     /// Queues `req` for the engine worker and returns the stream of its events.
     ///
     /// # Errors
@@ -2084,6 +2207,20 @@ impl EngineHandle {
         self.submit_with_stop_tokens(req, Vec::new())
     }
 
+    /// Queues `req` together with an already-compiled structured-output constraint (avoiding
+    /// redundant `llguidance` compilation on submit or on the GPU scheduler thread).
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission rejection without queueing, or an error once the worker thread is gone.
+    pub fn submit_with_constraint(
+        &self,
+        req: GenerationRequest,
+        constraint: Option<crate::structured::StructuredConstraint>,
+    ) -> Result<flume::Receiver<StreamEvent>> {
+        self.submit_inner(req, Vec::new(), constraint)
+    }
+
     /// Queues `req` for the engine worker with extra stop token IDs (e.g. `</think>` for
     /// slow-mode decision reasoning) and returns the stream of its events.
     ///
@@ -2094,6 +2231,31 @@ impl EngineHandle {
         &self,
         req: GenerationRequest,
         stop_token_ids: Vec<u32>,
+    ) -> Result<flume::Receiver<StreamEvent>> {
+        let constraint = if let Some(ref spec) = req.structured_output {
+            let tmode = if req.thinking_enabled {
+                crate::structured::ThinkingMode::Enabled
+            } else {
+                crate::structured::ThinkingMode::Disabled
+            };
+            match self.compile_structured_output(spec, tmode) {
+                Ok(c) => c,
+                Err(msg) => {
+                    self.core.metrics.record_admission_rejection(&msg);
+                    anyhow::bail!(msg);
+                }
+            }
+        } else {
+            None
+        };
+        self.submit_inner(req, stop_token_ids, constraint)
+    }
+
+    fn submit_inner(
+        &self,
+        req: GenerationRequest,
+        stop_token_ids: Vec<u32>,
+        constraint: Option<crate::structured::StructuredConstraint>,
     ) -> Result<flume::Receiver<StreamEvent>> {
         if let Err(msg) =
             self.validate_admission_bounds(req.prompt_tokens.len(), req.max_output_tokens)
@@ -2114,6 +2276,7 @@ impl EngineHandle {
                 readout_spec: None,
                 readout_tx: None,
                 stop_token_ids,
+                constraint,
                 queued_at: Instant::now(),
             })
             .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
@@ -2162,6 +2325,7 @@ impl EngineHandle {
                 readout_spec: Some(spec),
                 readout_tx: Some(readout_tx),
                 stop_token_ids: Vec::new(),
+                constraint: None,
                 queued_at: Instant::now(),
             })
             .map_err(|_| anyhow::anyhow!("engine scheduler shut down"))?;
@@ -2469,7 +2633,7 @@ fn admit_waiting_sequences(
             encoded_images: Vec::new(),
             images_encoded_done: false,
             prefix_checked: false,
-            constraint: None,
+            constraint: job.constraint,
         });
     }
 
@@ -3064,6 +3228,16 @@ fn retire_readout_seq(
     }
 }
 
+/// Whether a structured-output grammar reached its terminal accepting state on this step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GrammarStop {
+    /// Grammar is absent or still accepting further tokens.
+    Continue,
+    /// Grammar reached [`crate::structured::ConstraintPhase::Done`] on the last emitted token;
+    /// retire immediately with `finish_reason = "stop"` without fabricating a synthetic EOS token.
+    Complete,
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "retirement mutates active rows, KV blocks, free slots and stats in one pass by design"
@@ -3076,6 +3250,7 @@ fn emit_gb300_tokens_and_retire(
     active: &mut Vec<ActiveSeq>,
     idx: usize,
     emitted_tokens: &[u32],
+    grammar_stop: GrammarStop,
     kv: &mut PagedKvAllocator,
     free_slots: &mut BTreeSet<usize>,
     reserved_decode_blocks: &mut usize,
@@ -3110,7 +3285,8 @@ fn emit_gb300_tokens_and_retire(
     let mut finished_reason: Option<&'static str> = None;
     let mut generated_any = false;
     let mut step_generated = 0usize;
-    for &next_tok in emitted_tokens {
+    let last_i = emitted_tokens.len().saturating_sub(1);
+    for (ti, &next_tok) in emitted_tokens.iter().enumerate() {
         seq.last_token = next_tok;
         seq.generated += 1;
         step_generated += 1;
@@ -3130,6 +3306,10 @@ fn emit_gb300_tokens_and_retire(
             .is_err()
         {
             finished_reason = Some("cancelled");
+            break;
+        }
+        if ti == last_i && grammar_stop == GrammarStop::Complete {
+            finished_reason = Some("stop");
             break;
         }
         if seq.generated >= seq.req.max_output_tokens {
@@ -3425,6 +3605,7 @@ mod tests {
             readout_tx: None,
             stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
+            constraint: None,
             queued_at: Instant::now(),
         });
         waiting.push_back(PendingJob {
@@ -3447,6 +3628,7 @@ mod tests {
             readout_tx: None,
             stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
+            constraint: None,
             queued_at: Instant::now(),
         });
 
@@ -3667,6 +3849,7 @@ mod tests {
                     readout_tx: None,
                     stop_token_ids: Vec::new(),
                     image_keys: Vec::new(),
+                    constraint: None,
                     queued_at: Instant::now(),
                 },
                 rx,
@@ -3883,6 +4066,7 @@ mod tests {
             readout_tx: None,
             stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
+            constraint: None,
             queued_at: Instant::now(),
         });
         waiting.push_back(PendingJob {
@@ -3905,6 +4089,7 @@ mod tests {
             readout_tx: None,
             stop_token_ids: Vec::new(),
             image_keys: Vec::new(),
+            constraint: None,
             queued_at: Instant::now(),
         });
 
@@ -3965,6 +4150,7 @@ mod tests {
                     readout_tx: None,
                     stop_token_ids: Vec::new(),
                     image_keys: Vec::new(),
+                    constraint: None,
                     queued_at: Instant::now(),
                 },
                 rx,
@@ -4039,6 +4225,7 @@ mod tests {
                 readout_tx: None,
                 stop_token_ids: Vec::new(),
                 image_keys: Vec::new(),
+                constraint: None,
                 queued_at: Instant::now(),
             });
         }
@@ -4462,5 +4649,98 @@ mod tests {
         }
         assert_eq!(emitted, 0, "stop token on first chunk must halt before emitting");
         assert_eq!(finish_reason, "stop", "stop token sets finish_reason to stop");
+    }
+
+    #[test]
+    fn emit_gb300_tokens_and_retire_grammar_complete_stops_without_synthetic_eos() {
+        let mut kv = PagedKvAllocator::new(8);
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut reserved_decode_blocks = 0usize;
+        let b0 = kv.alloc_block(None).expect("allocate block");
+        let (tx, rx) = flume::unbounded();
+        let stats_tx = StatsBus::default();
+        let metrics = EngineMetrics::new();
+        let zeros = [0usize; MAX_RUNNER_TOKENS];
+        let zero_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
+
+        let mut active = vec![ActiveSeq {
+            req: GenerationRequest {
+                request_id: "grammar-done-1".into(),
+                prompt_tokens: vec![1, 2, 3],
+                max_output_tokens: 1,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                ignore_eos: true,
+                has_tools: false,
+                thinking_enabled: false,
+                images: Vec::new(),
+                structured_output: None,
+            },
+            image_keys: Vec::new(),
+            tx,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
+            kv_blocks: vec![b0],
+            reserved_decode_blocks: 0,
+            cached_tokens: 0,
+            seq_slot: 0,
+            prefill_idx: 3,
+            engram_hist: [2; 3],
+            pos: 3,
+            generated: 0,
+            last_token: 3,
+            rng_state: 0,
+            queued_at: Instant::now(),
+            started_at: Instant::now(),
+            first_token_at: None,
+            last_token_at: None,
+            prompt_stats_sent: false,
+            scripted_chunks: None,
+            encoded_images: Vec::new(),
+            images_encoded_done: false,
+            prefix_checked: false,
+            constraint: None,
+        }];
+
+        emit_gb300_tokens_and_retire(
+            &mut active,
+            0,
+            &[42],
+            GrammarStop::Complete,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            &zeros,
+            &zeros,
+            &zeros,
+            &zero_us,
+            &stats_tx,
+            &metrics,
+        );
+
+        assert!(
+            matches!(rx.try_recv(), Ok(StreamEvent::Token { token_id: 42, .. })),
+            "real token 42 must be delivered"
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(StreamEvent::Finished {
+                    finish_reason: "stop",
+                    output_tokens: 1,
+                    ..
+                })
+            ),
+            "GrammarStop::Complete must finish with stop and exact output_tokens=1 (no synthetic EOS)"
+        );
+        assert!(active.is_empty(), "sequence must be retired");
+        assert_eq!(kv.free_blocks(), 8, "KV block must be reclaimed");
+        assert_eq!(
+            free_slots.into_iter().collect::<Vec<_>>(),
+            vec![0],
+            "sequence slot must be returned to free_slots"
+        );
     }
 }

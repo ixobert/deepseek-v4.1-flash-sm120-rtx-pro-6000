@@ -27,9 +27,8 @@ use ds_engine::{
     EngineHandle, EngineMetrics, EngineMode, GenerationRequest, RequestStats, StreamEvent,
 };
 use ds_frontend::{
-    DeepSeekTokenizer, DeepSeekV41OutputParser, ParsedEvent, ResponseInputItem,
-    Thinking,
-    ResponseMessageContent, ResponsesInput, ResponsesReasoning, ResponsesRequest,
+    DeepSeekTokenizer, DeepSeekV41OutputParser, ParseTools, ParsedEvent, ResponseInputItem,
+    ResponseMessageContent, ResponsesInput, ResponsesReasoning, ResponsesRequest, Thinking,
     format_deepseek_v41_prompt,
 };
 use ds_server::{
@@ -1392,10 +1391,10 @@ fn build_pi_provider_extension(fallback_base_url: &str, model_ids: &[String]) ->
                 "reasoning": true,
                 "input": ["text", "image"],
                 "contextWindow": 1_048_576,
-                "maxTokens": 131_072,
+                "maxTokens": 262_144,
                 "thinkingLevelMap": {
                     "off": "none",
-                    "minimal": Value::Null,
+                    "minimal": "minimal",
                     "low": "low",
                     "medium": "medium",
                     "high": "high",
@@ -1997,6 +1996,8 @@ fn local_responses_request(history: &[ChatTurn], opts: &TurnOptions<'_>) -> Resp
             ),
             summary: None,
         }),
+        thinking: None,
+        chat_template_kwargs: None,
         stream: Some(true),
         max_output_tokens: opts.max_tokens,
         temperature: Some(opts.temperature),
@@ -2045,7 +2046,8 @@ fn run_turn_local(
 
     let rx = engine.submit(gen_req)?;
     let mut decoder = tokenizer.incremental_decoder();
-    let mut parser = DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled));
+    let mut parser =
+        DeepSeekV41OutputParser::new_with_tools(Thinking::from(thinking_enabled), ParseTools::Disabled);
     let mut printer = StreamPrinter::new(opts.visibility);
     StreamPrinter::print_header(&format!("in-process ({:?})", engine.mode()));
 

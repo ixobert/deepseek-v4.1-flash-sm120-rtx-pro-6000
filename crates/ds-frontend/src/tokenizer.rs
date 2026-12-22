@@ -265,7 +265,7 @@ impl std::fmt::Debug for IncrementalDecoder {
 impl IncrementalDecoder {
     /// Push one token and emit any complete UTF-8 delta in `O(1)` time.
     ///
-    /// DeepSeek's `ByteLevel` decoder is stateless across complete UTF-8 character boundaries,
+    /// `DeepSeek`'s `ByteLevel` decoder is stateless across complete UTF-8 character boundaries,
     /// so clearing the pending token buffer after every emitted boundary avoids `O(N^2)`
     /// re-decoding on long (65K–131K token) completions that would otherwise stall the Monoio
     /// worker event loop.

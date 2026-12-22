@@ -16,10 +16,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ds_arena::ArenaPool;
 use ds_engine::{EngineHandle, GenerationRequest, StreamEvent};
 use ds_frontend::{
-    DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, IncrementalDecoder, Thinking,
-    InputTokensDetails,
-    OutputTextPart, OutputTokensDetails, ParsedEvent, ReasoningTextPart, ResponseOutputItem,
-    ResponseUsage, ResponsesRequest, ResponsesResponse, format_deepseek_v41_prompt,
+    DeepSeekTokenizer, DeepSeekV41OutputParser, IncompleteDetails, IncrementalDecoder,
+    InputTokensDetails, OutputTextPart, OutputTokensDetails, ParseTools, ParsedEvent,
+    ReasoningTextPart, ResponseOutputItem, ResponseUsage, ResponsesRequest, ResponsesResponse,
+    StructuredOutputSpec, Thinking, ToolChoiceMode, format_deepseek_v41_prompt,
 };
 use serde_json::{Value, json};
 use std::fmt::{self, Debug};
@@ -70,8 +70,10 @@ pub struct ResponsesSseJob {
     pub reasoning_cfg: Option<ds_frontend::ResponsesReasoning>,
     /// Prompt token count to report when the engine never sends early prompt stats.
     pub fallback_prompt_tokens: usize,
-    /// Whether `</think>` reasoning parsing is enab led for this request.
+    /// Whether `</think>` reasoning parsing is enabled for this request.
     pub thinking_enabled: bool,
+    /// Whether `<｜DSML｜ calls>` tool-call parsing is enabled for this request.
+    pub has_tools: bool,
     /// Stop sequences to match across token boundaries.
     pub stop_sequences: Vec<String>,
     /// Tokenizer owning the incremental decorder for this stream.
@@ -86,6 +88,7 @@ impl Debug for ResponsesSseJob {
             .field("response_id", &self.response_id)
             .field("model", &self.model)
             .field("thinking_enabled", &self.thinking_enabled)
+            .field("has_tools", &self.has_tools)
             .field("stop_sequences", &self.stop_sequences)
             .finish_non_exhaustive()
     }
@@ -200,6 +203,15 @@ fn tokenize_prompt(
     state: &AppState,
     req: &ResponsesRequest,
 ) -> std::result::Result<(Vec<u32>, bool), HttpResponse> {
+    if let Err(msg) = req.validate_image_parts() {
+        return Err(error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some("input"),
+            "invalid_image",
+        ));
+    }
     if let Err(msg) = req.validate_no_literal_image_tokens() {
         return Err(error_response(
             400,
@@ -292,9 +304,9 @@ fn expand_images(
 }
 
 /// Default server-side output token cap when a request omits `max_tokens` / `max_output_tokens`.
-/// Prevents runaway un-capped generations from holding 1M tokens of KV; explicit caller limits
-/// still allow up to the full remaining context window (`DS_DEFAULT_MAX_OUTPUT_TOKENS=0` disables).
-const DEFAULT_MAX_OUTPUT_TOKENS: usize = 131_072;
+/// Matches official DeepSeek-V4.1-Flash-1214 model card (`>= 256K`); explicit caller limits still
+/// allow up to the full remaining context window (`DS_DEFAULT_MAX_OUTPUT_TOKENS=0` disables).
+const DEFAULT_MAX_OUTPUT_TOKENS: usize = 262_144;
 
 fn default_max_output_tokens(available_output: usize) -> usize {
     static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -311,15 +323,102 @@ fn default_max_output_tokens(available_output: usize) -> usize {
     }
 }
 
+/// Admitted generation stream and parser flags returned by [`prepare_generation`].
+pub(crate) struct PreparedGeneration {
+    pub(crate) rx: flume::Receiver<StreamEvent>,
+    pub(crate) prompt_tokens: usize,
+    pub(crate) thinking_enabled: bool,
+    pub(crate) has_tools: bool,
+}
+
+/// Validate thinking/effort, tool namespaces, `tool_choice`, and `response_format`
+/// before tokenizing or downloading images.
+fn validate_request_controls(
+    req: &ResponsesRequest,
+) -> Result<(ToolChoiceMode, Option<StructuredOutputSpec>), HttpResponse> {
+    if let Err((msg, param)) = req.resolve_thinking_config() {
+        return Err(error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some(param),
+            "invalid_parameter",
+        ));
+    }
+    if let Err((msg, param)) = req.validate_tool_namespaces() {
+        return Err(error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some(param),
+            "invalid_parameter",
+        ));
+    }
+    let tool_choice = req.resolve_tool_choice().map_err(|(msg, param)| {
+        error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some(param),
+            "invalid_parameter",
+        )
+    })?;
+    let structured_output = req.structured_output_spec().map_err(|msg| {
+        error_response(
+            400,
+            msg,
+            "invalid_request_error",
+            Some("response_format"),
+            "invalid_response_format",
+        )
+    })?;
+    if matches!(tool_choice, ToolChoiceMode::Required | ToolChoiceMode::Named(_))
+        && structured_output.is_some()
+    {
+        return Err(error_response(
+            400,
+            "tool_choice \"required\" or named function cannot be combined with structured JSON response_format",
+            "invalid_request_error",
+            Some("tool_choice"),
+            "invalid_parameter",
+        ));
+    }
+    Ok((tool_choice, structured_output))
+}
+
 /// Shared request validation, arena prompt formatting, admission bounds check, and engine
 /// submission used by both `POST /v1/responses` and `POST /v1/chat/completions`.
 pub(crate) fn prepare_generation(
     state: &AppState,
     req: &ResponsesRequest,
     request_id: String,
-) -> Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
+) -> Result<PreparedGeneration, HttpResponse> {
     let (temperature, top_p) = validate_sampling(req)?;
+    let (tool_choice, structured_output) = validate_request_controls(req)?;
     let (mut prompt_tokens, thinking_enabled) = tokenize_prompt(state, req)?;
+    // Compile the `llguidance` constraint ONCE here (before remote image fetches or GPU queueing)
+    // using the actual post-template `thinking_enabled` mode.
+    let compiled_constraint = if let Some(ref spec) = structured_output {
+        let tmode = if thinking_enabled {
+            ds_engine::structured::ThinkingMode::Enabled
+        } else {
+            ds_engine::structured::ThinkingMode::Disabled
+        };
+        state
+            .engine
+            .compile_structured_output(spec, tmode)
+            .map_err(|msg| {
+                error_response(
+                    400,
+                    msg,
+                    "invalid_request_error",
+                    Some("response_format"),
+                    "invalid_response_format",
+                )
+            })?
+    } else {
+        None
+    };
     let prepared_images = expand_images(req, &mut prompt_tokens)?;
 
     let prompt_len = prompt_tokens.len();
@@ -358,6 +457,7 @@ pub(crate) fn prepare_generation(
             "context_length_exceeded",
         ));
     }
+    let has_tools = !req.tools.is_empty() && !matches!(tool_choice, ToolChoiceMode::None);
     sub_generation(
         state,
         req,
@@ -368,7 +468,10 @@ pub(crate) fn prepare_generation(
             temperature,
             top_p,
             thinking_enabled,
+            has_tools,
             images: prepared_images,
+            structured_output,
+            constraint: compiled_constraint,
         },
     )
 }
@@ -381,7 +484,10 @@ struct AdmittedRequest {
     temperature: f32,
     top_p: f32,
     thinking_enabled: bool,
+    has_tools: bool,
     images: Vec<ds_frontend::vision::PreparedImage>,
+    structured_output: Option<StructuredOutputSpec>,
+    constraint: Option<ds_engine::structured::StructuredConstraint>,
 }
 
 /// Build and submit the engine [`GenerationRequest`] for an admitted request.
@@ -389,18 +495,8 @@ fn sub_generation(
     state: &AppState,
     req: &ResponsesRequest,
     admitted: AdmittedRequest,
-) -> std::result::Result<(flume::Receiver<StreamEvent>, usize, bool), HttpResponse> {
+) -> std::result::Result<PreparedGeneration, HttpResponse> {
     let prompt_len = admitted.prompt_tokens.len();
-    let structured_output = req.structured_output_spec().map_err(|msg| {
-        error_response(
-            400,
-            msg,
-            "invalid_request_error",
-            Some("response_format"),
-            "invalid_response_format",
-        )
-    })?;
-    let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
     let gen_req = GenerationRequest {
         request_id: admitted.request_id,
         prompt_tokens: admitted.prompt_tokens,
@@ -409,21 +505,29 @@ fn sub_generation(
         top_p: admitted.top_p,
         seed: req.seed,
         ignore_eos: req.ignore_eos.unwrap_or(false),
-        has_tools: tools_allowed && !req.tools.is_empty(),
+        has_tools: admitted.has_tools,
         thinking_enabled: admitted.thinking_enabled,
         images: admitted.images,
-        structured_output,
+        structured_output: admitted.structured_output,
     };
-    let rx = state.engine.submit(gen_req).map_err(|e| {
-        error_response(
-            503,
-            e.to_string(),
-            "server_error",
-            None,
-            "engine_unavailable",
-        )
-    })?;
-    Ok((rx, prompt_len, admitted.thinking_enabled))
+    let rx = state
+        .engine
+        .submit_with_constraint(gen_req, admitted.constraint)
+        .map_err(|e| {
+            error_response(
+                503,
+                e.to_string(),
+                "server_error",
+                None,
+                "engine_unavailable",
+            )
+        })?;
+    Ok(PreparedGeneration {
+        rx,
+        prompt_tokens: prompt_len,
+        thinking_enabled: admitted.thinking_enabled,
+        has_tools: admitted.has_tools,
+    })
 }
 
 #[expect(
@@ -658,11 +762,15 @@ fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
     let response_id = format!("resp_{}", Uuid::new_v4().simple());
     let created_at = unix_ts();
 
-    let (rx, prompt_tokens_len, thinking_enabled) =
-        match prepare_generation(state, &req, response_id.clone()) {
-            Ok(v) => v,
-            Err(resp) => return DispatchResult::Response(resp),
-        };
+    let PreparedGeneration {
+        rx,
+        prompt_tokens: prompt_tokens_len,
+        thinking_enabled,
+        has_tools,
+    } = match prepare_generation(state, &req, response_id.clone()) {
+        Ok(v) => v,
+        Err(resp) => return DispatchResult::Response(resp),
+    };
     let rx = maybe_tap_request_trace("/v1/responses", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
@@ -673,6 +781,7 @@ fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
             reasoning_cfg: req.reasoning,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
+            has_tools,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
             rx,
@@ -685,6 +794,7 @@ fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
             reasoning_cfg: req.reasoning,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
+            has_tools,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
             rx,
@@ -747,7 +857,6 @@ impl NonStreamingAccum {
     ) -> bool {
         match ev {
             ParsedEvent::ReasoningDelta(d) => {
-                self.reasoning_tokens += 1;
                 self.reasoning_text.push_str(&d);
             }
             ParsedEvent::ReasoningDone => {}
@@ -843,8 +952,12 @@ struct NonStreamingPipe {
 impl NonStreamingPipe {
     /// Feed one decoded text piece through the parser and the stop-sequence matcher.
     fn push_piece(&mut self, piece: &str, acc: &mut NonStreamingAccum) -> bool {
+        let was_in_thinking = self.parser.is_in_thinking();
         self.parsed_events.clear();
         self.parser.push(piece, &mut self.parsed_events);
+        if was_in_thinking {
+            acc.reasoning_tokens += 1;
+        }
         acc.apply_parsed_events(&mut self.parsed_events, &mut self.stopper)
     }
 
@@ -916,13 +1029,17 @@ pub(crate) async fn collect_non_streaming_response(job: ResponsesSseJob) -> Http
         reasoning_cfg,
         fallback_prompt_tokens,
         thinking_enabled,
+        has_tools,
         stop_sequences,
         tokenizer,
         rx,
     } = job;
     let mut pipe = NonStreamingPipe {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
+        parser: DeepSeekV41OutputParser::new_with_tools(
+            Thinking::from(thinking_enabled),
+            ParseTools::from(has_tools),
+        ),
         parsed_events: Vec::new(),
         stopper: chat::StopSequenceMatcher::new(stop_sequences),
     };
@@ -997,6 +1114,18 @@ struct SseDrain {
 }
 
 impl SseDrain {
+    /// Decode one generated token, parse it, and update output / reasoning token counts.
+    fn push_token(&mut self, token_id: u32, text_override: Option<String>) {
+        self.output_tokens_seen += 1;
+        let piece = text_override.unwrap_or_else(|| self.dec.push_token(token_id));
+        let was_in_thinking = self.parser.is_in_thinking();
+        self.parsed_events.clear();
+        self.parser.push(&piece, &mut self.parsed_events);
+        if was_in_thinking {
+            self.reasoning_tokens += 1;
+        }
+    }
+
     /// `usage` block for a stop-sequence truncation using the counters collected so far.
     fn usage_snapshot(&self) -> ResponseUsage {
         ResponseUsage {
@@ -1020,14 +1149,12 @@ impl SseDrain {
 async fn dispatch_parsed(
     events: &mut Vec<ParsedEvent>,
     fsm: &mut SseMachine,
-    reasoning_tokens: &mut usize,
     stopper: &mut chat::StopSequenceMatcher,
     writer: &mut SseWriter,
 ) -> (bool, bool) {
     for pe in events.drain(..) {
         match pe {
             ParsedEvent::ReasoningDelta(d) => {
-                *reasoning_tokens += 1;
                 if !perform_sse_effects(writer, fsm.step(SseInput::ReasoningDelta(d))).await {
                     return (false, false);
                 }
@@ -1105,14 +1232,10 @@ async fn drian_sse_events(
                 token_id,
                 text_override,
             } => {
-                d.output_tokens_seen += 1;
-                let piece = text_override.unwrap_or_else(|| d.dec.push_token(token_id));
-                d.parsed_events.clear();
-                d.parser.push(&piece, &mut d.parsed_events);
+                d.push_token(token_id, text_override);
                 let (open, hit) = dispatch_parsed(
                     &mut d.parsed_events,
                     fsm,
-                    &mut d.reasoning_tokens,
                     &mut d.stopper,
                     writer,
                 )
@@ -1139,7 +1262,6 @@ async fn drian_sse_events(
                 let (open, hit) = dispatch_parsed(
                     &mut d.parsed_events,
                     fsm,
-                    &mut d.reasoning_tokens,
                     &mut d.stopper,
                     writer,
                 )
@@ -1192,6 +1314,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
         reasoning_cfg,
         fallback_prompt_tokens,
         thinking_enabled,
+        has_tools,
         stop_sequences,
         tokenizer,
         rx,
@@ -1207,7 +1330,10 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
 
     let mut d = SseDrain {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
+        parser: DeepSeekV41OutputParser::new_with_tools(
+            Thinking::from(thinking_enabled),
+            ParseTools::from(has_tools),
+        ),
         parsed_events: Vec::new(),
         stopper: chat::StopSequenceMatcher::new(stop_sequences),
         final_usage: None,
@@ -1516,6 +1642,11 @@ mod tests {
         let config: Value = serde_json::from_str(embedded).unwrap();
         let models = config["providers"]["ds-local"]["models"].as_array().unwrap();
         assert_eq!(models.len(), 2);
+        assert_eq!(
+            models[0]["input"],
+            json!(["text", "image"]),
+            "pi bootstrap must advertise both text and image modalities"
+        );
         assert_eq!(models[0]["contextWindow"].as_u64().unwrap(), u64::try_from(GB300_ACTUAL_MAX_CONTEXT_TOKENS).expect("context tokens fit u64"));
         assert_eq!(models[0]["maxTokens"].as_u64().unwrap(), u64::try_from(GB300_ACTUAL_MAX_CONTEXT_TOKENS).expect("context tokens fit u64"));
 
@@ -1562,6 +1693,7 @@ mod tests {
                         reasoning_cfg: None,
                         fallback_prompt_tokens: 0,
                         thinking_enabled: false,
+                        has_tools: false,
                         stop_sequences: Vec::new(),
                         tokenizer,
                         rx: engine_rx,

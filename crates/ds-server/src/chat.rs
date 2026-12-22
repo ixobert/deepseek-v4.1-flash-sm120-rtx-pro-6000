@@ -6,18 +6,20 @@ use std::fmt::{self, Debug};
 
 use ds_engine::StreamEvent;
 use ds_frontend::{
-    IncrementalDecoder,
     ChatAssistantMessage, ChatCompletionChoice, ChatCompletionChunk, ChatCompletionChunkChoice,
     ChatCompletionDelta, ChatCompletionRequest, ChatCompletionResponse,
     ChatCompletionTokensDetails, ChatCompletionUsage, ChatPromptTokensDetails, ChatToolCall,
     ChatToolCallDelta, ChatToolCallFunction, ChatToolCallFunctionDelta, DeepSeekTokenizer,
-    DeepSeekV41OutputParser, ParsedEvent, Thinking,
+    DeepSeekV41OutputParser, IncrementalDecoder, ParseTools, ParsedEvent, Thinking,
 };
 use serde_json::json;
 use uuid::Uuid;
 
 use crate::http::{DispatchResult, HttpResponse, SseNext, SseWriter};
-use crate::{AppState, error_response, maybe_tap_request_trace, prepare_generation, unix_ts};
+use crate::{
+    AppState, PreparedGeneration, error_response, maybe_tap_request_trace, prepare_generation,
+    unix_ts,
+};
 
 /// Streaming-safe stop sequence filter over visible assistant text.
 ///
@@ -107,8 +109,10 @@ pub struct ChatSseJob {
     pub model: String,
     /// Prompt token count to report when the engine never sends early prompt stats.
     pub fallback_prompt_tokens: usize,
-    /// Whether ` response` reasoning parsing is enab led for this request.
+    /// Whether `</think>` reasoning parsing is enabled for this request.
     pub thinking_enabled: bool,
+    /// Whether `<｜DSML｜ calls>` tool-call parsing is enabled for this request.
+    pub has_tools: bool,
     /// Whether a final usage chunk is appended before `[DONE]`.
     pub include_usage: bool,
     /// Stop sequences to match across token boundaries.
@@ -125,6 +129,7 @@ impl Debug for ChatSseJob {
             .field("completion_id", &self.completion_id)
             .field("model", &self.model)
             .field("thinking_enabled", &self.thinking_enabled)
+            .field("has_tools", &self.has_tools)
             .field("include_usage", &self.include_usage)
             .field("stop_sequences", &self.stop_sequences)
             .finish_non_exhaustive()
@@ -177,11 +182,15 @@ pub(crate) fn create_chat_completion_route(state: &AppState, body: &[u8]) -> Dis
     let completion_id = format!("chatcmpl-{}", Uuid::new_v4().simple());
     let created = unix_ts();
 
-    let (rx, prompt_tokens_len, thinking_enabled) =
-        match prepare_generation(state, &resp_req, completion_id.clone()) {
-            Ok(v) => v,
-            Err(resp) => return DispatchResult::Response(resp),
-        };
+    let PreparedGeneration {
+        rx,
+        prompt_tokens: prompt_tokens_len,
+        thinking_enabled,
+        has_tools,
+    } = match prepare_generation(state, &resp_req, completion_id.clone()) {
+        Ok(v) => v,
+        Err(resp) => return DispatchResult::Response(resp),
+    };
     let rx = maybe_tap_request_trace("/v1/chat/completions", trace_body, prompt_tokens_len, rx);
 
     if stream_mode {
@@ -191,6 +200,7 @@ pub(crate) fn create_chat_completion_route(state: &AppState, body: &[u8]) -> Dis
             model,
             fallback_prompt_tokens: prompt_tokens_len,
             thinking_enabled,
+            has_tools,
             include_usage,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
@@ -204,6 +214,7 @@ pub(crate) fn create_chat_completion_route(state: &AppState, body: &[u8]) -> Dis
             fallback_prompt_tokens: prompt_tokens_len,
             include_usage,
             thinking_enabled,
+            has_tools,
             stop_sequences,
             tokenizer: state.tokenizer.clone(),
             rx,
@@ -242,7 +253,6 @@ impl ChatAccum {
     fn apply_parsed(&mut self, ev: ParsedEvent, stopper: &mut StopSequenceMatcher) -> bool {
         match ev {
             ParsedEvent::ReasoningDelta(d) => {
-                self.reasoning_tokens += 1;
                 self.reason_ing_text.push_str(&d);
             }
             ParsedEvent::ReasoningDone => {}
@@ -267,7 +277,12 @@ impl ChatAccum {
                 self.tool_calls.push(ChatToolCall {
                     id: call_id,
                     kind: "function".to_string(),
-                    function: ChatToolCallFunction { name, arguments },
+                    namespace: None,
+                    function: ChatToolCallFunction {
+                        name,
+                        arguments,
+                        namespace: None,
+                    },
                 });
             }
         }
@@ -308,8 +323,12 @@ struct ChatPipe {
 impl ChatPipe {
     /// Feed one decoded text piece through the parser and the stop-sequence matcher.
     fn push_piece(&mut self, piece: &str, acc: &mut ChatAccum) -> bool {
+        let was_in_thinking = self.parser.is_in_thinking();
         self.parsed_events.clear();
         self.parser.push(piece, &mut self.parsed_events);
+        if was_in_thinking {
+            acc.reasoning_tokens += 1;
+        }
         acc.apply_parsed_events(&mut self.parsed_events, &mut self.stopper)
     }
 
@@ -377,6 +396,7 @@ pub(crate) async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> Ht
         model,
         fallback_prompt_tokens,
         thinking_enabled,
+        has_tools,
         stop_sequences,
         tokenizer,
         rx,
@@ -384,7 +404,10 @@ pub(crate) async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> Ht
     } = job;
     let mut pipe = ChatPipe {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
+        parser: DeepSeekV41OutputParser::new_with_tools(
+            Thinking::from(thinking_enabled),
+            ParseTools::from(has_tools),
+        ),
         parsed_events: Vec::new(),
         stopper: StopSequenceMatcher::new(stop_sequences),
     };
@@ -570,14 +593,12 @@ async fn dispatch_chat_parsed(
     events: &mut Vec<ParsedEvent>,
     writer: &mut SseWriter,
     target: &ChatChunkTarget,
-    reasoning_tokens: &mut usize,
     stopper: &mut StopSequenceMatcher,
     tool_call_index: &mut u32,
 ) -> (bool, bool) {
     for pe in events.drain(..) {
         match pe {
             ParsedEvent::ReasoningDelta(delta) => {
-                *reasoning_tokens += 1;
                 let chunk = ChatCompletionDelta {
                     reasoning_content: Some(delta),
                     ..Default::default()
@@ -668,18 +689,20 @@ async fn drian_chat_events(
             } => {
                 d.completion_tokens += 1;
                 let piece = text_override.unwrap_or_else(|| d.dec.push_token(token_id));
+                let was_in_thinking = d.parser.is_in_thinking();
                 d.parsed_events.clear();
                 d.parser.push(&piece, &mut d.parsed_events);
-                let (open, hit) =
-                    dispatch_chat_parsed(
-                        &mut d.parsed_events,
-                        writer,
-                        target,
-                        &mut d.reasoning_tokens,
-                        &mut d.stopper,
-                        &mut d.tool_call_index,
-                    )
-                    .await;
+                if was_in_thinking {
+                    d.reasoning_tokens += 1;
+                }
+                let (open, hit) = dispatch_chat_parsed(
+                    &mut d.parsed_events,
+                    writer,
+                    target,
+                    &mut d.stopper,
+                    &mut d.tool_call_index,
+                )
+                .await;
                 if !open {
                     return ChatDrainOutcome::ClientDisconnected;
                 }
@@ -758,7 +781,6 @@ async fn finish_chat_drain(
         &mut d.parsed_events,
         writer,
         target,
-        &mut d.reasoning_tokens,
         &mut d.stopper,
         &mut d.tool_call_index,
     )
@@ -797,6 +819,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         model,
         fallback_prompt_tokens,
         thinking_enabled,
+        has_tools,
         include_usage,
         stop_sequences,
         tokenizer,
@@ -814,7 +837,10 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
     }
     let mut d = ChatDrain {
         dec: tokenizer.incremental_decoder(),
-        parser: DeepSeekV41OutputParser::new(Thinking::from(thinking_enabled)),
+        parser: DeepSeekV41OutputParser::new_with_tools(
+            Thinking::from(thinking_enabled),
+            ParseTools::from(has_tools),
+        ),
         parsed_events: Vec::new(),
         stopper: StopSequenceMatcher::new(stop_sequences),
         prompt_tokens: fallback_prompt_tokens,

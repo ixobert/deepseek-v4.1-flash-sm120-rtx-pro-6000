@@ -79,9 +79,29 @@ impl From<bool> for Thinking {
     }
 }
 
+/// Whether `<｜DSML｜ calls>` tool-call block extraction is enabled in [`DeepSeekV41OutputParser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "binary gate matching whether the request allows tool calls (`has_tools`)"
+)]
+pub enum ParseTools {
+    /// Detect and parse `<｜DSML｜ calls>` blocks into [`ParsedEvent::ToolCall`].
+    Enabled,
+    /// Treat all post-`</think>` output (including literal `<｜DSML｜ calls>`) as assistant text.
+    Disabled,
+}
+
+impl From<bool> for ParseTools {
+    fn from(enabled: bool) -> Self {
+        if enabled { Self::Enabled } else { Self::Disabled }
+    }
+}
+
 /// Incremental streaming parser for DeepSeek-V4.1 assistant generation.
 pub struct DeepSeekV41OutputParser {
     mode: Mode,
+    parse_tools: ParseTools,
     buf: String,
     tool_seq: usize,
 }
@@ -90,6 +110,7 @@ impl std::fmt::Debug for DeepSeekV41OutputParser {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DeepSeekV41OutputParser")
             .field("mode", &self.mode)
+            .field("parse_tools", &self.parse_tools)
             .field("buf_len", &self.buf.len())
             .field("tool_seq", &self.tool_seq)
             .finish_non_exhaustive()
@@ -97,17 +118,29 @@ impl std::fmt::Debug for DeepSeekV41OutputParser {
 }
 
 impl DeepSeekV41OutputParser {
-    /// New.
+    /// Create a new parser with DSML tool-call parsing enabled.
     pub fn new(thinking: Thinking) -> Self {
+        Self::new_with_tools(thinking, ParseTools::Enabled)
+    }
+
+    /// Create a new parser with explicit control over `<｜DSML｜ calls>` tool-call parsing.
+    pub fn new_with_tools(thinking: Thinking, parse_tools: ParseTools) -> Self {
         Self {
             mode: if matches!(thinking, Thinking::On) {
                 Mode::Thinking
             } else {
                 Mode::Text
             },
+            parse_tools,
             buf: String::with_capacity(512),
             tool_seq: 0,
         }
+    }
+
+    /// Whether the parser is currently inside the `<think>...</think>` reasoning phase.
+    #[inline]
+    pub fn is_in_thinking(&self) -> bool {
+        self.mode == Mode::Thinking
     }
 
     /// Push.
@@ -122,6 +155,49 @@ impl DeepSeekV41OutputParser {
     /// Finish.
     pub fn finish(&mut self, out: &mut Vec<ParsedEvent>) {
         self.drain(BufEnd::Eof, out);
+    }
+
+    fn drain_tool_block(&mut self, end: BufEnd, out: &mut Vec<ParsedEvent>) -> bool {
+        let trimmed_start = self.buf.len() - self.buf.trim_start().len();
+        if trimmed_start > 0 {
+            self.buf.drain(..trimmed_start);
+        }
+        if self.buf.starts_with(DSML_CALLS_END) {
+            self.buf.drain(..DSML_CALLS_END.len());
+            self.mode = Mode::Done;
+            return false;
+        }
+        if let Some(inv_end) = find_structural_invoke_end(&self.buf, end) {
+            let block = self.buf[..inv_end].to_string();
+            self.buf.drain(..inv_end + DSML_INVOKE_END.len());
+            if let Some((name, arguments)) = parse_dsml_invoke(&block) {
+                self.tool_seq += 1;
+                let call_id = format!(
+                    "call_{}_{}",
+                    self.tool_seq,
+                    &Uuid::new_v4().simple().to_string()[..8]
+                );
+                out.push(ParsedEvent::ToolCall {
+                    call_id,
+                    name,
+                    arguments,
+                });
+            } else {
+                // Malformed invoke or parameter header: emit verbatim fallback text
+                // instead of silently dropping the model output.
+                let mut raw = block;
+                raw.push_str(DSML_INVOKE_END);
+                out.push(ParsedEvent::TextDelta(raw));
+            }
+            return true;
+        }
+        if end.is_eof() {
+            if !self.buf.is_empty() {
+                out.push(ParsedEvent::TextDelta(std::mem::take(&mut self.buf)));
+            }
+            self.mode = Mode::Done;
+        }
+        false
     }
 
     fn drain(&mut self, end: BufEnd, out: &mut Vec<ParsedEvent>) {
@@ -155,6 +231,15 @@ impl DeepSeekV41OutputParser {
                     return;
                 }
                 Mode::Text => {
+                    if matches!(self.parse_tools, ParseTools::Disabled) {
+                        if !self.buf.is_empty() {
+                            out.push(ParsedEvent::TextDelta(std::mem::take(&mut self.buf)));
+                        }
+                        if end.is_eof() {
+                            self.mode = Mode::Done;
+                        }
+                        return;
+                    }
                     if let Some(pos) = self.buf.find(DSML_CALLS_START) {
                         let text = self.buf[..pos].trim_end_matches('\n');
                         if !text.is_empty() {
@@ -181,37 +266,9 @@ impl DeepSeekV41OutputParser {
                     return;
                 }
                 Mode::ToolBlock => {
-                    let trimmed_start = self.buf.len() - self.buf.trim_start().len();
-                    if trimmed_start > 0 {
-                        self.buf.drain(..trimmed_start);
-                    }
-                    if self.buf.starts_with(DSML_CALLS_END) {
-                        self.buf.drain(..DSML_CALLS_END.len());
-                        self.mode = Mode::Done;
+                    if !self.drain_tool_block(end, out) {
                         return;
                     }
-                    if let Some(inv_end) = find_structural_invoke_end(&self.buf, end) {
-                        let block = self.buf[..inv_end].to_string();
-                        self.buf.drain(..inv_end + DSML_INVOKE_END.len());
-                        if let Some((name, arguments)) = parse_dsml_invoke(&block) {
-                            self.tool_seq += 1;
-                            let call_id = format!(
-                                "call_{}_{}",
-                                self.tool_seq,
-                                &Uuid::new_v4().simple().to_string()[..8]
-                            );
-                            out.push(ParsedEvent::ToolCall {
-                                call_id,
-                                name,
-                                arguments,
-                            });
-                        }
-                        continue;
-                    }
-                    if end.is_eof() {
-                        self.mode = Mode::Done;
-                    }
-                    return;
                 }
                 Mode::Done => return,
             }
@@ -669,5 +726,116 @@ mod tests {
             "param without string attr must not swallow next param"
         );
         assert_eq!(parsed["limit"], 42, "typed numeric param with space before gt parsed");
+    }
+
+    #[test]
+    fn parse_tools_disabled_emits_dsml_blocks_as_literal_text() {
+        let doc = "Explain DSML.\n</think>Here is an example:\n\n\
+<｜DSML｜ calls>\n\
+<｜DSML｜ invoke name=\"bash\">\n\
+<｜DSML｜ parameter name=\"cmd\" string=\"true\">ls</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n\
+</｜DSML｜ calls>\n\
+And more text after the example.";
+        let mut parser = DeepSeekV41OutputParser::new_with_tools(Thinking::On, ParseTools::Disabled);
+        let mut events = Vec::new();
+        for ch in doc.chars() {
+            let mut tmp = [0u8; 4];
+            parser.push(ch.encode_utf8(&mut tmp), &mut events);
+        }
+        parser.finish(&mut events);
+
+        let tool_calls = events
+            .iter()
+            .filter(|e| matches!(e, ParsedEvent::ToolCall { .. }))
+            .count();
+        assert_eq!(tool_calls, 0, "parse_tools=Disabled must never emit ToolCall");
+        let text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            text.contains("<｜DSML｜ calls>") && text.contains("And more text after the example."),
+            "literal DSML block and trailing text must both survive verbatim: {text:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_param_header_emits_raw_fallback_text_and_keeps_valid_sibling_invoke() {
+        let stream = "<｜DSML｜ calls>\n\
+<｜DSML｜ invoke name=\"broken_tool\">\n\
+<｜DSML｜ parameter name=\"x\" string=\"true\"\nmissing_gt_value</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n\
+<｜DSML｜ invoke name=\"good_tool\">\n\
+<｜DSML｜ parameter name=\"k\" string=\"true\">ok</｜DSML｜ parameter>\n\
+</｜DSML｜ invoke>\n\
+</｜DSML｜ calls>";
+        let mut parser = DeepSeekV41OutputParser::new(Thinking::Off);
+        let mut events = Vec::new();
+        parser.push(stream, &mut events);
+        parser.finish(&mut events);
+
+        let fallback_text: String = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::TextDelta(s) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            fallback_text.contains("broken_tool") && fallback_text.contains("missing_gt_value"),
+            "malformed invoke must be emitted as fallback text rather than dropped: {fallback_text:?}"
+        );
+        let calls: Vec<(&str, &str)> = events
+            .iter()
+            .filter_map(|e| match e {
+                ParsedEvent::ToolCall { name, arguments, .. } => {
+                    Some((name.as_str(), arguments.as_str()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 1, "valid sibling invoke must still parse cleanly");
+        assert_eq!(calls[0].0, "good_tool", "sibling invoke name");
+    }
+
+    #[test]
+    fn is_in_thinking_tracks_exact_token_count_across_multibyte_and_partial_tags() {
+        let count_reasoning_tokens = |pieces: &[&str]| {
+            let mut parser = DeepSeekV41OutputParser::new(Thinking::On);
+            let mut events = Vec::new();
+            let mut reasoning_tokens = 0usize;
+            for piece in pieces {
+                let was_in_thinking = parser.is_in_thinking();
+                events.clear();
+                parser.push(piece, &mut events);
+                if was_in_thinking {
+                    reasoning_tokens += 1;
+                }
+            }
+            parser.finish(&mut events);
+            (reasoning_tokens, parser.is_in_thinking())
+        };
+
+        // Multi-byte UTF-8 partial tokens + split `</think>`: all 6 tokens through the closing
+        // `</think>` token count as reasoning; the 2 answer tokens after `</think>` do not.
+        let (n_split, still_thinking) =
+            count_reasoning_tokens(&["Let", "", "", "你", "</th", "ink>", "Answer", "!"]);
+        assert_eq!(n_split, 6, "pre-push sampling counts all 6 reasoning/closing tokens");
+        assert!(!still_thinking, "parser must exit Mode::Thinking after </think>");
+
+        // Real special `</think>` token: `"Step"` + `"</think>"` = 2 reasoning tokens, `"Ans"` = 0.
+        let (n_exact, still_exact) = count_reasoning_tokens(&["Step", "</think>", "Ans"]);
+        assert_eq!(n_exact, 2, "pre-push sampling counts reasoning token plus closing </think>");
+        assert!(!still_exact, "parser exited thinking on </think>");
+
+        // Single-token `"ok</think>"` and `"ok</think>bar"` count 1 reasoning token (not 0).
+        let (n_single, _) = count_reasoning_tokens(&["ok</think>", "rest"]);
+        assert_eq!(n_single, 1, "single-token ok</think> must count 1 reasoning token");
+        let (n_mixed, _) = count_reasoning_tokens(&["ok</think>bar", "baz"]);
+        assert_eq!(n_mixed, 1, "single-token ok</think>bar must count 1 reasoning token");
     }
 }

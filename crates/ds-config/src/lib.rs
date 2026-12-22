@@ -231,16 +231,16 @@ pub struct ModelConfig {
 /// Vision tower configuration parsed from checkpoint `config.json`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct VisionConfig {
-    /// Number of ViT transformer layers.
+    /// Number of `ViT` transformer layers.
     #[serde(default)]
     pub num_hidden_layers: Option<usize>,
-    /// ViT hidden width.
+    /// `ViT` hidden width.
     #[serde(default)]
     pub hidden_size: Option<usize>,
-    /// ViT attention head count.
+    /// `ViT` attention head count.
     #[serde(default)]
     pub num_attention_heads: Option<usize>,
-    /// ViT MLP intermediate width.
+    /// `ViT` MLP intermediate width.
     #[serde(default)]
     pub intermediate_size: Option<usize>,
     /// Square patch edge length in pixels.
@@ -249,8 +249,8 @@ pub struct VisionConfig {
     /// Spatial downsample ratio of the aligner.
     #[serde(default)]
     pub downsample_ratio: Option<usize>,
-    /// Maximum LLM tokens per image.
-    #[serde(default)]
+    /// Maximum LLM tokens per image (official `config.json` spells this `max_image_tokens`).
+    #[serde(default, alias = "max_image_tokens")]
     pub max_n_token: Option<usize>,
     /// Minimum pixels before upscaling.
     #[serde(default)]
@@ -258,7 +258,7 @@ pub struct VisionConfig {
     /// Optional max width/height aspect ratio cap.
     #[serde(default)]
     pub max_wh_ratio: Option<usize>,
-    /// Vision 2D RoPE base theta.
+    /// Vision 2D `RoPE` base theta.
     #[serde(default)]
     pub rope_theta: Option<f32>,
 }
@@ -621,5 +621,39 @@ mod tests {
         assert_eq!(cfg.text_config.engram_layer_ids, ds41::ENGRAM_LAYER_IDS);
         assert_eq!(cfg.text_config.hc_mult, ds41::HC_MULT);
         assert_eq!(cfg.text_config.dspark_block_size, ds41::DSPARK_BLOCK_SIZE);
+    }
+
+    #[test]
+    fn vision_config_accepts_official_max_image_tokens_alias() {
+        let raw = r#"{
+            "model_type": "deepseek_v41_vision",
+            "num_hidden_layers": 32,
+            "hidden_size": 1024,
+            "num_attention_heads": 16,
+            "intermediate_size": 2816,
+            "patch_size": 14,
+            "rope_theta": 10000,
+            "downsample_ratio": 3,
+            "max_image_tokens": 1024,
+            "min_pixels": 295936,
+            "max_wh_ratio": null
+        }"#;
+        let cfg: VisionConfig = serde_json::from_str(raw).expect("parse official vision_config");
+        assert_eq!(
+            cfg.max_n_token,
+            Some(1024),
+            "max_image_tokens must deserialize into VisionConfig::max_n_token"
+        );
+        assert_eq!(cfg.num_hidden_layers, Some(32), "num_hidden_layers");
+        assert_eq!(cfg.min_pixels, Some(295_936), "min_pixels");
+
+        let legacy = r#"{"max_n_token": 512}"#;
+        let legacy_cfg: VisionConfig =
+            serde_json::from_str(legacy).expect("parse legacy max_n_token");
+        assert_eq!(
+            legacy_cfg.max_n_token,
+            Some(512),
+            "canonical max_n_token key must continue to deserialize"
+        );
     }
 }

@@ -8,8 +8,9 @@ use serde_json::{Map, Value};
 
 use crate::parser::Thinking;
 use crate::types::{
-    ResponseInputItem, ResponseMessageContent, ResponseTool, ResponseToolOutput, ResponsesInput,
-    ResponsesRequest, StructuredOutputSpec, normalized_input_order,
+    ResolvedThinkingConfig, ResponseInputItem, ResponseMessageContent, ResponseTool,
+    ResponseToolOutput, ResponsesInput, ResponsesRequest, StructuredOutputSpec, ToolChoiceMode,
+    ToolNamespace, normalized_input_order,
 };
 
 /// BOS TOKEN.
@@ -43,6 +44,14 @@ const GROUNDING_TOKENS: &[&str] = &[
     "<｜/ref｜>",
     "<｜ref｜>",
 ];
+
+/// Whether assistant grounding tokens (`<｜ref｜>`, `<｜box｜>`, ...) should be preserved as
+/// special control spans while formatting a message's text content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroundingTokens {
+    Preserve,
+    Literal,
+}
 
 /// Arena-backed formatted prompt with explicit byte spans for template-emitted control tokens,
 /// mirroring official `encoding.py:_Prompt`.
@@ -130,10 +139,11 @@ impl<'a> FormattedPrompt<'a> {
 
     /// Append a [`ResponseMessageContent`] with official `"\n\n"` block separators and
     /// special-span `<｜deepseek_image｜>` placeholders for structured image blocks only.
-    fn push_message_content(&mut self, content: &ResponseMessageContent, is_assistant: bool) {
+    fn push_message_content(&mut self, content: &ResponseMessageContent, grounding: GroundingTokens) {
+        let preserve = matches!(grounding, GroundingTokens::Preserve);
         match content {
             ResponseMessageContent::Text(s) => {
-                if is_assistant {
+                if preserve {
                     self.push_assistant_text(s);
                 } else {
                     self.push_str(s);
@@ -142,7 +152,7 @@ impl<'a> FormattedPrompt<'a> {
             ResponseMessageContent::Parts(parts) => {
                 let mut wrote = false;
                 for p in parts {
-                    if p.image_url_str().is_some() {
+                    if p.resolved_image_payload().is_some() {
                         if wrote {
                             self.push_str("\n\n");
                         }
@@ -152,7 +162,7 @@ impl<'a> FormattedPrompt<'a> {
                         if wrote {
                             self.push_str("\n\n");
                         }
-                        if is_assistant {
+                        if preserve {
                             self.push_assistant_text(t);
                         } else {
                             self.push_str(t);
@@ -172,7 +182,7 @@ impl<'a> FormattedPrompt<'a> {
             ResponseToolOutput::Parts(parts) => {
                 let mut wrote = false;
                 for p in parts {
-                    if p.image_url_str().is_some() {
+                    if p.resolved_image_payload().is_some() {
                         if wrote {
                             self.push_str("\n\n");
                         }
@@ -191,42 +201,56 @@ impl<'a> FormattedPrompt<'a> {
     }
 }
 
-/// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
-/// matching `models/deepseek-4.1-flash-1017/encoding/encoding.py`:
-/// - `"none" | "off" | "disabled" | "0"` -> `(false, 0)` (chat mode: `<｜Assistant｜></think>`)
-/// - `"minimal"` -> `(true, 25)`
-/// - `"low"` -> `(true, 50)`
-/// - `"medium"` -> `(true, 65)`
-/// - `"high"` / default -> `(true, 75)`
-/// - `"xhigh"` -> `(true, 90)`
+/// Validate and resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget)`,
+/// matching official `chat_template.jinja:27` and `encoding/encoding.py`:
+/// - `None` (omitted) -> `(true, 75)`
+/// - `"none" | "off" | "disabled"` -> `(false, 0)` (chat mode: `<｜Assistant｜></think>`)
+/// - `"minimal" | "low"` -> `(true, 50)`
+/// - `"medium" | "high" | "xhigh"` -> `(true, 75)`
 /// - `"max"` -> `(true, 100)`
-/// - integer `"1".."100"` -> `(true, n.clamp(1, 100))`
+/// - integer `0` -> `(false, 0)`, integer `1..=100` -> `(true, n)`
 ///
-/// # Panics
-/// Panics if the clamped effort budget does not fit in `u8`; the clamp bounds it to `1..=100`,
-/// so this can only fire if that bound is changed.
-pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
-    let raw = effort.map(str::trim).filter(|s| !s.is_empty());
-    let Some(val) = raw else {
-        return (true, 75);
+/// # Errors
+/// Returns an error message on unrecognized strings, empty strings, or out-of-range integers
+/// (`< 0` or `> 100`).
+pub fn validate_v41_reasoning_effort(effort: Option<&str>) -> Result<(bool, u8), String> {
+    let Some(raw) = effort else {
+        return Ok((true, 75));
     };
+    let val = raw.trim();
+    if val.is_empty() {
+        return Err(
+            "Invalid reasoning_effort ``: expected integer in [0, 100] or one of \"none\", \"off\", \"disabled\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\""
+                .to_string(),
+        );
+    }
     match val.to_ascii_lowercase().as_str() {
-        "none" | "off" | "disabled" => (false, 0),
-        "minimal" => (true, 25),
-        "low" => (true, 50),
-        "medium" => (true, 65),
-        "high" => (true, 75),
-        "xhigh" => (true, 90),
-        "max" => (true, 100),
+        "none" | "off" | "disabled" => Ok((false, 0)),
+        "minimal" | "low" => Ok((true, 50)),
+        "medium" | "high" | "xhigh" => Ok((true, 75)),
+        "max" => Ok((true, 100)),
         other => match other.parse::<i64>() {
-            Ok(n) if n <= 0 => (false, 0),
-            Ok(n) => (
-                true,
-                u8::try_from(n.clamp(1, 100)).expect("reasoning effort budget is clamped to 1..=100"),
-            ),
-            Err(_) => (true, 75),
+            Ok(0) => Ok((false, 0)),
+            Ok(n) => match u8::try_from(n) {
+                Ok(budget @ 1..=100) => Ok((true, budget)),
+                _ => Err(format!(
+                    "Invalid reasoning_effort `{val}`: expected integer in [0, 100] or one of \"none\", \"off\", \"disabled\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\""
+                )),
+            },
+            Err(_) => Err(format!(
+                "Invalid reasoning_effort `{val}`: expected integer in [0, 100] or one of \"none\", \"off\", \"disabled\", \"minimal\", \"low\", \"medium\", \"high\", \"xhigh\", \"max\""
+            )),
         },
     }
+}
+
+/// Resolve DeepSeek-V4.1 reasoning effort into `(thinking_enabled, numeric_budget_1_to_100)`,
+/// falling back to the default `(true, 75)` on unrecognized input.
+///
+/// HTTP handlers should call [`validate_v41_reasoning_effort`] (or
+/// [`ResponsesRequest::resolve_thinking_config`]) to return HTTP 400 on invalid values.
+pub fn resolve_v41_reasoning_effort(effort: Option<&str>) -> (bool, u8) {
+    validate_v41_reasoning_effort(effort).unwrap_or((true, 75))
 }
 
 /// Format an `OpenAI` Responses API request directly into a control-span-annotated DeepSeek-V4.1
@@ -237,48 +261,92 @@ pub fn format_deepseek_v41_prompt<'a>(
     req: &ResponsesRequest,
     arena: &'a BumpArena,
 ) -> (FormattedPrompt<'a>, bool) {
-    let (thinking_enabled, effort_budget) = resolve_v41_reasoning_effort(
-        req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
-    );
+    let thinking_cfg = req.resolve_thinking_config().unwrap_or(ResolvedThinkingConfig {
+        thinking_enabled: true,
+        effort_budget: 75,
+        drop_thinking: None,
+    });
+    let tool_choice = req.resolve_tool_choice().unwrap_or(ToolChoiceMode::Auto);
+    let thinking = Thinking::from(thinking_cfg.thinking_enabled);
+
     let mut out = FormattedPrompt::new(arena, 8192);
     // 1. System header, numeric reasoning-effort prefix, instructions, tool block, and response format.
-    let start_idx = write_v41_system_block(
-        &mut out,
-        req,
-        if thinking_enabled { Thinking::On } else { Thinking::Off },
-        effort_budget,
-    );
+    let start_idx = write_v41_system_block(&mut out, req, thinking, thinking_cfg.effort_budget);
     // 2. Conversation turns (in normalized tool-result order).
     let turn_end = write_v41_turns(
         &mut out,
         req,
         start_idx,
-        if thinking_enabled {
-            Thinking::On
-        } else {
-            Thinking::Off
-        },
+        thinking,
+        thinking_cfg.drop_thinking,
+        &tool_choice,
     );
-    // 3. Open assistant generation turn unless continuing a trailing assistant prefill.
+    // 3. Optional per-turn tool_choice directive (mid-conversation `<｜System｜>` suffix so the
+    //    index-0 system block and prior conversation KV prefix stay 100% cache-reusable) and
+    //    open assistant generation header unless continuing a trailing assistant prefill.
     let parser_in_thinking = match turn_end {
         TurnEnd::NeedsAssistantHeader => {
+            if !req.tools.is_empty() {
+                write_v41_tool_choice_directive(&mut out, &tool_choice);
+            }
             out.push_special(ASSISTANT_TOKEN);
-            if thinking_enabled {
+            if thinking_cfg.thinking_enabled {
                 out.push_special(THINK_START);
             } else {
                 out.push_special(THINK_END);
             }
-            thinking_enabled
+            thinking_cfg.thinking_enabled
         }
         TurnEnd::TrailingAssistant { still_in_thinking } => still_in_thinking,
     };
     (out, parser_in_thinking)
 }
 
+/// Emit a mid-conversation `<｜System｜>` directive enforcing `tool_choice` immediately before the
+/// active `<｜Assistant｜>` turn without mutating the index-0 system prefix.
+fn write_v41_tool_choice_directive(out: &mut FormattedPrompt<'_>, tool_choice: &ToolChoiceMode) {
+    match tool_choice {
+        ToolChoiceMode::Auto => {}
+        ToolChoiceMode::None => {
+            out.push_special(SYSTEM_TOKEN);
+            out.push_str("Do not invoke any tools in this response; answer the user directly.");
+        }
+        ToolChoiceMode::Required => {
+            out.push_special(SYSTEM_TOKEN);
+            out.push_str("You MUST invoke at least one of the available tools in this response.");
+        }
+        ToolChoiceMode::Named(tool_name) => {
+            out.push_special(SYSTEM_TOKEN);
+            out.push_str("You MUST invoke the tool \"");
+            out.push_str(tool_name);
+            out.push_str("\" in this response.");
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeclaredTools {
+    Present,
+    Absent,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TurnEnd {
     NeedsAssistantHeader,
     TrailingAssistant { still_in_thinking: bool },
+}
+
+/// Whether the model may emit multiple parallel `<｜DSML｜ invoke>` calls in one turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParallelToolCalls {
+    Allowed,
+    Disabled,
+}
+
+impl From<bool> for ParallelToolCalls {
+    fn from(allowed: bool) -> Self {
+        if allowed { Self::Allowed } else { Self::Disabled }
+    }
 }
 
 /// Write the index-0 system header, reasoning-effort prefix, instructions, tool block, and
@@ -311,8 +379,9 @@ fn write_v41_system_block(
         }
     }
     let has_leading_system = start_idx > 0;
-    let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    let has_tools = tools_allowed && !req.tools.is_empty();
+    // Keep `## Tools` whenever tools are declared (even on mid-session `tool_choice: "none"`)
+    // so index-0 system KV prefix reuse stays intact across agentic synthesis turns.
+    let has_declared_tools = !req.tools.is_empty();
     let response_schema = match req.structured_output_spec() {
         Ok(Some(StructuredOutputSpec::JsonSchema(schema))) => Some(schema),
         _ => None,
@@ -321,7 +390,7 @@ fn write_v41_system_block(
     if thinking_enabled
         || has_instr
         || has_leading_system
-        || has_tools
+        || has_declared_tools
         || response_schema.is_some()
     {
         out.push_special(SYSTEM_TOKEN);
@@ -347,22 +416,20 @@ fn write_v41_system_block(
                 if wrote_system {
                     out.push_str("\n\n");
                 }
-                out.push_message_content(content, false);
+                out.push_message_content(content, GroundingTokens::Literal);
                 wrote_system = true;
             }
         }
     }
-    if has_tools {
-        if wrote_system {
-            out.push_str("\n\n");
-        }
-        write_v41_tools_block(out, &req.tools);
-        wrote_system = true;
+    if has_declared_tools {
+        // Unconditional `"\n\n"` before `## Tools`, matching official `encoding.py:762-763`
+        // and `chat_template.jinja:201` even when system content is empty.
+        out.push_str("\n\n");
+        write_v41_tools_block(out, &req.tools, ParallelToolCalls::from(req.parallel_tool_calls));
     }
     if let Some(ref schema) = response_schema {
-        if wrote_system {
-            out.push_str("\n\n");
-        }
+        // Unconditional `"\n\n"` before `## Response Format:`, matching `encoding.py:764-765`.
+        out.push_str("\n\n");
         out.push_str("## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n");
         write_py_json_value(&mut out.text, schema);
     }
@@ -387,9 +454,15 @@ fn write_v41_turns(
     req: &ResponsesRequest,
     start_idx: usize,
     thinking: Thinking,
+    drop_thinking_override: Option<bool>,
+    tool_choice: &ToolChoiceMode,
 ) -> TurnEnd {
-    let tools_allowed = req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
-    let has_tools = tools_allowed && !req.tools.is_empty();
+    let has_declared_tools = !req.tools.is_empty();
+    let declared_tools = if has_declared_tools {
+        DeclaredTools::Present
+    } else {
+        DeclaredTools::Absent
+    };
     match &req.input {
         ResponsesInput::Text(text) => {
             out.push_special(USER_TOKEN);
@@ -400,24 +473,23 @@ fn write_v41_turns(
             let order = normalized_input_order(items);
             let ordered_slice: Vec<&ResponseInputItem> =
                 order[start_idx..].iter().map(|&idx| &items[idx]).collect();
-            // Match encoding.py drop_thinking semantics:
-            // - When tools are declared, preserve reasoning across all turns (drop_thinking=False).
-            // - Without tools, strip reasoning before the latest non-tool user/mid-system turn.
-            let drop_thinking = if has_tools {
-                DropThinking::No
-            } else {
-                DropThinking::Yes
-            };
-            let last_user_idx = ordered_slice
-                .iter()
-                .rposition(|it| {
-                    matches!(
-                        it,
-                        ResponseInputItem::Message { role, .. }
-                            if role == "user" || role == "system" || role == "developer"
-                    )
-                })
-                .unwrap_or(0);
+            // Match official encoding.py:921-924 and chat_template.jinja:182:
+            // `effective_drop = drop_thinking and not has_tools`.
+            // Declared tools ALWAYS preserve prior reasoning (even if `drop_thinking: true`
+            // or `tool_choice: "none"`). Without tools, `drop_thinking` defaults to `true`.
+            let drop_thinking =
+                if has_declared_tools || drop_thinking_override == Some(false) {
+                    DropThinking::No
+                } else {
+                    DropThinking::Yes
+                };
+            let last_user_idx: Option<usize> = ordered_slice.iter().rposition(|it| {
+                matches!(
+                    it,
+                    ResponseInputItem::Message { role, .. }
+                        if role == "user" || role == "system" || role == "developer"
+                )
+            });
             let mut turn_end = TurnEnd::NeedsAssistantHeader;
             let mut i = 0usize;
             while i < ordered_slice.len() {
@@ -430,7 +502,7 @@ fn write_v41_turns(
                         if role == "system" || role == "developer" =>
                     {
                         out.push_special(SYSTEM_TOKEN);
-                        out.push_message_content(content, false);
+                        out.push_message_content(content, GroundingTokens::Literal);
                         i += 1;
                         turn_end = TurnEnd::NeedsAssistantHeader;
                     }
@@ -438,47 +510,30 @@ fn write_v41_turns(
                         i = write_v41_tool_output_turn(out, &ordered_slice, i);
                         turn_end = TurnEnd::NeedsAssistantHeader;
                     }
-                    ResponseInputItem::Reasoning { .. }
-                    | ResponseInputItem::FunctionCall { .. } => {
-                        let (next_i, trailing_state) = write_v41_assistant_turn(
-                            out,
-                            &ordered_slice,
-                            i,
-                            thinking,
-                            drop_thinking,
-                            last_user_idx,
-                        );
-                        i = next_i;
-                        if let Some(still_in_thinking) = trailing_state {
-                            turn_end = TurnEnd::TrailingAssistant { still_in_thinking };
-                        } else {
-                            turn_end = TurnEnd::NeedsAssistantHeader;
-                        }
-                    }
-                    ResponseInputItem::Message { role, .. } if role == "assistant" => {
-                        let (next_i, trailing_state) = write_v41_assistant_turn(
-                            out,
-                            &ordered_slice,
-                            i,
-                            thinking,
-                            drop_thinking,
-                            last_user_idx,
-                        );
-                        i = next_i;
-                        if let Some(still_in_thinking) = trailing_state {
-                            turn_end = TurnEnd::TrailingAssistant { still_in_thinking };
-                        } else {
-                            turn_end = TurnEnd::NeedsAssistantHeader;
-                        }
-                    }
-                    ResponseInputItem::Message { content, .. } => {
-                        // Guard against unknown message roles (e.g. non-standard `"tool"` message
-                        // items on `/v1/responses`) so the loop always advances and preserves 1:1
-                        // image placeholder alignment with `collect_image_urls`.
+                    ResponseInputItem::Message { role, content } if role != "assistant" => {
                         out.push_special(USER_TOKEN);
-                        out.push_message_content(content, false);
+                        out.push_message_content(content, GroundingTokens::Literal);
                         i += 1;
                         turn_end = TurnEnd::NeedsAssistantHeader;
+                    }
+                    ResponseInputItem::Reasoning { .. }
+                    | ResponseInputItem::FunctionCall { .. }
+                    | ResponseInputItem::Message { .. } => {
+                        let (next_i, trailing_state) = write_v41_assistant_turn(
+                            out,
+                            &ordered_slice,
+                            i,
+                            thinking,
+                            drop_thinking,
+                            last_user_idx,
+                            declared_tools,
+                            tool_choice,
+                        );
+                        i = next_i;
+                        turn_end = trailing_state.map_or(
+                            TurnEnd::NeedsAssistantHeader,
+                            |still_in_thinking| TurnEnd::TrailingAssistant { still_in_thinking },
+                        );
                     }
                 }
             }
@@ -490,19 +545,25 @@ fn write_v41_turns(
 /// Write one coalesced assistant turn (reasoning, visible text, DSML tool calls).
 ///
 /// Returns `(next_index, trailing_still_in_thinking)`: when this turn is the final item in the
-/// conversation (assistant prefill/continuation), omits `<｜end▁of▁sentence｜>` and returns
+/// conversation (assistant prefill/continuation), emits any active `tool_choice` directive
+/// immediately before `<｜Assistant｜>`, omits `<｜end▁of▁sentence｜>`, and returns
 /// `Some(still_in_thinking)` so the caller skips appending a duplicate `<｜Assistant｜>` turn.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coalescing one assistant turn threads formatter state, thinking policy, and trailing tool_choice directive"
+)]
 fn write_v41_assistant_turn(
     out: &mut FormattedPrompt<'_>,
     slice: &[&ResponseInputItem],
     turn_start: usize,
     thinking: Thinking,
     drop_thinking: DropThinking,
-    last_user_idx: usize,
+    last_user_idx: Option<usize>,
+    declared_tools: DeclaredTools,
+    tool_choice: &ToolChoiceMode,
 ) -> (usize, Option<bool>) {
     let thinking_enabled = matches!(thinking, Thinking::On);
     let mut i = turn_start;
-    out.push_special(ASSISTANT_TOKEN);
     let mut has_reasoning = false;
     let mut has_visible_or_calls = false;
     while i < slice.len() {
@@ -524,9 +585,15 @@ fn write_v41_assistant_turn(
     }
     let turn = &slice[turn_start..i];
     let is_trailing = i == slice.len();
+    if is_trailing && matches!(declared_tools, DeclaredTools::Present) {
+        write_v41_tool_choice_directive(out, tool_choice);
+    }
+    out.push_special(ASSISTANT_TOKEN);
     let keep_turn_thinking = thinking_enabled
         && has_reasoning
-        && (matches!(drop_thinking, DropThinking::No) || turn_start > last_user_idx || is_trailing);
+        && (matches!(drop_thinking, DropThinking::No)
+            || last_user_idx.is_none_or(|idx| turn_start > idx)
+            || is_trailing);
     let still_in_thinking = if keep_turn_thinking {
         out.push_special(THINK_START);
         for item in turn {
@@ -556,41 +623,50 @@ fn write_v41_assistant_turn(
             if wrote_text {
                 out.push_str("\n\n");
             }
-            out.push_message_content(content, true);
+            out.push_message_content(content, GroundingTokens::Preserve);
             wrote_text = true;
         }
     }
 
     // Assistant DSML tool calls
-    let calls: Vec<(&str, &str)> = turn
-        .iter()
-        .filter_map(|item| match item {
-            ResponseInputItem::FunctionCall {
-                name, arguments, ..
-            } => Some((name.as_str(), arguments.as_str())),
-            _ => None,
-        })
-        .collect();
-    if !calls.is_empty() {
-        out.push_str("\n\n<");
-        out.push_special(DSML_TOKEN);
-        out.push_str(" calls>\n");
-        for (idx, (name, arguments)) in calls.iter().enumerate() {
-            if idx > 0 {
-                out.push('\n');
-            }
-            write_v41_dsml_invoke(out, name, arguments);
-        }
-        out.push_str("\n</");
-        out.push_special(DSML_TOKEN);
-        out.push_str(" calls>");
-    }
+    write_v41_dsml_calls_block(out, turn);
     if is_trailing {
         (i, Some(still_in_thinking))
     } else {
         out.push_special(EOS_TOKEN);
         (i, None)
     }
+}
+
+/// Emit the `<｜DSML｜ calls>...</｜DSML｜ calls>` block for any `FunctionCall` items in `turn`.
+fn write_v41_dsml_calls_block(out: &mut FormattedPrompt<'_>, turn: &[&ResponseInputItem]) {
+    let calls: Vec<(&str, Option<&ToolNamespace>, &str)> = turn
+        .iter()
+        .filter_map(|item| match item {
+            ResponseInputItem::FunctionCall {
+                name,
+                namespace,
+                arguments,
+                ..
+            } => Some((name.as_str(), namespace.as_ref(), arguments.as_str())),
+            _ => None,
+        })
+        .collect();
+    if calls.is_empty() {
+        return;
+    }
+    out.push_str("\n\n<");
+    out.push_special(DSML_TOKEN);
+    out.push_str(" calls>\n");
+    for (idx, (name, namespace, arguments)) in calls.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        write_v41_dsml_invoke(out, name, *namespace, arguments);
+    }
+    out.push_str("\n</");
+    out.push_special(DSML_TOKEN);
+    out.push_str(" calls>");
 }
 
 /// Write one user turn (consecutive user messages and tool outputs under one `USER_TOKEN`).
@@ -610,7 +686,7 @@ fn write_v41_user_turn(
                 if !first {
                     out.push_str("\n\n");
                 }
-                out.push_message_content(content, false);
+                out.push_message_content(content, GroundingTokens::Literal);
                 first = false;
                 i += 1;
             }
@@ -657,7 +733,7 @@ fn write_v41_tool_output_turn(
                 if !first {
                     out.push_str("\n\n");
                 }
-                out.push_message_content(content, false);
+                out.push_message_content(content, GroundingTokens::Literal);
                 first = false;
                 i += 1;
             }
@@ -741,7 +817,11 @@ fn format_py_json_string(v: &Value) -> String {
     }
 }
 
-fn write_v41_tools_block(out: &mut FormattedPrompt<'_>, tools: &[ResponseTool]) {
+fn write_v41_tools_block(
+    out: &mut FormattedPrompt<'_>,
+    tools: &[ResponseTool],
+    parallel: ParallelToolCalls,
+) {
     out.push_str("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<");
     out.push_special(DSML_TOKEN);
     out.push_str(" calls>\" block like the following:\n\n<");
@@ -772,16 +852,12 @@ fn write_v41_tools_block(out: &mut FormattedPrompt<'_>, tools: &[ResponseTool]) 
 
     let mut wrote_any = false;
     for tool in tools {
-        let Some(name) = tool.resolved_name() else {
+        let Some(qualified_name) = tool.qualified_name() else {
             continue;
         };
         if wrote_any {
             out.push('\n');
         }
-        let qualified_name = match tool.resolved_namespace() {
-            Some(ns) if !name.contains("::") => format!("{ns}::{name}"),
-            _ => name.to_string(),
-        };
         let mut obj = Map::new();
         obj.insert("name".into(), Value::String(qualified_name));
         let desc = match (
@@ -799,6 +875,15 @@ fn write_v41_tools_block(out: &mut FormattedPrompt<'_>, tools: &[ResponseTool]) 
         if let Some(params) = tool.resolved_parameters() {
             obj.insert("parameters".into(), params.clone());
         }
+        let extra_fields = tool.function.as_ref().map_or(&tool.extra, |f| &f.extra);
+        for (k, v) in extra_fields {
+            if !matches!(
+                k.as_str(),
+                "type" | "name" | "namespace" | "description" | "parameters" | "function"
+            ) {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
         write_py_json_value(&mut out.text, &Value::Object(obj));
         wrote_any = true;
     }
@@ -806,6 +891,11 @@ fn write_v41_tools_block(out: &mut FormattedPrompt<'_>, tools: &[ResponseTool]) 
     out.push_str(
         "\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
     );
+    if matches!(parallel, ParallelToolCalls::Disabled) {
+        out.push_str(
+            "You MUST invoke at most one tool call per turn (do NOT make parallel tool calls).\n",
+        );
+    }
 }
 
 fn parse_dsml_arguments(arguments: &str) -> Map<String, Value> {
@@ -822,20 +912,30 @@ fn parse_dsml_arguments(arguments: &str) -> Map<String, Value> {
             break;
         }
     }
-    match cur {
-        Value::Object(map) => map,
-        _ => {
-            let mut m = Map::new();
-            m.insert("arguments".into(), Value::String(arguments.to_string()));
-            m
-        }
+    if let Value::Object(map) = cur {
+        map
+    } else {
+        let mut m = Map::new();
+        m.insert("arguments".into(), Value::String(arguments.to_string()));
+        m
     }
 }
 
-fn write_v41_dsml_invoke(out: &mut FormattedPrompt<'_>, name: &str, arguments: &str) {
+fn write_v41_dsml_invoke(
+    out: &mut FormattedPrompt<'_>,
+    name: &str,
+    namespace: Option<&ToolNamespace>,
+    arguments: &str,
+) {
     out.push('<');
     out.push_special(DSML_TOKEN);
     out.push_str(" invoke name=\"");
+    if let Some(ns) = namespace.and_then(ToolNamespace::name)
+        && !name.contains("::")
+    {
+        out.push_str(ns);
+        out.push_str("::");
+    }
     out.push_str(name);
     out.push_str("\">\n");
     let map = parse_dsml_arguments(arguments);
@@ -909,15 +1009,24 @@ mod tests {
     fn v41_numeric_effort_aliases_and_mid_conversation_system_match_encoding_py() {
         let arena = BumpArena::new(1024 * 1024);
 
-        // 1. Numeric & string effort mapping matches encoding.py (low=50, high=75, max=100, raw 1..100, none=off)
-        assert_eq!(resolve_v41_reasoning_effort(None), (true, 75));
-        assert_eq!(resolve_v41_reasoning_effort(Some("low")), (true, 50));
-        assert_eq!(resolve_v41_reasoning_effort(Some("medium")), (true, 65));
-        assert_eq!(resolve_v41_reasoning_effort(Some("high")), (true, 75));
-        assert_eq!(resolve_v41_reasoning_effort(Some("max")), (true, 100));
-        assert_eq!(resolve_v41_reasoning_effort(Some("42")), (true, 42));
-        assert_eq!(resolve_v41_reasoning_effort(Some("none")), (false, 0));
-        assert_eq!(resolve_v41_reasoning_effort(Some("0")), (false, 0));
+        // 1. Numeric & string effort mapping matches chat_template.jinja:27
+        // (minimal/low=50, medium/high/xhigh=75, max=100, raw 1..=100, none/off/disabled/0=off)
+        assert_eq!(resolve_v41_reasoning_effort(None), (true, 75), "default effort");
+        assert_eq!(resolve_v41_reasoning_effort(Some("minimal")), (true, 50), "minimal=50");
+        assert_eq!(resolve_v41_reasoning_effort(Some("low")), (true, 50), "low=50");
+        assert_eq!(resolve_v41_reasoning_effort(Some("medium")), (true, 75), "medium=75");
+        assert_eq!(resolve_v41_reasoning_effort(Some("high")), (true, 75), "high=75");
+        assert_eq!(resolve_v41_reasoning_effort(Some("xhigh")), (true, 75), "xhigh=75");
+        assert_eq!(resolve_v41_reasoning_effort(Some("max")), (true, 100), "max=100");
+        assert_eq!(resolve_v41_reasoning_effort(Some("42")), (true, 42), "numeric 42");
+        assert_eq!(resolve_v41_reasoning_effort(Some("none")), (false, 0), "none=off");
+        assert_eq!(resolve_v41_reasoning_effort(Some("off")), (false, 0), "off=off");
+        assert_eq!(resolve_v41_reasoning_effort(Some("disabled")), (false, 0), "disabled=off");
+        assert_eq!(resolve_v41_reasoning_effort(Some("0")), (false, 0), "0=off");
+        assert!(validate_v41_reasoning_effort(Some("-1")).is_err(), "-1 must fail validation");
+        assert!(validate_v41_reasoning_effort(Some("101")).is_err(), "101 must fail validation");
+        assert!(validate_v41_reasoning_effort(Some("ultra")).is_err(), "unknown string must fail");
+        assert!(validate_v41_reasoning_effort(Some("")).is_err(), "empty string must fail");
 
         // 2. Integer effort in JSON + mid-conversation <｜System｜> message
         let req_mid: ResponsesRequest = serde_json::from_value(json!({
@@ -1488,5 +1597,638 @@ mod tests {
         assert!(special_texts.contains(&"<｜/ref｜>"), "ref end must be special");
         assert!(special_texts.contains(&"<｜box｜>"), "box start must be special");
         assert!(special_texts.contains(&"<｜/box｜>"), "box end must be special");
+    }
+
+    const GOLDEN_TEST_OUTPUT_1_PREFIX: &str = concat!(
+        "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n",
+        "You are a helpful assistant.\n\n",
+        "## Tools\n\n",
+        "You have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<｜DSML｜ calls>\" block like the following:\n\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"$TOOL_NAME\">\n",
+        "<｜DSML｜ parameter name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</｜DSML｜ parameter>\n",
+        "...\n",
+        "</｜DSML｜ invoke>\n",
+        "<｜DSML｜ invoke name=\"$TOOL_NAME2\">\n",
+        "...\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls>\n\n",
+        "String parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\n",
+        "If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.\n\n",
+        "Otherwise, output directly after </think> with tool calls or final response.\n\n",
+        "### Available Tool Schemas\n\n",
+        "{\"name\": \"get_weather\", \"description\": \"Get the weather for a specific location\", \"parameters\": {\"type\": \"object\", \"properties\": {\"location\": {\"type\": \"string\", \"description\": \"The city name\"}, \"unit\": {\"type\": \"string\", \"enum\": [\"celsius\", \"fahrenheit\"], \"description\": \"Temperature unit\"}}, \"required\": [\"location\"]}}\n",
+        "{\"name\": \"search\", \"description\": \"Search the web for information\", \"parameters\": {\"type\": \"object\", \"properties\": {\"query\": {\"type\": \"string\", \"description\": \"Search query\"}, \"num_results\": {\"type\": \"integer\", \"description\": \"Number of results to return\"}}, \"required\": [\"query\"]}}\n\n",
+        "You MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n",
+        "<｜User｜>What's the weather like in Beijing?<｜Assistant｜><think>The user wants the weather in Beijing. I should call get_weather.</think>\n\n",
+        "<｜DSML｜ calls>\n",
+        "<｜DSML｜ invoke name=\"get_weather\">\n",
+        "<｜DSML｜ parameter name=\"location\" string=\"true\">Beijing</｜DSML｜ parameter>\n",
+        "<｜DSML｜ parameter name=\"unit\" string=\"true\">celsius</｜DSML｜ parameter>\n",
+        "</｜DSML｜ invoke>\n",
+        "</｜DSML｜ calls><｜end▁of▁sentence｜>",
+        "<｜User｜><tool_result>{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}</tool_result>",
+        "<｜Assistant｜><think>Got the weather data. Let me format a nice response.</think>",
+        "The weather in Beijing is currently sunny with a temperature of 22\u{00b0}C and 45% humidity.<｜end▁of▁sentence｜>"
+    );
+
+    #[test]
+    fn golden_official_encoding_test_case_1_matches_byte_for_byte() {
+        use crate::types::ChatCompletionRequest;
+
+        let arena = BumpArena::new(1024 * 1024);
+        // Official encoding/tests/test_input_1.json -> test_output_1.txt
+        let case1: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "current",
+            "chat_template_kwargs": {"thinking_mode": "thinking"},
+            "tools": [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "get_weather",
+                        "description": "Get the weather for a specific location",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "location": {"type": "string", "description": "The city name"},
+                                "unit": {
+                                    "type": "string",
+                                    "enum": ["celsius", "fahrenheit"],
+                                    "description": "Temperature unit"
+                                }
+                            },
+                            "required": ["location"]
+                        }
+                    }
+                },
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "search",
+                        "description": "Search the web for information",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {
+                                "query": {"type": "string", "description": "Search query"},
+                                "num_results": {"type": "integer", "description": "Number of results to return"}
+                            },
+                            "required": ["query"]
+                        }
+                    }
+                }
+            ],
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "What's the weather like in Beijing?"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "The user wants the weather in Beijing. I should call get_weather.",
+                    "content": "",
+                    "tool_calls": [{
+                        "type": "function",
+                        "function": {
+                            "name": "get_weather",
+                            "arguments": "{\"location\": \"Beijing\", \"unit\": \"celsius\"}"
+                        }
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_0",
+                    "content": "{\"temperature\": 22, \"condition\": \"sunny\", \"humidity\": 45}"
+                },
+                {
+                    "role": "assistant",
+                    "reasoning_content": "Got the weather data. Let me format a nice response.",
+                    "content": "The weather in Beijing is currently sunny with a temperature of 22\u{00b0}C and 45% humidity."
+                },
+                {"role": "user", "content": "Thanks!"}
+            ]
+        }))
+        .expect("deserialize official test_input_1 (including tool_call without id)");
+        let resp1 = case1.to_responses_request().expect("convert test_input_1");
+        let (p1, thinking1) = format_deepseek_v41_prompt(&resp1, &arena);
+        assert!(thinking1, "case 1 runs in thinking mode");
+        assert_eq!(
+            p1.as_str(),
+            format!("{GOLDEN_TEST_OUTPUT_1_PREFIX}<｜User｜>Thanks!<｜Assistant｜><think>"),
+            "official test_output_1.txt must match byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn golden_official_encoding_test_cases_2_and_5_match_byte_for_byte() {
+        use crate::types::ChatCompletionRequest;
+
+        let arena = BumpArena::new(1024 * 1024);
+        // Official encoding/tests/test_input_2.json -> test_output_2.txt (chat mode)
+        let case2: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "current",
+            "chat_template_kwargs": {"thinking_mode": "chat"},
+            "messages": [
+                {"role": "system", "content": "You are a helpful assistant."},
+                {"role": "user", "content": "Hello"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "The user said hello, I should greet back.",
+                    "content": "Hi there! How can I help you?"
+                },
+                {"role": "user", "content": "What is the capital of France?"},
+                {
+                    "role": "assistant",
+                    "reasoning_content": "The user asks about the capital of France. It is Paris.",
+                    "content": "The capital of France is Paris."
+                },
+                {"role": "user", "content": "And Spain?"}
+            ]
+        }))
+        .expect("deserialize official test_input_2");
+        let resp2 = case2.to_responses_request().expect("convert test_input_2");
+        let (p2, thinking2) = format_deepseek_v41_prompt(&resp2, &arena);
+        assert!(!thinking2, "case 2 runs in chat mode");
+        let expected_case2_prefix = "<｜begin▁of▁sentence｜><｜System｜>You are a helpful assistant.<｜User｜>Hello<｜Assistant｜></think>Hi there! How can I help you?<｜end▁of▁sentence｜><｜User｜>What is the capital of France?<｜Assistant｜></think>The capital of France is Paris.<｜end▁of▁sentence｜>";
+        assert_eq!(
+            p2.as_str(),
+            format!("{expected_case2_prefix}<｜User｜>And Spain?<｜Assistant｜></think>"),
+            "official test_output_2.txt must match byte-for-byte"
+        );
+
+        // Official encoding/tests/test_input_5.json -> test_output_5.txt (vision + effort=max)
+        let case5: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "current",
+            "chat_template_kwargs": {"thinking_mode": "thinking", "reasoning_effort": "max"},
+            "messages": [
+                {"role": "system", "content": "You are a helpful vision assistant."},
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "请按“第一张、第二张”的顺序回答：第一张图"},
+                        {"type": "image_url", "image_url": {"url": "examples/images/carrots.jpeg"}},
+                        {"type": "text", "text": "和第二张图"},
+                        {"type": "image_url", "image_url": {"url": "examples/images/corn.jpeg"}},
+                        {"type": "text", "text": "中分别是什么食材？它们通常食用的部位分别是什么？"}
+                    ]
+                }
+            ]
+        }))
+        .expect("deserialize official test_input_5");
+        let resp5 = case5.to_responses_request().expect("convert test_input_5");
+        let (p5, thinking5) = format_deepseek_v41_prompt(&resp5, &arena);
+        assert!(thinking5, "case 5 runs in thinking mode");
+        let expected_case5 = "<｜begin▁of▁sentence｜><｜System｜>Reasoning Effort: 100 (range 1-100, the higher the value, the more thorough the reasoning)\n\nYou are a helpful vision assistant.<｜User｜>请按“第一张、第二张”的顺序回答：第一张图\n\n<｜deepseek_image｜>\n\n和第二张图\n\n<｜deepseek_image｜>\n\n中分别是什么食材？它们通常食用的部位分别是什么？<｜Assistant｜><think>";
+        assert_eq!(
+            p5.as_str(),
+            expected_case5,
+            "official test_output_5.txt must match 100% byte-for-byte"
+        );
+    }
+
+    #[test]
+    fn chat_template_kwargs_and_thinking_precedence_matrix() {
+        use crate::types::ChatCompletionRequest;
+
+        let resolve_chat = |body: Value| {
+            let req: ChatCompletionRequest =
+                serde_json::from_value(body).expect("parse chat request");
+            let resp = req.to_responses_request().expect("convert chat request");
+            resp.resolve_thinking_config().expect("resolve thinking")
+        };
+
+        // Effort axis: explicit top-level reasoning_effort beats chat_template_kwargs.reasoning_effort
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"reasoning_effort": "high"}
+        }));
+        assert_eq!(
+            (c.thinking_enabled, c.effort_budget),
+            (false, 0),
+            "top-level effort=none beats kwargs.reasoning_effort=high"
+        );
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"reasoning_effort": "high"}
+        }));
+        assert_eq!(
+            (c.thinking_enabled, c.effort_budget),
+            (true, 50),
+            "top-level effort=low beats kwargs.reasoning_effort=high"
+        );
+
+        // Toggle axis (matching chat_template.jinja:10-18): explicit kwargs.thinking is NOT
+        // shadowed by top-level reasoning_effort.
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "chat_template_kwargs": {"thinking": false}
+        }));
+        assert_eq!(
+            (c.thinking_enabled, c.effort_budget),
+            (false, 0),
+            "explicit kwargs.thinking=false disables thinking even with reasoning_effort=high"
+        );
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "chat_template_kwargs": {"thinking": true}
+        }));
+        assert_eq!(
+            (c.thinking_enabled, c.effort_budget),
+            (true, 75),
+            "explicit kwargs.thinking=true overrides reasoning_effort=none to budget 75"
+        );
+
+        // Top-level thinking=true overrides top-level reasoning_effort="none" -> budget 75
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "none",
+            "thinking": true
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (true, 75), "explicit thinking=true overrides effort=none to 75");
+
+        // Top-level Anthropic object thinking={"type": "enabled"} + kwargs effort="low"
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "thinking": {"type": "enabled"},
+            "chat_template_kwargs": {"thinking_mode": "chat", "reasoning_effort": "low"}
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (true, 50), "top-level thinking object overrides kwargs thinking_mode");
+
+        // Top-level Anthropic object thinking={"type": "disabled"} overrides reasoning_effort="max"
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "max",
+            "thinking": {"type": "disabled"}
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (false, 0), "thinking disabled overrides effort=max");
+
+        // Inside chat_template_kwargs: thinking=true overrides reasoning_effort="none" -> 75
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"reasoning_effort": "none", "thinking": true}
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (true, 75), "kwargs thinking=true overrides kwargs effort=none");
+
+        // Inside chat_template_kwargs: integer reasoning_effort=42 and enable_thinking=false
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"reasoning_effort": 42}
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (true, 42), "kwargs integer reasoning_effort=42");
+
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"enable_thinking": false}
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (false, 0), "kwargs enable_thinking=false");
+
+        let c = resolve_chat(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "chat_template_kwargs": {"thinking_mode": "chat", "thinking": true}
+        }));
+        assert_eq!((c.thinking_enabled, c.effort_budget), (false, 0), "kwargs thinking_mode beats kwargs thinking");
+
+        // Validation errors (HTTP 400)
+        for bad in [
+            json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "bogus"}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": 101}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": -5}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "thinking": {"type": "maybe"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"thinking_mode": "invalid"}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": {"reasoning_effort": 150}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": "not-an-object"}),
+        ] {
+            let req: ChatCompletionRequest =
+                serde_json::from_value(bad).expect("parse invalid test case");
+            assert!(
+                req.to_responses_request().is_err(),
+                "invalid thinking/effort config must return validation error: {req:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_session_tool_choice_none_preserves_tools_prefix_and_reasoning() {
+        use crate::types::ChatCompletionRequest;
+
+        let arena = BumpArena::new(1024 * 1024);
+        let tools = json!([{
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "strict": true
+            }
+        }]);
+        let messages = json!([
+            {"role": "system", "content": "Be exact."},
+            {"role": "user", "content": "Inspect lib.rs"},
+            {
+                "role": "assistant",
+                "thinking": "Need to read lib.rs first.",
+                "content": "",
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "read_file", "arguments": "{\"path\":\"lib.rs\"}"}
+                }]
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "pub fn ok() {}"},
+            {"role": "user", "content": "Now summarize without calling more tools."}
+        ]);
+
+        let auto_req: ChatCompletionRequest = serde_json::from_value(json!({
+            "tools": tools,
+            "tool_choice": "auto",
+            "messages": messages
+        }))
+        .expect("parse auto request");
+        let none_req: ChatCompletionRequest = serde_json::from_value(json!({
+            "tools": tools,
+            "tool_choice": "none",
+            "messages": messages
+        }))
+        .expect("parse none request");
+
+        let (p_auto, _) = format_deepseek_v41_prompt(
+            &auto_req.to_responses_request().expect("convert auto"),
+            &arena,
+        );
+        let (p_none, _) = format_deepseek_v41_prompt(
+            &none_req.to_responses_request().expect("convert none"),
+            &arena,
+        );
+        // Everything before the final `<｜Assistant｜><think>` of the auto turn must be a 100%
+        // byte-for-byte prefix of the `tool_choice: "none"` turn (KV prefix cache + prior thinking
+        // preserved verbatim!).
+        let auto_prefix = p_auto
+            .as_str()
+            .strip_suffix("<｜Assistant｜><think>")
+            .expect("auto ends with assistant think header");
+        assert!(
+            p_none.as_str().starts_with(auto_prefix),
+            "tool_choice=none must preserve 100% of system ## Tools + prior thinking prefix!\nauto:\n{}\nnone:\n{}",
+            p_auto.as_str(),
+            p_none.as_str()
+        );
+        assert!(
+            p_none.as_str().contains("\"strict\": true"),
+            "LegacyFunctionDef extra keys (strict) must be preserved in tool schema"
+        );
+        assert!(
+            p_none.as_str().contains("<think>Need to read lib.rs first.</think>"),
+            "ChatMessage `thinking` alias and prior reasoning must be preserved"
+        );
+        assert!(
+            p_none.as_str().contains("Do not invoke any tools"),
+            "tool_choice=none must emit suffix directive"
+        );
+    }
+
+    #[test]
+    fn empty_assistant_turn_namespaced_calls_and_no_system_tools() {
+        use crate::types::ChatCompletionRequest;
+
+        let arena = BumpArena::new(1024 * 1024);
+
+        // 1. Empty assistant turn (`content: null`) prevents adjacent user turns from merging
+        let empty_asst: ChatCompletionRequest = serde_json::from_value(json!({
+            "reasoning_effort": "none",
+            "messages": [
+                {"role": "user", "content": "First"},
+                {"role": "assistant", "content": null},
+                {"role": "user", "content": "Second"}
+            ]
+        }))
+        .expect("parse empty assistant");
+        let (p_empty, _) = format_deepseek_v41_prompt(
+            &empty_asst.to_responses_request().expect("convert empty assistant"),
+            &arena,
+        );
+        assert_eq!(
+            p_empty.as_str(),
+            "<｜begin▁of▁sentence｜><｜User｜>First<｜Assistant｜></think><｜end▁of▁sentence｜><｜User｜>Second<｜Assistant｜></think>",
+            "empty assistant turn must stay intact between user turns"
+        );
+
+        // 2. Namespaced tool call on ChatToolCall + no double-prefix + no leading system `\n\n## Tools`
+        let ns_req: ChatCompletionRequest = serde_json::from_value(json!({
+            "reasoning_effort": "none",
+            "parallel_tool_calls": false,
+            "tools": [{
+                "type": "function",
+                "namespace": "db",
+                "function": {"name": "query", "parameters": {"type": "object"}}
+            }],
+            "tool_choice": {"type": "function", "function": {"name": "db::query"}},
+            "messages": [
+                {"role": "user", "content": "Run"},
+                {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"namespace": "db", "function": {"name": "query", "arguments": "{\"sql\":\"select 1\"}"}},
+                        {"namespace": "db", "function": {"name": "db::query", "arguments": {"sql": "select 2"}}}
+                    ]
+                },
+                {"role": "tool", "content": "ok"}
+            ]
+        }))
+        .expect("parse namespaced request");
+        let (p_ns, _) = format_deepseek_v41_prompt(
+            &ns_req.to_responses_request().expect("convert namespaced"),
+            &arena,
+        );
+        assert!(
+            p_ns.as_str().starts_with("<｜begin▁of▁sentence｜><｜System｜>\n\n## Tools\n\n"),
+            "no-system tools block must keep leading double newline before ## Tools: {}",
+            p_ns.as_str()
+        );
+        assert!(
+            p_ns.as_str().contains("at most one tool call per turn"),
+            "parallel_tool_calls=false must emit single-tool-call instruction"
+        );
+        assert!(
+            !p_ns.as_str().contains("db::db::query"),
+            "already-qualified name must not be double-prefixed"
+        );
+        assert_eq!(
+            p_ns.as_str().matches("<｜DSML｜ invoke name=\"db::query\">").count(),
+            2,
+            "both invokes must be qualified as db::query"
+        );
+        assert!(
+            p_ns.as_str().contains("You MUST invoke the tool \"db::query\""),
+            "named tool_choice must emit directive"
+        );
+    }
+
+    #[test]
+    fn anthropic_images_no_user_reasoning_drop_thinking_and_unsupported_params() {
+        use crate::types::ChatCompletionRequest;
+
+        let arena = BumpArena::new(1024 * 1024);
+
+        // 1. Anthropic/official `{"type": "image", ...}` blocks + invalid image rejection
+        let img_req: ChatCompletionRequest = serde_json::from_value(json!({
+            "reasoning_effort": "none",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Look:"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUFB"}},
+                    {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
+                    {"type": "image", "url": "https://example.com/b.png"},
+                    {"type": "image", "data": "QkJC"}
+                ]
+            }]
+        }))
+        .expect("parse anthropic/official image blocks");
+        let img_resp = img_req.to_responses_request().expect("convert image req");
+        assert!(img_resp.validate_image_parts().is_ok(), "valid image blocks must pass");
+        assert_eq!(
+            img_resp.collect_image_urls(),
+            vec![
+                "data:image/png;base64,QUFB",
+                "https://example.com/a.png",
+                "https://example.com/b.png",
+                "QkJC",
+            ],
+            "all 4 image payload forms must resolve in order"
+        );
+        let (p_img, _) = format_deepseek_v41_prompt(&img_resp, &arena);
+        assert_eq!(
+            p_img.as_str().matches(IMAGE_PLACEHOLDER).count(),
+            4,
+            "all 4 image blocks must render <｜deepseek_image｜>"
+        );
+
+        let bad_img: ResponsesRequest = serde_json::from_value(json!({
+            "input": [{"role": "user", "content": [{"type": "image"}]}]
+        }))
+        .expect("parse empty image block");
+        assert!(
+            bad_img.validate_image_parts().is_err(),
+            "image block without source/url/data must fail validation"
+        );
+
+        // 2. `last_user_idx == None` preserves reasoning on leading assistant turn
+        let no_user: ResponsesRequest = serde_json::from_value(json!({
+            "input": [
+                {"type": "reasoning", "content": [{"type": "reasoning_text", "text": "Keep me"}]},
+                {"role": "assistant", "content": "Start"}
+            ]
+        }))
+        .expect("parse assistant-only input");
+        let (p_no_user, _) = format_deepseek_v41_prompt(&no_user, &arena);
+        assert!(
+            p_no_user.as_str().contains("<think>Keep me</think>Start"),
+            "assistant turn with no preceding user must keep reasoning: {}",
+            p_no_user.as_str()
+        );
+
+        // 3. `drop_thinking: false` preserves reasoning without tools, and `drop_thinking: true`
+        //    with declared tools STILL retains prior reasoning (`encoding.py:921-924`).
+        let keep_think: ChatCompletionRequest = serde_json::from_value(json!({
+            "chat_template_kwargs": {"drop_thinking": false},
+            "messages": [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "reasoning_content": "R1", "thinking": null, "content": "A1"},
+                {"role": "user", "content": "Q2"}
+            ]
+        }))
+        .expect("parse drop_thinking=false with both reasoning_content and thinking:null");
+        let (p_keep, _) = format_deepseek_v41_prompt(
+            &keep_think.to_responses_request().expect("convert keep_think"),
+            &arena,
+        );
+        assert!(
+            p_keep.as_str().contains("<think>R1</think>A1"),
+            "drop_thinking=false must preserve prior turn reasoning without tools: {}",
+            p_keep.as_str()
+        );
+
+        let tools_keep_think: ChatCompletionRequest = serde_json::from_value(json!({
+            "chat_template_kwargs": {"drop_thinking": true},
+            "tools": [{"type": "function", "name": "ping", "strict": true}],
+            "messages": [
+                {"role": "user", "content": "Q1"},
+                {"role": "assistant", "reasoning_content": "ToolReason1", "content": "A1"},
+                {"role": "user", "content": "Q2"}
+            ]
+        }))
+        .expect("parse drop_thinking=true with flat Responses tool extra field");
+        let (p_tools_keep, _) = format_deepseek_v41_prompt(
+            &tools_keep_think.to_responses_request().expect("convert tools_keep_think"),
+            &arena,
+        );
+        assert!(
+            p_tools_keep.as_str().contains("<think>ToolReason1</think>A1"),
+            "declared tools must never drop reasoning even when drop_thinking=true: {}",
+            p_tools_keep.as_str()
+        );
+        assert!(
+            p_tools_keep.as_str().contains("\"strict\": true"),
+            "flat ResponseTool extra fields must be preserved in tool schema"
+        );
+    }
+
+    #[test]
+    fn unsupported_openai_params_namespaces_and_trailing_prefill_tool_choice() {
+        use crate::types::ChatCompletionRequest;
+
+        let ok_defaults: ChatCompletionRequest = serde_json::from_value(json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "logit_bias": {},
+            "logprobs": false,
+            "top_logprobs": 0
+        }))
+        .expect("parse default unsupported params including top_logprobs=0");
+        assert!(
+            ok_defaults.to_responses_request().is_ok(),
+            "zero/false/empty defaults including top_logprobs=0 must be accepted"
+        );
+        for bad_param in [
+            json!({"messages": [{"role": "user", "content": "hi"}], "presence_penalty": 0.5}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "frequency_penalty": -0.2}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "logit_bias": {"1": 1.0}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "logprobs": true}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "top_logprobs": 5}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "tool_choice": {"type": "function", "function": {"name": "missing"}}}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "namespace": "db", "name": "other::query"}]}),
+            json!({"messages": [{"role": "user", "content": "hi"}], "tools": [{"type": "function", "namespace": "a::b", "name": "query"}]}),
+        ] {
+            let req: ChatCompletionRequest =
+                serde_json::from_value(bad_param).expect("parse rejected param request");
+            assert!(
+                req.to_responses_request().is_err(),
+                "non-default unsupported param, bad tool_choice, or conflicting namespace must be rejected: {req:?}"
+            );
+        }
+
+        // Trailing assistant prefill still emits the active tool_choice directive before `<｜Assistant｜>`.
+        let arena = BumpArena::new(64 * 1024);
+        let prefill_tc: ResponsesRequest = serde_json::from_value(json!({
+            "reasoning": {"effort": "none"},
+            "tools": [{"type": "function", "name": "ping"}],
+            "tool_choice": {"type": "function", "name": "ping"},
+            "input": [
+                {"role": "user", "content": "Check"},
+                {"role": "assistant", "content": "Calling ping now"}
+            ]
+        }))
+        .expect("parse trailing prefill with tool_choice");
+        let (p_tc, _) = format_deepseek_v41_prompt(&prefill_tc, &arena);
+        assert!(
+            p_tc.as_str().ends_with(
+                "<｜System｜>You MUST invoke the tool \"ping\" in this response.<｜Assistant｜></think>Calling ping now"
+            ),
+            "trailing assistant prefill must include tool_choice directive before <｜Assistant｜>: {}",
+            p_tc.as_str()
+        );
     }
 }
