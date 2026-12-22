@@ -1706,9 +1706,9 @@ impl Gb300ModelRunner {
                     )?;
                     if head_mode == 1 || head_mode == 2 {
                         check_cuda(
-                            // SAFETY: all 4 TP ranks gather `[b, local_vocab]` into `[b, VOCAB_SIZE]` inside the graph!
+                            // SAFETY: gathers `[b, local_vocab]` from peers into Rank 0's `[b, VOCAB_SIZE]` inside the graph!
                             unsafe {
-                                ffi::ds_p2p_allgather_logits_f32(
+                                ffi::ds_p2p_gather_logits_rank0_f32(
                                     count_i32(self.tp.rank),
                                     self.scratch.local_logits.as_ptr(),
                                     self.scratch.logits.as_ptr().cast_mut(),
@@ -1717,7 +1717,7 @@ impl Gb300ModelRunner {
                                     s,
                                 )
                             },
-                            "lm_head_p2p_allgather",
+                            "lm_head_p2p_gather_rank0",
                         )?;
                         if head_mode == 1 && self.tp.rank == 0 && let Some(ref dsp) = self.dspark {
                             check_cuda(

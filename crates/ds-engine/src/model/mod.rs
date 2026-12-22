@@ -1471,9 +1471,9 @@ pub struct DsparkState {
     pub final_norm: DeviceBuf<u16>,
     /// `[129280, 256]` `BF16`
     pub markov_embed: DeviceBuf<u16>,
-    /// `[129280, 256]` `BF16`
+    /// `[VOCAB_SIZE / tp_world_size, 256]` `BF16` (vocab-sharded on TP>1; full `[129280, 256]` on TP=1).
     pub markov_head: DeviceBuf<u16>,
-    /// `[129280]` `F32` exact row L2-norm upper bounds (`||h_v||_2 * 1.001 + 1e-4`) for bit-exact Cauchy-Schwarz Markov pruning.
+    /// `[VOCAB_SIZE / tp_world_size]` `F32` exact row L2-norm upper bounds (`||h_v||_2 * 1.001 + 1e-4`) for bit-exact Cauchy-Schwarz Markov pruning.
     pub markov_head_norm: DeviceBuf<f32>,
     /// `[5]` `U32` base logit argmax indices (`v0`) per draft position for pruned Markov argmax.
     pub d_base_v0: DeviceBuf<u32>,
@@ -2427,8 +2427,8 @@ fn load_u16_hbm_row_shard(
         return DeviceBuf::from_slice(slice, stream);
     }
     ensure!(
-        slice.len() % world_size == 0,
-        "BF16 tensor {name} len {} not divisible by tp={world_size}",
+        rank < world_size && slice.len().is_multiple_of(world_size),
+        "BF16 tensor {name} len {} not divisible by tp={world_size} or rank={rank} >= tp",
         slice.len()
     );
     let chunk = slice.len() / world_size;
@@ -3122,12 +3122,32 @@ impl DsparkState {
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
         let markov_embed = load_u16_hbm(store, "mtp.2.markov_head.embed.weight", stream)?;
-        let markov_head = load_u16_hbm(store, "mtp.2.markov_head.head.weight", stream)?;
+        let markov_head = load_u16_hbm_row_shard(
+            store,
+            "mtp.2.markov_head.head.weight",
+            tp.rank,
+            tp.world_size,
+            stream,
+        )?;
         let markov_head_norm = {
             let raw = store.tensor_bytes("mtp.2.markov_head.head.weight")?;
             let w_u16: &[u16] = alined_slice(raw).context("mtp.2.markov_head.head.weight")?;
             let m_rank = ds41::DSPARK_MARKOV_RANK;
-            let norms: Vec<f32> = w_u16
+            let shard_u16 = if tp.world_size > 1 {
+                ensure!(
+                    tp.rank < tp.world_size && w_u16.len().is_multiple_of(m_rank * tp.world_size),
+                    "mtp.2.markov_head.head.weight len {} not divisible by m_rank*tp ({}*{}) or rank={} >= tp",
+                    w_u16.len(),
+                    m_rank,
+                    tp.world_size,
+                    tp.rank
+                );
+                let chunk = w_u16.len() / tp.world_size;
+                &w_u16[tp.rank * chunk..(tp.rank + 1) * chunk]
+            } else {
+                w_u16
+            };
+            let norms: Vec<f32> = shard_u16
                 .par_chunks_exact(m_rank)
                 .map(|row| {
                     let mut s2 = 0.0f32;

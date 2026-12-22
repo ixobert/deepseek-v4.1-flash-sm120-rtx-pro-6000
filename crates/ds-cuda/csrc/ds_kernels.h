@@ -1196,6 +1196,29 @@ int ds_dspark_markov_add_sample_batch_save_meta_f32(
     int save_meta_base,          // saves ws->meta[0..nb] into ws->meta[save_meta_base..+nb]
     ds_stream_t stream);
 
+int ds_dspark_markov_add_local_f32(
+    float* logits_step,          // [nb, local_vocab] updated in-place on this TP rank
+    const uint16_t* m_embed,     // [full_vocab, rank] BF16
+    const uint16_t* m_head_shard,// [local_vocab, rank] BF16
+    const uint32_t* prev_toks,   // [nb] global token IDs in [0, full_vocab)
+    int nb,                      // 1..=16
+    int local_vocab,
+    int full_vocab,
+    int rank,
+    ds_stream_t stream);
+
+int ds_sample_top_p_save_meta_f32(
+    const float* logits,         // [nb, vocab]
+    const uint32_t* prev_toks,   // optional [nb] guard (nullptr to disable); >= vocab -> INVALID (requires vocab >= 4096)
+    const float* temps,          // [nb]
+    const float* top_ps,         // [nb]
+    const float* rng_u,          // [nb]
+    uint32_t* out_ids,           // [nb]
+    int nb,                      // 1..=16
+    int vocab,
+    int save_meta_base,          // < 0 disables; otherwise in [nb, MB_MAX_ROWS - nb] (requires vocab >= 4096)
+    ds_stream_t stream);
+
 int ds_dspark_stash_draft_meta_transpose(
     int dst_base,                // stream-major base: dst_base + s * ks + j
     int src_base,                // step-major base: src_base + j * nb + s
@@ -1361,6 +1384,29 @@ int ds_p2p_allgather_logits_f32(
     float* full_logits_out,
     int m,
     int local_vocab,
+    ds_stream_t stream);
+
+int ds_p2p_gather_logits_rank0_f32(
+    int rank,
+    const float* local_logits,
+    float* full_logits_out,
+    int m,
+    int local_vocab,
+    ds_stream_t stream);
+
+int ds_p2p_gather_logits_rank0_mode_f32(
+    int rank,
+    const float* local_logits,
+    float* full_logits_out,
+    int m,
+    int local_vocab,
+    int stagger_mode,
+    ds_stream_t stream);
+
+int ds_p2p_broadcast_u32_from_rank0(
+    int rank,
+    uint32_t* buf,
+    int n,
     ds_stream_t stream);
 
 int ds_p2p_allgather_rows_i32(

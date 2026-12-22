@@ -1472,6 +1472,36 @@ pub mod ffi {
             stream: DsStream,
         ) -> i32;
 
+        /// TP-sharded in-place `DSpark` Markov bigram add over `[nb, local_vocab]` (4x less `markov_head` GDDR7 traffic).
+        pub fn ds_dspark_markov_add_local_f32(
+            logits_step: *mut f32,
+            m_embed: *const u16,
+            m_head_shard: *const u16,
+            prev_toks: *const u32,
+            nb: i32,
+            local_vocab: i32,
+            full_vocab: i32,
+            rank: i32,
+            stream: DsStream,
+        ) -> i32;
+
+        /// Multi-block zero-FP64 exact top-p categorical sampler over `[nb, vocab]` that saves `DsDistMeta`
+        /// into `ws->meta[save_meta_base..+nb]` (`save_meta_base` in `[nb, 128 - nb]`; `vocab >= 4096`
+        /// required whenever `save_meta_base >= 0` or `prev_toks` is non-null). Bit-exact with
+        /// `ds_dspark_markov_add_sample[_batch]_save_meta_f32`.
+        pub fn ds_sample_top_p_save_meta_f32(
+            logits: *const f32,
+            prev_toks: *const u32,
+            temps: *const f32,
+            top_ps: *const f32,
+            rng_u: *const f32,
+            out_ids: *mut u32,
+            nb: i32,
+            vocab: i32,
+            save_meta_base: i32,
+            stream: DsStream,
+        ) -> i32;
+
         /// Transposes step-major stashed DSpark draft meta `[ks, nb]` into stream-major `[nb, ks]`.
         pub fn ds_dspark_stash_draft_meta_transpose(
             dst_base: i32,
@@ -1661,6 +1691,32 @@ pub mod ffi {
             full_logits_out: *mut f32,
             m: i32,
             local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Rank-0-only P2P gather of sharded `[m, local_vocab]` FP32 logits into Rank 0's `[m, world_size * local_vocab]`.
+        pub fn ds_p2p_gather_logits_rank0_f32(
+            rank: i32,
+            local_logits: *const f32,
+            full_logits_out: *mut f32,
+            m: i32,
+            local_vocab: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Rank-0-only P2P gather with explicit stagger mode (`<0`: auto, `0`: 1-barrier, `>0`: staggered).
+        pub fn ds_p2p_gather_logits_rank0_mode_f32(
+            rank: i32,
+            local_logits: *const f32,
+            full_logits_out: *mut f32,
+            m: i32,
+            local_vocab: i32,
+            stagger_mode: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// 1-CTA P2P broadcast of `n` `u32` elements from Rank 0 to all peer ranks.
+        pub fn ds_p2p_broadcast_u32_from_rank0(
+            rank: i32,
+            buf: *mut u32,
+            n: i32,
             stream: DsStream,
         ) -> i32;
         /// Ring-bijection in-place P2P `AllGather` of rank-sharded contiguous `int32_t` row slices
@@ -6477,5 +6533,1315 @@ mod tests {
             (emp_sp0 - exp_p0).abs() < 0.015,
             "single-block sub-bin 255 empirical p(0)={emp_sp0:.4} deviated from {exp_p0:.4}"
         );
+    }
+
+    fn assert_p2p_gather_and_sharded_markov_preconditions() {
+        const P2P_SLOT_U32_MAX: i32 = 42 * 1024 * 1024 / 4;
+
+        // SAFETY: device 0 is valid (`dev_count >= 4`).
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let st = CudaStream::new().expect("precond stream");
+        let mut logits_buf = DeviceBuf::<f32>::alloc(64).expect("alloc logits_buf");
+        let mut full_logits_buf = DeviceBuf::<f32>::alloc(256).expect("alloc full_logits_buf");
+        let mut tok_buf = DeviceBuf::<u32>::alloc(16).expect("alloc tok_buf");
+        let markov_buf = DeviceBuf::<u16>::alloc(256).expect("alloc markov_buf");
+
+        // SAFETY: `+1` stays inside `logits_buf` (64 f32) and produces a 4-byte-aligned (non-16B) pointer.
+        let misalign_in = unsafe { logits_buf.as_ptr().add(1) };
+        // SAFETY: `+1` stays inside `full_logits_buf` (256 f32) and produces a 4-byte-aligned (non-16B) pointer.
+        let misalign_out = unsafe { full_logits_buf.as_mut_ptr().add(1) };
+        // SAFETY: `+4` stays inside `full_logits_buf` (256 f32), 16B-aligned, overlapping `[full_logits_buf..+64]`.
+        let overlap_out = unsafe { full_logits_buf.as_mut_ptr().add(4) };
+
+        // Gather range, slot-capacity, alignment, null, and rank-0 byte-overlap guards.
+        for &(in_ptr, out_ptr, m, lv, label) in &[
+            (logits_buf.as_ptr(), full_logits_buf.as_mut_ptr(), 0i32, 16i32, "m=0"),
+            (logits_buf.as_ptr(), full_logits_buf.as_mut_ptr(), 1, 6, "local_vocab % 4 != 0"),
+            (
+                logits_buf.as_ptr(),
+                full_logits_buf.as_mut_ptr(),
+                1,
+                P2P_SLOT_U32_MAX + 4,
+                "local_vocab * 4 > P2P_SLOT_BYTES",
+            ),
+            (logits_buf.as_ptr(), std::ptr::null_mut(), 1, 16, "rank 0 null out"),
+            (logits_buf.as_ptr(), logits_buf.as_mut_ptr(), 1, 16, "rank 0 exact alias"),
+            (full_logits_buf.as_ptr(), overlap_out, 1, 16, "rank 0 partial overlap"),
+            (misalign_in, full_logits_buf.as_mut_ptr(), 1, 16, "misaligned local_logits"),
+            (logits_buf.as_ptr(), misalign_out, 1, 16, "misaligned full_logits_out"),
+        ] {
+            // SAFETY: invalid arguments return `cudaErrorInvalidValue` before launching any kernel.
+            let rc = unsafe {
+                ffi::ds_p2p_gather_logits_rank0_mode_f32(0, in_ptr, out_ptr, m, lv, 0, st.raw())
+            };
+            assert_ne!(rc, 0, "gather {label} must fail");
+        }
+
+        // Broadcast range, slot-capacity, and null guards.
+        for &(ptr, n, label) in &[
+            (tok_buf.as_mut_ptr(), 0i32, "n=0"),
+            (tok_buf.as_mut_ptr(), P2P_SLOT_U32_MAX + 1, "n > P2P_SLOT_BYTES / 4"),
+            (std::ptr::null_mut(), 4, "null buf"),
+        ] {
+            // SAFETY: invalid arguments return `cudaErrorInvalidValue` before launching any kernel.
+            let rc = unsafe { ffi::ds_p2p_broadcast_u32_from_rank0(0, ptr, n, st.raw()) };
+            assert_ne!(rc, 0, "broadcast {label} must fail");
+        }
+
+        // Sharded Markov add + sample-save-meta range guards.
+        // SAFETY: `nb=17` exceeds max batch (16) and returns `cudaErrorInvalidValue`.
+        let rc_markov_nb = unsafe {
+            ffi::ds_dspark_markov_add_local_f32(
+                logits_buf.as_mut_ptr(),
+                markov_buf.as_ptr(),
+                markov_buf.as_ptr(),
+                tok_buf.as_ptr(),
+                17,
+                16,
+                64,
+                256,
+                st.raw(),
+            )
+        };
+        assert_ne!(rc_markov_nb, 0, "markov_add_local nb=17 must fail");
+        for &(prev_ptr, nb, vocab, meta_base, label) in &[
+            (std::ptr::null(), 17i32, 4096i32, -1i32, "nb=17"),
+            (std::ptr::null(), 4, 4096, 2, "0 <= save_meta_base < nb overlap"),
+            (std::ptr::null(), 1, 4096, 128, "save_meta_base + nb > MB_MAX_ROWS"),
+            (std::ptr::null(), 1, 16, 6, "vocab < 4096 with save_meta_base >= 0"),
+            (tok_buf.as_ptr(), 1, 16, -1, "vocab < 4096 with non-null prev_toks"),
+        ] {
+            // SAFETY: invalid arguments return `cudaErrorInvalidValue` before launching any kernel.
+            let rc = unsafe {
+                ffi::ds_sample_top_p_save_meta_f32(
+                    logits_buf.as_ptr(),
+                    prev_ptr,
+                    logits_buf.as_ptr(),
+                    logits_buf.as_ptr(),
+                    logits_buf.as_ptr(),
+                    tok_buf.as_mut_ptr(),
+                    nb,
+                    vocab,
+                    meta_base,
+                    st.raw(),
+                )
+            };
+            assert_ne!(rc, 0, "sample_top_p_save_meta {label} must fail");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps 4-GPU setup, CPU oracle, bit-exactness verification across all gather modes, and synced graph benchmarking together per m"
+    )]
+    fn run_p2p_4gpu_gather_logits_case(m: usize) {
+        const LOCAL_VOCAB: usize = 32_320;
+        const FULL_VOCAB: usize = LOCAL_VOCAB * 4;
+        const FOLLOWER_SENTINEL: f32 = -77_777.25;
+
+        let local_elems = m * LOCAL_VOCAB;
+        let full_elems = m * FULL_VOCAB;
+        let mut streams = Vec::with_capacity(4);
+        let mut d_local = Vec::with_capacity(4);
+        let mut d_full_ag = Vec::with_capacity(4);
+        let mut d_full_onebar = Vec::with_capacity(4);
+        let mut d_full_stagger = Vec::with_capacity(4);
+        let mut expected_full = vec![0.0f32; full_elems];
+
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let st = CudaStream::new().expect("stream");
+            let mut h_local = vec![0.0f32; local_elems];
+            for row in 0..m {
+                for col in 0..LOCAL_VOCAB {
+                    let seed = (rank * 31 + row * 17 + col * 13) % 1021;
+                    let val = (sh(seed) - 510.0) * 0.03125 + sh(rank + 1) * 0.25 - sh(row) * 0.125;
+                    h_local[row * LOCAL_VOCAB + col] = val;
+                    expected_full[row * FULL_VOCAB + rank * LOCAL_VOCAB + col] = val;
+                }
+            }
+            let h_sentinel = vec![FOLLOWER_SENTINEL; full_elems];
+            d_local.push(DeviceBuf::from_slice(&h_local, &st).expect("alloc local"));
+            d_full_ag.push(DeviceBuf::from_slice(&h_sentinel, &st).expect("alloc full_ag"));
+            d_full_onebar.push(DeviceBuf::from_slice(&h_sentinel, &st).expect("alloc full_onebar"));
+            d_full_stagger.push(DeviceBuf::from_slice(&h_sentinel, &st).expect("alloc full_stagger"));
+            st.sync().expect("init sync");
+            streams.push(st);
+        }
+
+        // Capture 4-GPU CUDA Graphs for allgather, gather_rank0(STAGGER=false), and gather_rank0(STAGGER=true).
+        let mut g_ag = Vec::with_capacity(4);
+        let mut g_onebar = Vec::with_capacity(4);
+        let mut g_stagger = Vec::with_capacity(4);
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            g_ag.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: all 4 ranks hold `[m, LOCAL_VOCAB]` in `d_local` and `[m, FULL_VOCAB]` in `d_full_ag`.
+                        unsafe {
+                            ffi::ds_p2p_allgather_logits_f32(
+                                d32(rank),
+                                d_local[rank].as_ptr(),
+                                d_full_ag[rank].as_mut_ptr(),
+                                d32(m),
+                                d32(LOCAL_VOCAB),
+                                st.raw(),
+                            )
+                        },
+                        "g_allgather_logits",
+                    )
+                })
+                .expect("capture allgather graph"),
+            );
+            g_onebar.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: 1-barrier gather into Rank 0's `d_full_onebar` (`stagger_mode = 0`).
+                        unsafe {
+                            ffi::ds_p2p_gather_logits_rank0_mode_f32(
+                                d32(rank),
+                                d_local[rank].as_ptr(),
+                                d_full_onebar[rank].as_mut_ptr(),
+                                d32(m),
+                                d32(LOCAL_VOCAB),
+                                0,
+                                st.raw(),
+                            )
+                        },
+                        "g_gather_onebar",
+                    )
+                })
+                .expect("capture gather 1-barrier graph"),
+            );
+            g_stagger.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: staggered pipelined gather into Rank 0's `d_full_stagger` (`stagger_mode = 1`).
+                        unsafe {
+                            ffi::ds_p2p_gather_logits_rank0_mode_f32(
+                                d32(rank),
+                                d_local[rank].as_ptr(),
+                                d_full_stagger[rank].as_mut_ptr(),
+                                d32(m),
+                                d32(LOCAL_VOCAB),
+                                1,
+                                st.raw(),
+                            )
+                        },
+                        "g_gather_stagger",
+                    )
+                })
+                .expect("capture gather stagger graph"),
+            );
+        }
+
+        // Time 120 back-to-back 4-GPU CUDA-Graph replays (20 warmup + 100 timed) for each variant!
+        let allgather_us = time_4gpu_graphs(&g_ag, &streams, 20, 100);
+        let onebar_us = time_4gpu_graphs(&g_onebar, &streams, 20, 100);
+        let stagger_us = time_4gpu_graphs(&g_stagger, &streams, 20, 100);
+
+        // Verify 100% bit-exactness on Rank 0 against CPU oracle AND allgather reference.
+        // SAFETY: device 0 is valid (`dev_count >= 4`).
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let mut got_ag = vec![0.0f32; full_elems];
+        let mut got_onebar = vec![0.0f32; full_elems];
+        let mut got_stagger = vec![0.0f32; full_elems];
+        d_full_ag[0]
+            .copy_to_host(&mut got_ag, &streams[0])
+            .expect("d2h ag");
+        d_full_onebar[0]
+            .copy_to_host(&mut got_onebar, &streams[0])
+            .expect("d2h onebar");
+        d_full_stagger[0]
+            .copy_to_host(&mut got_stagger, &streams[0])
+            .expect("d2h stagger");
+        streams[0].sync().expect("sync rank 0");
+
+        let exp_bits: Vec<u32> = expected_full.iter().copied().map(f32::to_bits).collect();
+        let ag_bits: Vec<u32> = got_ag.iter().copied().map(f32::to_bits).collect();
+        let onebar_bits: Vec<u32> = got_onebar.iter().copied().map(f32::to_bits).collect();
+        let stagger_bits: Vec<u32> = got_stagger.iter().copied().map(f32::to_bits).collect();
+        assert_eq!(ag_bits, exp_bits, "allgather_logits_f32 mismatch vs oracle at m={m}");
+        assert_eq!(onebar_bits, exp_bits, "gather_logits_rank0(STAGGER=false) mismatch at m={m}");
+        assert_eq!(stagger_bits, exp_bits, "gather_logits_rank0(STAGGER=true) mismatch at m={m}");
+
+        // Verify follower ranks' output buffers were NEVER written by gather_logits_rank0!
+        for rank in 1..4usize {
+            // SAFETY: `rank` is in `1..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let mut f_onebar = vec![0.0f32; full_elems];
+            let mut f_stagger = vec![0.0f32; full_elems];
+            d_full_onebar[rank]
+                .copy_to_host(&mut f_onebar, &streams[rank])
+                .expect("d2h follower onebar");
+            d_full_stagger[rank]
+                .copy_to_host(&mut f_stagger, &streams[rank])
+                .expect("d2h follower stagger");
+            streams[rank].sync().expect("sync follower");
+            assert!(
+                f_onebar.iter().all(|v| v.to_bits() == FOLLOWER_SENTINEL.to_bits()),
+                "gather_logits_rank0(STAGGER=false) unexpectedly wrote follower rank={rank} full_logits_out at m={m}"
+            );
+            assert!(
+                f_stagger.iter().all(|v| v.to_bits() == FOLLOWER_SENTINEL.to_bits()),
+                "gather_logits_rank0(STAGGER=true) unexpectedly wrote follower rank={rank} full_logits_out at m={m}"
+            );
+        }
+
+        // Also verify default auto dispatcher (`ds_p2p_gather_logits_rank0_f32`) bit-exactness.
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let h_zero = vec![0.0f32; full_elems];
+        let mut d_auto_r0 = DeviceBuf::from_slice(&h_zero, &streams[0]).expect("alloc auto r0");
+        streams[0].sync().expect("sync auto init");
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let out_ptr = if rank == 0 {
+                d_auto_r0.as_mut_ptr()
+            } else {
+                std::ptr::null_mut()
+            };
+            check_cuda(
+                // SAFETY: rank 0 writes `d_auto_r0`; followers pass null (never dereferenced).
+                unsafe {
+                    ffi::ds_p2p_gather_logits_rank0_f32(
+                        d32(rank),
+                        d_local[rank].as_ptr(),
+                        out_ptr,
+                        d32(m),
+                        d32(LOCAL_VOCAB),
+                        streams[rank].raw(),
+                    )
+                },
+                "gather_auto",
+            )
+            .expect("gather auto launch");
+        }
+        sync_all_ranks(&streams);
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let mut got_auto = vec![0.0f32; full_elems];
+        d_auto_r0
+            .copy_to_host(&mut got_auto, &streams[0])
+            .expect("d2h auto");
+        streams[0].sync().expect("sync auto");
+        let auto_bits: Vec<u32> = got_auto.iter().copied().map(f32::to_bits).collect();
+        assert_eq!(auto_bits, exp_bits, "gather_logits_rank0(auto) mismatch at m={m}");
+
+        let per_rank_kib = f64_of(local_elems * std::mem::size_of::<f32>()) / 1024.0;
+        eprintln!(
+            "P2P_LOGITS 4-GPU m={m:2} ({per_rank_kib:6.1} KiB/rank): allgather={allgather_us:6.2}us | gather_1bar={onebar_us:6.2}us ({:+.2}us) | gather_stag={stagger_us:6.2}us ({:+.2}us)",
+            onebar_us - allgather_us,
+            stagger_us - allgather_us,
+        );
+    }
+
+    #[test]
+    fn test_p2p_4gpu_gather_logits_rank0_and_broadcast_exact_and_bench() {
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            return;
+        }
+        let _restore = RestoreDev0;
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init");
+
+        assert_p2p_gather_and_sharded_markov_preconditions();
+
+        for &m in &[1usize, 5, 6, 8, 16] {
+            run_p2p_4gpu_gather_logits_case(m);
+        }
+
+        // Verify + benchmark ds_p2p_broadcast_u32_from_rank0 at n = 1, 8, 16, 64.
+        for &n in &[1usize, 8, 16, 64] {
+            let expected: Vec<u32> = (0..n)
+                .map(|i| u32::try_from(1_000 + i * 7_919).expect("u32"))
+                .collect();
+            let mut streams = Vec::with_capacity(4);
+            let mut d_bufs = Vec::with_capacity(4);
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                let st = CudaStream::new().expect("bcast stream");
+                let init = if rank == 0 {
+                    expected.clone()
+                } else {
+                    vec![0xDEAD_BEEFu32; n]
+                };
+                d_bufs.push(DeviceBuf::from_slice(&init, &st).expect("alloc bcast buf"));
+                st.sync().expect("sync bcast init");
+                streams.push(st);
+            }
+            let mut graphs = Vec::with_capacity(4);
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                graphs.push(
+                    CudaGraphExec::capture(&streams[rank], |st| {
+                        check_cuda(
+                            // SAFETY: `d_bufs[rank]` holds `n` u32 elements live on `st`.
+                            unsafe {
+                                ffi::ds_p2p_broadcast_u32_from_rank0(
+                                    d32(rank),
+                                    d_bufs[rank].as_mut_ptr(),
+                                    d32(n),
+                                    st.raw(),
+                                )
+                            },
+                            "g_bcast_u32",
+                        )
+                    })
+                    .expect("capture bcast graph"),
+                );
+            }
+            let bcast_us = time_4gpu_graphs(&graphs, &streams, 20, 100);
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                let mut got = vec![0u32; n];
+                d_bufs[rank]
+                    .copy_to_host(&mut got, &streams[rank])
+                    .expect("d2h bcast");
+                streams[rank].sync().expect("sync bcast check");
+                assert_eq!(
+                    got, expected,
+                    "ds_p2p_broadcast_u32_from_rank0 mismatch at n={n} rank={rank}"
+                );
+            }
+            eprintln!("P2P_BCAST_U32 4-GPU n={n:2}: {bcast_us:5.2}us/call");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs end-to-end 4-GPU bit-exact comparison of unsharded vs sharded T>0 Markov draft + rejection sampling + CUDA-Graph timing"
+    )]
+    fn run_p2p_4gpu_sharded_markov_case(
+        label: &str,
+        nb: usize,
+        ks: usize,
+        temps_in: &[f32],
+        top_ps_in: &[f32],
+        h_m_embed: &[u16],
+        h_m_head_full: &[u16],
+    ) {
+        const LOCAL_VOCAB: usize = 32_320;
+        const FULL_VOCAB: usize = LOCAL_VOCAB * 4;
+        const MARKOV_RANK: usize = 256;
+
+        let head_rows = nb * ks;
+        let stride = ks + 1;
+
+        let mut streams = Vec::with_capacity(4);
+        let mut d_m_embed = Vec::with_capacity(4);
+        let mut d_m_head_full = Vec::with_capacity(4);
+        let mut d_m_head_shard = Vec::with_capacity(4);
+        let mut d_local_ref = Vec::with_capacity(4);
+        let mut d_local_new = Vec::with_capacity(4);
+        let mut d_full_ref = Vec::with_capacity(4);
+        let mut d_full_new = Vec::with_capacity(4);
+        let mut d_out_ids_ref = Vec::with_capacity(4);
+        let mut d_out_ids_new = Vec::with_capacity(4);
+        let mut d_temps = Vec::with_capacity(4);
+        let mut d_top_ps = Vec::with_capacity(4);
+        let mut d_rng_u = Vec::with_capacity(4);
+
+        let first_toks: Vec<u32> = (0..nb)
+            .map(|s| u32::try_from((s * 17_389 + 42) % FULL_VOCAB).expect("first tok"))
+            .collect();
+        let rng_vals: Vec<f32> = (0..head_rows)
+            .map(|i| (sh((i * 37 + 11) % 997) + 0.5) / 997.0)
+            .collect();
+
+        // Build realistic peaked + noisy sharded base logits (distinct hot tokens across all 4 rank shards!).
+        let mut h_local_init: Vec<Vec<f32>> = vec![vec![0.0f32; head_rows * LOCAL_VOCAB]; 4];
+        for step_j in 0..ks {
+            for s in 0..nb {
+                let row = step_j * nb + s;
+                for (rank, rank_logits) in h_local_init.iter_mut().enumerate() {
+                    let slice = &mut rank_logits[row * LOCAL_VOCAB..(row + 1) * LOCAL_VOCAB];
+                    for (col, slot) in slice.iter_mut().enumerate() {
+                        let g_v = rank * LOCAL_VOCAB + col;
+                        let base = ((sh((g_v * 13 + row * 7 + 5) % 251) - 125.0) * 0.01) - 6.0;
+                        *slot = base;
+                    }
+                    // Inject 4 peaked candidates per shard so top-p & categorical draw span all 4 ranks.
+                    for c in 0..4usize {
+                        let col = (step_j * 4_099 + s * 1_031 + rank * 509 + c * 73) % LOCAL_VOCAB;
+                        slice[col] = 2.5 - sh(c) * 0.45 + sh((rank + step_j + s) % 4) * 0.18;
+                    }
+                }
+            }
+        }
+
+        for (rank, rank_init) in h_local_init.iter().enumerate() {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let st = CudaStream::new().expect("markov stream");
+            let shard_off = rank * LOCAL_VOCAB * MARKOV_RANK;
+            let shard_len = LOCAL_VOCAB * MARKOV_RANK;
+            d_m_embed.push(DeviceBuf::from_slice(h_m_embed, &st).expect("alloc m_embed"));
+            d_m_head_full.push(DeviceBuf::from_slice(h_m_head_full, &st).expect("alloc m_head_full"));
+            d_m_head_shard.push(
+                DeviceBuf::from_slice(&h_m_head_full[shard_off..shard_off + shard_len], &st)
+                    .expect("alloc m_head_shard"),
+            );
+            d_local_ref.push(DeviceBuf::from_slice(rank_init, &st).expect("local_ref"));
+            d_local_new.push(DeviceBuf::from_slice(rank_init, &st).expect("local_new"));
+            d_full_ref.push(DeviceBuf::<f32>::alloc(head_rows * FULL_VOCAB).expect("full_ref"));
+            d_full_new.push(DeviceBuf::<f32>::alloc(head_rows * FULL_VOCAB).expect("full_new"));
+
+            let mut out_ref = UvaPinnedBuf::<u32>::alloc((ks + 1) * nb).expect("out_ref");
+            let mut out_new = UvaPinnedBuf::<u32>::alloc((ks + 1) * nb).expect("out_new");
+            out_ref.as_mut_slice()[..nb].copy_from_slice(&first_toks);
+            out_new.as_mut_slice()[..nb].copy_from_slice(&first_toks);
+            d_out_ids_ref.push(out_ref);
+            d_out_ids_new.push(out_new);
+
+            let mut temp_buf = UvaPinnedBuf::<f32>::alloc(nb).expect("temps");
+            let mut top_p_buf = UvaPinnedBuf::<f32>::alloc(nb).expect("top_ps");
+            let mut rng_buf = UvaPinnedBuf::<f32>::alloc(head_rows).expect("rng_u");
+            temp_buf.as_mut_slice().copy_from_slice(&temps_in[..nb]);
+            top_p_buf.as_mut_slice().copy_from_slice(&top_ps_in[..nb]);
+            rng_buf.as_mut_slice().copy_from_slice(&rng_vals);
+            d_temps.push(temp_buf);
+            d_top_ps.push(top_p_buf);
+            d_rng_u.push(rng_buf);
+
+            st.sync().expect("sync init");
+            streams.push(st);
+        }
+
+        // Prepare Rank-0 target logits & reject sampling buffers to verify saved DsDistMeta bit-exactness!
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let target_rows = nb * stride;
+        let mut h_target = vec![-6.0f32; target_rows * FULL_VOCAB];
+        for s in 0..nb {
+            for k in 0..stride {
+                let t_row = s * stride + k;
+                let dst = &mut h_target[t_row * FULL_VOCAB..(t_row + 1) * FULL_VOCAB];
+                for rank in 0..4usize {
+                    for c in 0..4usize {
+                        let col = (k.min(ks - 1) * 4_099 + s * 1_031 + rank * 509 + c * 73) % LOCAL_VOCAB;
+                        dst[rank * LOCAL_VOCAB + col] =
+                            2.4 - sh(c) * 0.42 + sh((rank + k + s + 1) % 4) * 0.16;
+                    }
+                }
+            }
+        }
+        let d_target = DeviceBuf::from_slice(&h_target, &streams[0]).expect("alloc target");
+        let mut d_draft_batch_ref =
+            DeviceBuf::<f32>::alloc(head_rows * FULL_VOCAB).expect("draft_batch_ref");
+        let mut d_draft_batch_new =
+            DeviceBuf::<f32>::alloc(head_rows * FULL_VOCAB).expect("draft_batch_new");
+        let mut d_batch_ids = UvaPinnedBuf::<u32>::alloc(head_rows).expect("batch_ids");
+        let mut d_rej_params = UvaPinnedBuf::<f32>::alloc(nb * 8).expect("rej_params");
+        for s in 0..nb {
+            let p = &mut d_rej_params.as_mut_slice()[s * 8..(s + 1) * 8];
+            p[0] = temps_in[s];
+            p[1] = top_ps_in[s];
+            for (k, slot) in p[2..7].iter_mut().enumerate() {
+                *slot = (sh((s * 19 + k * 29 + 3) % 101) + 0.5) / 101.0;
+            }
+            p[7] = (sh((s * 41 + 7) % 103) + 0.5) / 103.0;
+        }
+        let mut d_rej_toks_ref = UvaPinnedBuf::<u32>::alloc(nb * 6).expect("rej_toks_ref");
+        let mut d_rej_cnt_ref = UvaPinnedBuf::<u32>::alloc(nb).expect("rej_cnt_ref");
+        let mut d_rej_toks_new = UvaPinnedBuf::<u32>::alloc(nb * 6).expect("rej_toks_new");
+        let mut d_rej_cnt_new = UvaPinnedBuf::<u32>::alloc(nb).expect("rej_cnt_new");
+        streams[0].sync().expect("sync target init");
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+
+        // 1. Run OLD unsharded reference: launch P2P allgather across ALL 4 ranks BEFORE any
+        //    lazy `cudaMalloc` inside `ds_dspark_markov_add_sample_*` (which syncs the device!).
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            check_cuda(
+                // SAFETY: all 4 ranks gather `[head_rows, LOCAL_VOCAB]` into `d_full_ref`.
+                unsafe {
+                    ffi::ds_p2p_allgather_logits_f32(
+                        d32(rank),
+                        d_local_ref[rank].as_ptr(),
+                        d_full_ref[rank].as_mut_ptr(),
+                        d32(head_rows),
+                        d32(LOCAL_VOCAB),
+                        streams[rank].raw(),
+                    )
+                },
+                "ref_allgather",
+            )
+            .expect("ref allgather");
+        }
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            let st = streams[rank].raw();
+            for step_j in 0..ks {
+                // SAFETY: `step_j < ks` stays within `d_full_ref`, `d_out_ids_ref`, `d_rng_u`.
+                let logits_step = unsafe { d_full_ref[rank].as_mut_ptr().add(step_j * nb * FULL_VOCAB) };
+                // SAFETY: `step_j * nb < (ks + 1) * nb`.
+                let prev_toks = unsafe { d_out_ids_ref[rank].as_ptr().add(step_j * nb) };
+                // SAFETY: `(step_j + 1) * nb < (ks + 1) * nb`.
+                let out_toks = unsafe { d_out_ids_ref[rank].as_mut_ptr().add((step_j + 1) * nb) };
+                // SAFETY: `step_j * nb < head_rows`.
+                let rng_ptr = unsafe { d_rng_u[rank].as_ptr().add(step_j * nb) };
+                if nb == 1 {
+                    check_cuda(
+                        // SAFETY: single-stream unsharded Markov add + top-p sample + save_meta.
+                        unsafe {
+                            ffi::ds_dspark_markov_add_sample_save_meta_f32(
+                                logits_step,
+                                d_m_embed[rank].as_ptr(),
+                                d_m_head_full[rank].as_ptr(),
+                                prev_toks,
+                                d_temps[rank].as_ptr(),
+                                d_top_ps[rank].as_ptr(),
+                                rng_ptr,
+                                out_toks,
+                                d32(FULL_VOCAB),
+                                d32(MARKOV_RANK),
+                                d32(6 + step_j),
+                                st,
+                            )
+                        },
+                        "ref_markov_b1",
+                    )
+                    .expect("ref markov b1");
+                } else {
+                    check_cuda(
+                        // SAFETY: batched unsharded Markov add + top-p sample + save_meta.
+                        unsafe {
+                            ffi::ds_dspark_markov_add_sample_batch_save_meta_f32(
+                                logits_step,
+                                d_m_embed[rank].as_ptr(),
+                                d_m_head_full[rank].as_ptr(),
+                                prev_toks,
+                                d_temps[rank].as_ptr(),
+                                d_top_ps[rank].as_ptr(),
+                                rng_ptr,
+                                out_toks,
+                                d32(nb),
+                                d32(FULL_VOCAB),
+                                d32(MARKOV_RANK),
+                                d32(96 + step_j * nb),
+                                st,
+                            )
+                        },
+                        "ref_markov_batch",
+                    )
+                    .expect("ref markov batch");
+                }
+            }
+        }
+        sync_all_ranks(&streams);
+
+        // Run Rank-0 downstream rejection sampling reusing reference ws->meta!
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        if nb == 1 {
+            // SAFETY: `d_out_ids_ref[0]` has `ks + 1 = 6` elements.
+            let draft_ids_ptr = unsafe { d_out_ids_ref[0].as_ptr().add(1) };
+            check_cuda(
+                // SAFETY: reuses `ws->meta[6..11]` written by `ref_markov_b1`.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                        d_target.as_ptr(),
+                        d_full_ref[0].as_ptr(),
+                        draft_ids_ptr,
+                        d_rej_params.as_ptr(),
+                        d_rej_toks_ref.as_mut_ptr(),
+                        d_rej_cnt_ref.as_mut_ptr(),
+                        d32(FULL_VOCAB),
+                        streams[0].raw(),
+                    )
+                },
+                "ref_reject_b6",
+            )
+            .expect("ref reject b6");
+        } else {
+            let out_slice = d_out_ids_ref[0].as_slice();
+            for s in 0..nb {
+                for j in 0..ks {
+                    d_batch_ids.as_mut_slice()[s * ks + j] = out_slice[(j + 1) * nb + s];
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let row_bytes = FULL_VOCAB * std::mem::size_of::<f32>();
+            for step_j in 0..ks {
+                for s in 0..nb {
+                    // SAFETY: within `d_full_ref[0]`.
+                    let src = unsafe { d_full_ref[0].as_ptr().add((step_j * nb + s) * FULL_VOCAB) };
+                    // SAFETY: within `d_draft_batch_ref`.
+                    let dst = unsafe { d_draft_batch_ref.as_mut_ptr().add((s * ks + step_j) * FULL_VOCAB) };
+                    check_cuda(
+                        // SAFETY: disjoint device buffers on `streams[0]`.
+                        unsafe { ffi::ds_cuda_memcpy_d2d(dst.cast(), src.cast(), row_bytes, streams[0].raw()) },
+                        "ref_transpose_d2d",
+                    )
+                    .expect("ref transpose d2d");
+                }
+            }
+            check_cuda(
+                // SAFETY: transposes `ws->meta[96..96+nb*ks]` -> `[64..64+nb*ks]`.
+                unsafe { ffi::ds_dspark_stash_draft_meta_transpose(64, 96, d32(nb), d32(ks), streams[0].raw()) },
+                "ref_stash_meta_transpose",
+            )
+            .expect("ref stash meta");
+            check_cuda(
+                // SAFETY: reuses `ws->meta[64..64+nb*ks]` for batched rejection sampling.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                        d_target.as_ptr(),
+                        d_draft_batch_ref.as_ptr(),
+                        d_batch_ids.as_ptr(),
+                        d_rej_params.as_ptr(),
+                        d_rej_toks_ref.as_mut_ptr(),
+                        d_rej_cnt_ref.as_mut_ptr(),
+                        d32(nb),
+                        d32(ks),
+                        64,
+                        d32(FULL_VOCAB),
+                        streams[0].raw(),
+                    )
+                },
+                "ref_reject_batch",
+            )
+            .expect("ref reject batch");
+        }
+        streams[0].sync().expect("sync ref reject");
+
+        let mut h_full_ref = vec![0.0f32; head_rows * FULL_VOCAB];
+        d_full_ref[0]
+            .copy_to_host(&mut h_full_ref, &streams[0])
+            .expect("d2h full_ref");
+        streams[0].sync().expect("sync d2h ref");
+        let ref_out_ids: Vec<u32> = d_out_ids_ref[0].as_slice().to_vec();
+        let ref_rej_cnt: Vec<u32> = d_rej_cnt_ref.as_slice().to_vec();
+        let ref_rej_toks: Vec<u32> = d_rej_toks_ref.as_slice().to_vec();
+
+        // 2. Run NEW sharded pipeline (`step_j` outer loop keeps every 4-GPU P2P collective submitted
+        //    across all 4 ranks before Rank 0's sampler or next collective!).
+        for step_j in 0..ks {
+            let save_meta_base = if nb == 1 { 6 + step_j } else { 96 + step_j * nb };
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                let st = streams[rank].raw();
+                // SAFETY: `step_j * nb < head_rows`.
+                let local_step = unsafe { d_local_new[rank].as_mut_ptr().add(step_j * nb * LOCAL_VOCAB) };
+                // SAFETY: `step_j * nb < head_rows`.
+                let full_step = unsafe { d_full_new[rank].as_mut_ptr().add(step_j * nb * FULL_VOCAB) };
+                // SAFETY: `step_j * nb < (ks + 1) * nb`.
+                let prev_toks = unsafe { d_out_ids_new[rank].as_ptr().add(step_j * nb) };
+                check_cuda(
+                    // SAFETY: sharded Markov bigram add over `[nb, LOCAL_VOCAB]` using this rank's 16.5 MB shard.
+                    unsafe {
+                        ffi::ds_dspark_markov_add_local_f32(
+                            local_step,
+                            d_m_embed[rank].as_ptr(),
+                            d_m_head_shard[rank].as_ptr(),
+                            prev_toks,
+                            d32(nb),
+                            d32(LOCAL_VOCAB),
+                            d32(FULL_VOCAB),
+                            d32(MARKOV_RANK),
+                            st,
+                        )
+                    },
+                    "new_markov_add_local",
+                )
+                .expect("new markov add local");
+                check_cuda(
+                    // SAFETY: gathers `[nb, LOCAL_VOCAB]` into Rank 0's `full_step`.
+                    unsafe {
+                        ffi::ds_p2p_gather_logits_rank0_f32(
+                            d32(rank),
+                            local_step,
+                            full_step,
+                            d32(nb),
+                            d32(LOCAL_VOCAB),
+                            st,
+                        )
+                    },
+                    "new_gather_rank0",
+                )
+                .expect("new gather rank0");
+            }
+            // SAFETY: device 0 is valid.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+            // SAFETY: `step_j * nb < head_rows`.
+            let full_step_r0 = unsafe { d_full_new[0].as_ptr().add(step_j * nb * FULL_VOCAB) };
+            // SAFETY: `step_j * nb < (ks + 1) * nb`.
+            let prev_toks_r0 = unsafe { d_out_ids_new[0].as_ptr().add(step_j * nb) };
+            // SAFETY: `(step_j + 1) * nb < (ks + 1) * nb`.
+            let out_toks_r0 = unsafe { d_out_ids_new[0].as_mut_ptr().add((step_j + 1) * nb) };
+            // SAFETY: `step_j * nb < head_rows`.
+            let rng_ptr_r0 = unsafe { d_rng_u[0].as_ptr().add(step_j * nb) };
+            check_cuda(
+                // SAFETY: Rank 0 samples `nb` tokens from `full_step_r0` and saves exact `DsDistMeta`.
+                unsafe {
+                    ffi::ds_sample_top_p_save_meta_f32(
+                        full_step_r0,
+                        prev_toks_r0,
+                        d_temps[0].as_ptr(),
+                        d_top_ps[0].as_ptr(),
+                        rng_ptr_r0,
+                        out_toks_r0,
+                        d32(nb),
+                        d32(FULL_VOCAB),
+                        d32(save_meta_base),
+                        streams[0].raw(),
+                    )
+                },
+                "new_sample_save_meta",
+            )
+            .expect("new sample save meta");
+            if step_j + 1 < ks {
+                for rank in 0..4usize {
+                    // SAFETY: `rank` is in `0..4`.
+                    check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                        .expect("set_device");
+                    // SAFETY: `(step_j + 1) * nb < (ks + 1) * nb`.
+                    let out_toks = unsafe { d_out_ids_new[rank].as_mut_ptr().add((step_j + 1) * nb) };
+                    check_cuda(
+                        // SAFETY: broadcasts `nb` sampled token IDs from Rank 0 to peers for `step_j + 1`.
+                        unsafe {
+                            ffi::ds_p2p_broadcast_u32_from_rank0(
+                                d32(rank),
+                                out_toks,
+                                d32(nb),
+                                streams[rank].raw(),
+                            )
+                        },
+                        "new_bcast_toks",
+                    )
+                    .expect("new bcast toks");
+                }
+            }
+        }
+        sync_all_ranks(&streams);
+
+        // Run Rank-0 downstream rejection sampling reusing NEW sharded ws->meta!
+        // SAFETY: device 0 is valid.
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        if nb == 1 {
+            // SAFETY: `d_out_ids_new[0]` has `ks + 1 = 6` elements.
+            let draft_ids_ptr = unsafe { d_out_ids_new[0].as_ptr().add(1) };
+            check_cuda(
+                // SAFETY: reuses `ws->meta[6..11]` written by `ds_sample_top_p_save_meta_f32`.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_b6_reuse_f32(
+                        d_target.as_ptr(),
+                        d_full_new[0].as_ptr(),
+                        draft_ids_ptr,
+                        d_rej_params.as_ptr(),
+                        d_rej_toks_new.as_mut_ptr(),
+                        d_rej_cnt_new.as_mut_ptr(),
+                        d32(FULL_VOCAB),
+                        streams[0].raw(),
+                    )
+                },
+                "new_reject_b6",
+            )
+            .expect("new reject b6");
+        } else {
+            let out_slice = d_out_ids_new[0].as_slice();
+            for s in 0..nb {
+                for j in 0..ks {
+                    d_batch_ids.as_mut_slice()[s * ks + j] = out_slice[(j + 1) * nb + s];
+                }
+            }
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            let row_bytes = FULL_VOCAB * std::mem::size_of::<f32>();
+            for step_j in 0..ks {
+                for s in 0..nb {
+                    // SAFETY: within `d_full_new[0]`.
+                    let src = unsafe { d_full_new[0].as_ptr().add((step_j * nb + s) * FULL_VOCAB) };
+                    // SAFETY: within `d_draft_batch_new`.
+                    let dst = unsafe { d_draft_batch_new.as_mut_ptr().add((s * ks + step_j) * FULL_VOCAB) };
+                    check_cuda(
+                        // SAFETY: disjoint device buffers on `streams[0]`.
+                        unsafe { ffi::ds_cuda_memcpy_d2d(dst.cast(), src.cast(), row_bytes, streams[0].raw()) },
+                        "new_transpose_d2d",
+                    )
+                    .expect("new transpose d2d");
+                }
+            }
+            check_cuda(
+                // SAFETY: transposes `ws->meta[96..96+nb*ks]` -> `[64..64+nb*ks]`.
+                unsafe { ffi::ds_dspark_stash_draft_meta_transpose(64, 96, d32(nb), d32(ks), streams[0].raw()) },
+                "new_stash_meta_transpose",
+            )
+            .expect("new stash meta");
+            check_cuda(
+                // SAFETY: reuses `ws->meta[64..64+nb*ks]` for batched rejection sampling.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                        d_target.as_ptr(),
+                        d_draft_batch_new.as_ptr(),
+                        d_batch_ids.as_ptr(),
+                        d_rej_params.as_ptr(),
+                        d_rej_toks_new.as_mut_ptr(),
+                        d_rej_cnt_new.as_mut_ptr(),
+                        d32(nb),
+                        d32(ks),
+                        64,
+                        d32(FULL_VOCAB),
+                        streams[0].raw(),
+                    )
+                },
+                "new_reject_batch",
+            )
+            .expect("new reject batch");
+        }
+        streams[0].sync().expect("sync new reject");
+
+        let mut h_full_new = vec![0.0f32; head_rows * FULL_VOCAB];
+        d_full_new[0]
+            .copy_to_host(&mut h_full_new, &streams[0])
+            .expect("d2h full_new");
+        streams[0].sync().expect("sync d2h new");
+
+        // Assert 100% BIT-EXACT logits, sampled token IDs, and downstream rejection sampling!
+        let ref_bits: Vec<u32> = h_full_ref.iter().copied().map(f32::to_bits).collect();
+        let new_bits: Vec<u32> = h_full_new.iter().copied().map(f32::to_bits).collect();
+        assert_eq!(
+            new_bits, ref_bits,
+            "sharded Markov draft_logits bit mismatch vs unsharded reference ({label})"
+        );
+        assert_eq!(
+            d_out_ids_new[0].as_slice(),
+            ref_out_ids.as_slice(),
+            "sharded Markov sampled d_out_ids mismatch vs unsharded reference ({label})"
+        );
+        assert_eq!(
+            d_rej_cnt_new.as_slice(),
+            ref_rej_cnt.as_slice(),
+            "downstream rejection count mismatch ({label})"
+        );
+        for (s, &cnt_u32) in ref_rej_cnt.iter().enumerate() {
+            let cnt = z32(cnt_u32);
+            assert_eq!(
+                &d_rej_toks_new.as_slice()[s * 6..s * 6 + cnt],
+                &ref_rej_toks[s * 6..s * 6 + cnt],
+                "downstream rejection emitted tokens mismatch stream={s} ({label})"
+            );
+        }
+
+        // 3. Benchmark OLD unsharded vs NEW sharded (1-barrier, staggered, and auto) via 4-GPU CUDA Graphs!
+        let mut g_old = Vec::with_capacity(4);
+
+        let capture_sharded = |stagger_mode: i32,
+                               streams: &[CudaStream],
+                               d_local_buf: &[DeviceBuf<f32>],
+                               d_full_buf: &[DeviceBuf<f32>],
+                               d_out_buf: &[UvaPinnedBuf<u32>]|
+         -> Vec<CudaGraphExec> {
+            let mut graphs = Vec::with_capacity(4);
+            for rank in 0..4usize {
+                // SAFETY: `rank` is in `0..4`.
+                check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                    .expect("set_device");
+                graphs.push(
+                    CudaGraphExec::capture(&streams[rank], |st| {
+                        for step_j in 0..ks {
+                            // SAFETY: within `d_local_buf[rank]`.
+                            let local_step = unsafe {
+                                d_local_buf[rank].as_ptr().cast_mut().add(step_j * nb * LOCAL_VOCAB)
+                            };
+                            // SAFETY: within `d_full_buf[rank]`.
+                            let full_step = unsafe {
+                                d_full_buf[rank].as_ptr().cast_mut().add(step_j * nb * FULL_VOCAB)
+                            };
+                            // SAFETY: within `d_out_buf[rank]`.
+                            let prev_toks = unsafe { d_out_buf[rank].as_ptr().add(step_j * nb) };
+                            // SAFETY: within `d_out_buf[rank]`.
+                            let out_toks =
+                                unsafe { d_out_buf[rank].as_ptr().cast_mut().add((step_j + 1) * nb) };
+                            // SAFETY: within `d_rng_u[rank]`.
+                            let rng_ptr = unsafe { d_rng_u[rank].as_ptr().add(step_j * nb) };
+                            let save_meta_base = if nb == 1 { 6 + step_j } else { 96 + step_j * nb };
+                            check_cuda(
+                                // SAFETY: sharded local Markov add inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_dspark_markov_add_local_f32(
+                                        local_step,
+                                        d_m_embed[rank].as_ptr(),
+                                        d_m_head_shard[rank].as_ptr(),
+                                        prev_toks,
+                                        d32(nb),
+                                        d32(LOCAL_VOCAB),
+                                        d32(FULL_VOCAB),
+                                        d32(MARKOV_RANK),
+                                        st.raw(),
+                                    )
+                                },
+                                "g_new_markov_local",
+                            )?;
+                            check_cuda(
+                                // SAFETY: rank-0 gather inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_p2p_gather_logits_rank0_mode_f32(
+                                        d32(rank),
+                                        local_step,
+                                        full_step,
+                                        d32(nb),
+                                        d32(LOCAL_VOCAB),
+                                        stagger_mode,
+                                        st.raw(),
+                                    )
+                                },
+                                "g_new_gather",
+                            )?;
+                            if rank == 0 {
+                                check_cuda(
+                                    // SAFETY: rank-0 sample + save_meta inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_sample_top_p_save_meta_f32(
+                                            full_step,
+                                            prev_toks,
+                                            d_temps[0].as_ptr(),
+                                            d_top_ps[0].as_ptr(),
+                                            rng_ptr,
+                                            out_toks,
+                                            d32(nb),
+                                            d32(FULL_VOCAB),
+                                            d32(save_meta_base),
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_new_sample",
+                                )?;
+                            }
+                            if step_j + 1 < ks {
+                                check_cuda(
+                                    // SAFETY: broadcast sampled token IDs from Rank 0 inside CUDA graph.
+                                    unsafe {
+                                        ffi::ds_p2p_broadcast_u32_from_rank0(
+                                            d32(rank),
+                                            out_toks,
+                                            d32(nb),
+                                            st.raw(),
+                                        )
+                                    },
+                                    "g_new_bcast",
+                                )?;
+                            }
+                        }
+                        Ok(())
+                    })
+                    .expect("capture sharded markov graph"),
+                );
+            }
+            graphs
+        };
+
+        for rank in 0..4usize {
+            // SAFETY: `rank` is in `0..4`.
+            check_cuda(unsafe { ffi::ds_cuda_set_device(d32(rank)) }, "set_device")
+                .expect("set_device");
+            g_old.push(
+                CudaGraphExec::capture(&streams[rank], |st| {
+                    check_cuda(
+                        // SAFETY: old unsharded allgather inside CUDA graph.
+                        unsafe {
+                            ffi::ds_p2p_allgather_logits_f32(
+                                d32(rank),
+                                d_local_ref[rank].as_ptr(),
+                                d_full_ref[rank].as_ptr().cast_mut(),
+                                d32(head_rows),
+                                d32(LOCAL_VOCAB),
+                                st.raw(),
+                            )
+                        },
+                        "g_old_allgather",
+                    )?;
+                    for step_j in 0..ks {
+                        // SAFETY: within `d_full_ref[rank]`.
+                        let logits_step = unsafe {
+                            d_full_ref[rank].as_ptr().cast_mut().add(step_j * nb * FULL_VOCAB)
+                        };
+                        // SAFETY: within `d_out_ids_ref[rank]`.
+                        let prev_toks = unsafe { d_out_ids_ref[rank].as_ptr().add(step_j * nb) };
+                        // SAFETY: within `d_out_ids_ref[rank]`.
+                        let out_toks =
+                            unsafe { d_out_ids_ref[rank].as_ptr().cast_mut().add((step_j + 1) * nb) };
+                        // SAFETY: within `d_rng_u[rank]`.
+                        let rng_ptr = unsafe { d_rng_u[rank].as_ptr().add(step_j * nb) };
+                        if nb == 1 {
+                            check_cuda(
+                                // SAFETY: old unsharded single-stream Markov add + sample inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_dspark_markov_add_sample_save_meta_f32(
+                                        logits_step,
+                                        d_m_embed[rank].as_ptr(),
+                                        d_m_head_full[rank].as_ptr(),
+                                        prev_toks,
+                                        d_temps[rank].as_ptr(),
+                                        d_top_ps[rank].as_ptr(),
+                                        rng_ptr,
+                                        out_toks,
+                                        d32(FULL_VOCAB),
+                                        d32(MARKOV_RANK),
+                                        d32(6 + step_j),
+                                        st.raw(),
+                                    )
+                                },
+                                "g_old_markov_b1",
+                            )?;
+                        } else {
+                            check_cuda(
+                                // SAFETY: old unsharded batched Markov add + sample inside CUDA graph.
+                                unsafe {
+                                    ffi::ds_dspark_markov_add_sample_batch_save_meta_f32(
+                                        logits_step,
+                                        d_m_embed[rank].as_ptr(),
+                                        d_m_head_full[rank].as_ptr(),
+                                        prev_toks,
+                                        d_temps[rank].as_ptr(),
+                                        d_top_ps[rank].as_ptr(),
+                                        rng_ptr,
+                                        out_toks,
+                                        d32(nb),
+                                        d32(FULL_VOCAB),
+                                        d32(MARKOV_RANK),
+                                        d32(96 + step_j * nb),
+                                        st.raw(),
+                                    )
+                                },
+                                "g_old_markov_batch",
+                            )?;
+                        }
+                    }
+                    Ok(())
+                })
+                .expect("capture old markov graph"),
+            );
+        }
+
+        let g_new_onebar = capture_sharded(0, &streams, &d_local_new, &d_full_new, &d_out_ids_new);
+        let g_new_stagger = capture_sharded(1, &streams, &d_local_new, &d_full_new, &d_out_ids_new);
+        let g_new_auto = capture_sharded(-1, &streams, &d_local_new, &d_full_new, &d_out_ids_new);
+
+        let old_us = time_4gpu_graphs(&g_old, &streams, 10, 50);
+        let onebar_us = time_4gpu_graphs(&g_new_onebar, &streams, 10, 50);
+        let stagger_us = time_4gpu_graphs(&g_new_stagger, &streams, 10, 50);
+        let auto_us = time_4gpu_graphs(&g_new_auto, &streams, 10, 50);
+        eprintln!(
+            "DSPARK_PROB_DRAFT 4-GPU {label} (nb={nb} ks={ks}): old_unsharded={old_us:6.2}us | new_1bar={onebar_us:6.2}us ({:+.2}us) | new_stag={stagger_us:6.2}us ({:+.2}us) | new_auto={auto_us:6.2}us ({:+.2}us)",
+            onebar_us - old_us,
+            stagger_us - old_us,
+            auto_us - old_us,
+        );
+    }
+
+    fn assert_sample_top_p_save_meta_invalid_prev_tok(full_vocab: usize) {
+        const MIXED_NB: usize = 4;
+
+        // SAFETY: device 0 is valid (`dev_count >= 4`).
+        check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
+        let st0 = CudaStream::new().expect("invalid prev stream");
+        let h_logits_valid = vec![1.0f32; MIXED_NB * full_vocab];
+        let d_logits_valid = DeviceBuf::from_slice(&h_logits_valid, &st0).expect("logits_valid");
+        let mut d_prev_inv = UvaPinnedBuf::<u32>::alloc(MIXED_NB).expect("prev_inv");
+        let mut d_temp = UvaPinnedBuf::<f32>::alloc(MIXED_NB).expect("temp");
+        let mut d_top_p = UvaPinnedBuf::<f32>::alloc(MIXED_NB).expect("top_p");
+        let mut d_rng_u = UvaPinnedBuf::<f32>::alloc(MIXED_NB).expect("rng_u");
+        let mut d_out_id = UvaPinnedBuf::<u32>::alloc(MIXED_NB).expect("out_id");
+
+        // 1. nb=1 invalid prev_tok -> must emit DS_INVALID_TOKEN_ID (`u32::MAX`).
+        d_prev_inv.as_mut_slice()[0] = u32::MAX;
+        d_temp.as_mut_slice()[0] = 1.0;
+        d_top_p.as_mut_slice()[0] = 1.0;
+        d_rng_u.as_mut_slice()[0] = 0.5;
+        d_out_id.as_mut_slice()[0] = 0;
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: all buffers live on `st0` until sync below.
+            unsafe {
+                ffi::ds_sample_top_p_save_meta_f32(
+                    d_logits_valid.as_ptr(),
+                    d_prev_inv.as_ptr(),
+                    d_temp.as_ptr(),
+                    d_top_p.as_ptr(),
+                    d_rng_u.as_ptr(),
+                    d_out_id.as_mut_ptr(),
+                    1,
+                    d32(full_vocab),
+                    6,
+                    st0.raw(),
+                )
+            },
+            "sample_invalid_prev_tok_b1",
+        )
+        .expect("sample invalid prev_tok b1");
+        st0.sync().expect("sync invalid prev_tok b1");
+        assert_eq!(
+            d_out_id.as_slice()[0],
+            u32::MAX,
+            "nb=1 invalid prev_tok >= vocab must propagate DS_INVALID_TOKEN_ID"
+        );
+
+        // 2. nb=4 mixed valid/invalid prev_toks (`[10, MAX, 20, MAX]`): valid streams sample valid tokens,
+        //    invalid streams independently propagate DS_INVALID_TOKEN_ID without corrupting neighbors.
+        d_prev_inv.as_mut_slice().copy_from_slice(&[10, u32::MAX, 20, u32::MAX]);
+        d_temp.as_mut_slice().copy_from_slice(&[1.0, 1.0, 0.8, 0.8]);
+        d_top_p.as_mut_slice().copy_from_slice(&[1.0, 0.9, 0.9, 1.0]);
+        d_rng_u.as_mut_slice().copy_from_slice(&[0.25, 0.5, 0.75, 0.5]);
+        d_out_id.as_mut_slice().fill(0x1234_5678);
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        check_cuda(
+            // SAFETY: all buffers live on `st0` until sync below; `save_meta_base=96 >= nb=4`.
+            unsafe {
+                ffi::ds_sample_top_p_save_meta_f32(
+                    d_logits_valid.as_ptr(),
+                    d_prev_inv.as_ptr(),
+                    d_temp.as_ptr(),
+                    d_top_p.as_ptr(),
+                    d_rng_u.as_ptr(),
+                    d_out_id.as_mut_ptr(),
+                    d32(MIXED_NB),
+                    d32(full_vocab),
+                    96,
+                    st0.raw(),
+                )
+            },
+            "sample_mixed_prev_tok_b4",
+        )
+        .expect("sample mixed prev_tok b4");
+        st0.sync().expect("sync mixed prev_tok b4");
+        let got = d_out_id.as_slice();
+        assert!(
+            z32(got[0]) < full_vocab && z32(got[2]) < full_vocab,
+            "nb=4 valid streams must emit in-range tokens (got {got:?})"
+        );
+        assert_eq!(
+            got[1],
+            u32::MAX,
+            "nb=4 stream 1 invalid prev_tok must emit DS_INVALID_TOKEN_ID"
+        );
+        assert_eq!(
+            got[3],
+            u32::MAX,
+            "nb=4 stream 3 invalid prev_tok must emit DS_INVALID_TOKEN_ID"
+        );
+    }
+
+    #[test]
+    fn test_p2p_4gpu_sharded_markov_prob_draft_exact_and_bench() {
+        const FULL_VOCAB: usize = 129_280;
+        const MARKOV_RANK: usize = 256;
+
+        let _guard = P2P_4GPU_TEST_MUTEX
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dev_count = 0i32;
+        check_cuda(
+            // SAFETY: out-pointer is a stack local.
+            unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) },
+            "get_device_count",
+        )
+        .expect("cudaGetDeviceCount");
+        if dev_count < 4 {
+            return;
+        }
+        let _restore = RestoreDev0;
+        let dev_ids = [0i32, 1, 2, 3];
+        check_cuda(
+            // SAFETY: `dev_ids` is a valid 4-element slice.
+            unsafe { ffi::ds_p2p_init(dev_ids.as_ptr(), 4) },
+            "ds_p2p_init",
+        )
+        .expect("ds_p2p_init");
+
+        // Build deterministic BF16 Markov tables once on host (~0.04 scale keeps 60 graph replays finite).
+        let h_m_embed: Vec<u16> = (0..FULL_VOCAB * MARKOV_RANK)
+            .map(|i| {
+                let v = (sh((i * 7 + 3) % 41) - 20.0) * 0.0025;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+        let h_m_head_full: Vec<u16> = (0..FULL_VOCAB * MARKOV_RANK)
+            .map(|i| {
+                let v = (sh((i * 11 + 5) % 43) - 21.0) * 0.0025;
+                bf16::from_f32(v).to_bits()
+            })
+            .collect();
+
+        // 1. nb=1, ks=5 production default (T=1.0, top_p=1.0) and tight nucleus (T=0.75, top_p=0.90).
+        run_p2p_4gpu_sharded_markov_case(
+            "b1_t1_p1",
+            1,
+            5,
+            &[1.0],
+            &[1.0],
+            &h_m_embed,
+            &h_m_head_full,
+        );
+        run_p2p_4gpu_sharded_markov_case(
+            "b1_t075_p090",
+            1,
+            5,
+            &[0.75],
+            &[0.90],
+            &h_m_embed,
+            &h_m_head_full,
+        );
+
+        // 2. nb=6, ks=5 (production max_draft_streams=6 chunk, 30 <= 32 meta slots).
+        run_p2p_4gpu_sharded_markov_case(
+            "b6_ks5_mixed",
+            6,
+            5,
+            &[1.0, 0.8, 0.6, 0.0, 1.2, 0.9],
+            &[1.0, 0.92, 0.85, 1.0, 0.95, 1.0],
+            &h_m_embed,
+            &h_m_head_full,
+        );
+
+        // 3. nb=8, ks=4 (exact MB_MAX_ROWS=128 boundary: 96 + 8*4 = 128).
+        run_p2p_4gpu_sharded_markov_case(
+            "b8_ks4_mixed",
+            8,
+            4,
+            &[1.0, 0.8, 0.6, 0.0, 1.2, 0.9, 0.7, 1.0],
+            &[1.0, 0.92, 0.85, 1.0, 0.95, 1.0, 0.88, 0.98],
+            &h_m_embed,
+            &h_m_head_full,
+        );
+
+        // 4. Invalid `prev_tok` propagation check on Rank 0 (`0xFFFF_FFFF` must yield `0xFFFF_FFFF`).
+        assert_sample_top_p_save_meta_invalid_prev_tok(FULL_VOCAB);
     }
 }

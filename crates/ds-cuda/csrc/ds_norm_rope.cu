@@ -6646,6 +6646,25 @@ struct MbSampleWorkspace {
 
 static MbSampleWorkspace* g_mb_ws_arr[DS_MAX_DEVS] = {};
 
+static inline cudaError_t ensure_mb_ws(cudaStream_t st, MbSampleWorkspace** out) {
+    int d = ds_cur_dev();
+    if (d < 0 || d >= DS_MAX_DEVS) return cudaErrorInvalidDevice;
+    if (!g_mb_ws_arr[d]) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaError_t cap_err = cudaStreamIsCapturing(st, &cap);
+        if (cap_err != cudaSuccess) return cap_err;
+        if (cap != cudaStreamCaptureStatusNone) {
+            return cudaErrorStreamCaptureUnsupported;
+        }
+        MbSampleWorkspace* ptr = nullptr;
+        cudaError_t alloc_err = cudaMalloc(&ptr, sizeof(MbSampleWorkspace));
+        if (alloc_err != cudaSuccess) return alloc_err;
+        g_mb_ws_arr[d] = ptr;
+    }
+    *out = g_mb_ws_arr[d];
+    return cudaSuccess;
+}
+
 static inline MbSampleWorkspace* get_mb_ws() {
     int d = ds_cur_dev();
     if (!g_mb_ws_arr[d]) {
@@ -7082,6 +7101,161 @@ __global__ void __launch_bounds__(256, 4) dspark_markov_add_max_zero_batch_kerne
     }
 }
 
+// Sharded Markov bigram add for TP>1: adds dot(m_embed[prev_toks[s]], m_head_shard[v])
+// in-place to logits_step[s, 0..local_vocab] with BIT-EXACT FMA + warp_reduce_sum order
+// matching dspark_markov_add_max_zero[_batch]_kernel, while reading 4x fewer bytes (16.5 MB/GPU).
+template <int MAX_NB>
+__global__ void __launch_bounds__(256, 4) dspark_markov_add_local_kernel(
+    float* __restrict__ logits_step,          // [nb, local_vocab]
+    const uint16_t* __restrict__ m_embed,     // [full_vocab, 256]
+    const uint16_t* __restrict__ m_head_shard,// [local_vocab, 256]
+    const uint32_t* __restrict__ prev_toks,   // [nb]
+    int nb,
+    int local_vocab,
+    int full_vocab) {
+    int tid = threadIdx.x;
+    int warp = tid >> 5;
+    int lane = tid & 31;
+
+    auto ld128_na_mk = [](const uint4* ptr) -> uint4 {
+        uint4 v;
+        asm("ld.global.nc.L1::no_allocate.L2::256B.v4.u32 {%0,%1,%2,%3}, [%4];"
+            : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(ptr));
+        return v;
+    };
+
+    if constexpr (MAX_NB == 1) {
+        (void)nb;
+        uint32_t prev_tok = prev_toks[0];
+        if (prev_tok >= static_cast<uint32_t>(full_vocab)) return;
+
+        __shared__ float s_emb[256];
+        s_emb[tid] = bf16_to_f32(__ldg(m_embed + static_cast<size_t>(prev_tok) * 256 + tid));
+        __syncthreads();
+
+        int total_warps = static_cast<int>(gridDim.x) * 8;
+        int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
+        if (w_global < local_vocab) {
+            int v = w_global;
+            uint4 hv_cur = ld128_na_mk(
+                reinterpret_cast<const uint4*>(m_head_shard + static_cast<size_t>(v) * 256) + lane);
+            while (v < local_vocab) {
+                int v_nxt = v + total_warps;
+                uint4 hv_nxt = hv_cur;
+                if (v_nxt < local_vocab) {
+                    hv_nxt = ld128_na_mk(
+                        reinterpret_cast<const uint4*>(m_head_shard + static_cast<size_t>(v_nxt) * 256) + lane);
+                }
+                const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv_cur);
+                int base = lane * 8;
+                float dot = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float2 hf = __bfloat1622float2(h2[j]);
+                    dot = fmaf(hf.x, s_emb[base + j * 2], fmaf(hf.y, s_emb[base + j * 2 + 1], dot));
+                }
+                dot = warp_reduce_sum(dot);
+                if (lane == 0) {
+                    logits_step[v] = __ldg(logits_step + v) + dot;
+                }
+                hv_cur = hv_nxt;
+                v = v_nxt;
+            }
+        }
+    } else {
+        __shared__ float s_emb[MAX_NB][256];
+        __shared__ uint8_t s_valid[MAX_NB];
+        for (int s = 0; s < nb; ++s) {
+            uint32_t pt = prev_toks[s];
+            if (pt < static_cast<uint32_t>(full_vocab)) {
+                s_emb[s][tid] = bf16_to_f32(__ldg(m_embed + static_cast<size_t>(pt) * 256 + tid));
+                if (tid == 0) s_valid[s] = 1;
+            } else {
+                s_emb[s][tid] = 0.0f;
+                if (tid == 0) s_valid[s] = 0;
+            }
+        }
+        __syncthreads();
+
+        int total_warps = static_cast<int>(gridDim.x) * 8;
+        int w_global = static_cast<int>(blockIdx.x) * 8 + warp;
+        if (w_global < local_vocab) {
+            int v = w_global;
+            uint4 hv_cur = ld128_na_mk(
+                reinterpret_cast<const uint4*>(m_head_shard + static_cast<size_t>(v) * 256) + lane);
+            while (v < local_vocab) {
+                int v_nxt = v + total_warps;
+                uint4 hv_nxt = hv_cur;
+                if (v_nxt < local_vocab) {
+                    hv_nxt = ld128_na_mk(
+                        reinterpret_cast<const uint4*>(m_head_shard + static_cast<size_t>(v_nxt) * 256) + lane);
+                }
+                const __nv_bfloat162* h2 = reinterpret_cast<const __nv_bfloat162*>(&hv_cur);
+                float2 hf0 = __bfloat1622float2(h2[0]);
+                float2 hf1 = __bfloat1622float2(h2[1]);
+                float2 hf2 = __bfloat1622float2(h2[2]);
+                float2 hf3 = __bfloat1622float2(h2[3]);
+                int base = lane * 8;
+                for (int s = 0; s < nb; ++s) {
+                    if (!s_valid[s]) continue;
+                    float dot = fmaf(hf0.x, s_emb[s][base + 0], fmaf(hf0.y, s_emb[s][base + 1], 0.0f));
+                    dot = fmaf(hf1.x, s_emb[s][base + 2], fmaf(hf1.y, s_emb[s][base + 3], dot));
+                    dot = fmaf(hf2.x, s_emb[s][base + 4], fmaf(hf2.y, s_emb[s][base + 5], dot));
+                    dot = fmaf(hf3.x, s_emb[s][base + 6], fmaf(hf3.y, s_emb[s][base + 7], dot));
+                    dot = warp_reduce_sum(dot);
+                    if (lane == 0) {
+                        float* lrow = logits_step + static_cast<size_t>(s) * local_vocab;
+                        lrow[v] = __ldg(lrow + v) + dot;
+                    }
+                }
+                hv_cur = hv_nxt;
+                v = v_nxt;
+            }
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) dspark_markov_add_local_generic_kernel(
+    float* __restrict__ logits_step,
+    const uint16_t* __restrict__ m_embed,
+    const uint16_t* __restrict__ m_head_shard,
+    const uint32_t* __restrict__ prev_toks,
+    int nb,
+    int local_vocab,
+    int full_vocab,
+    int rank) {
+    __shared__ float s_emb[256];
+    int idx = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x;
+    int stride = static_cast<int>(gridDim.x) * blockDim.x;
+    for (int s = 0; s < nb; ++s) {
+        uint32_t prev_tok = prev_toks[s];
+        if (prev_tok >= static_cast<uint32_t>(full_vocab)) continue;
+        const uint16_t* emb_row = m_embed + static_cast<size_t>(prev_tok) * rank;
+        for (int r = threadIdx.x; r < rank; r += blockDim.x) {
+            s_emb[r] = __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(emb_row)[r]);
+        }
+        __syncthreads();
+        float* lrow = logits_step + static_cast<size_t>(s) * local_vocab;
+        for (int v = idx; v < local_vocab; v += stride) {
+            const __nv_bfloat16* h_row =
+                reinterpret_cast<const __nv_bfloat16*>(m_head_shard + static_cast<size_t>(v) * rank);
+            float dot = 0.0f;
+            int r = 0;
+            for (; r + 3 < rank; r += 4) {
+                dot += s_emb[r] * __bfloat162float(h_row[r])
+                     + s_emb[r + 1] * __bfloat162float(h_row[r + 1])
+                     + s_emb[r + 2] * __bfloat162float(h_row[r + 2])
+                     + s_emb[r + 3] * __bfloat162float(h_row[r + 3]);
+            }
+            for (; r < rank; ++r) {
+                dot += s_emb[r] * __bfloat162float(h_row[r]);
+            }
+            lrow[v] += dot;
+        }
+        __syncthreads();
+    }
+}
+
 // Stage 1a: dim3(n_blks, n_rows) -> per-block (max, argmax) with float4 LDG.E.128 vectorization
 __global__ void __launch_bounds__(MB_THREADS, 4) mb_max_s1_kernel(
     const float* __restrict__ a_logits,
@@ -7166,12 +7340,23 @@ __global__ void __launch_bounds__(256, 4) mb_max_reduce_zero_kernel(
     const float* __restrict__ temps,
     int param_mode,
     MbSampleWorkspace* __restrict__ ws,
-    int n_blks) {
+    int n_blks,
+    const uint32_t* __restrict__ prev_toks = nullptr,
+    int prev_vocab = 0) {
     int r = static_cast<int>(blockIdx.x);
     int tid = threadIdx.x;
     ws->row_hist[r * HIST_BINS + tid] = 0ULL;
     ws->row_sub_hist[r * HIST_BINS + tid] = 0ULL;
     if (tid == 0) {
+        if (prev_toks != nullptr && prev_toks[r] >= static_cast<uint32_t>(prev_vocab)) {
+            ws->meta[r].max_val = -INFINITY;
+            ws->meta[r].argmax_idx = 0xFFFFFFFFu;
+            ws->meta[r].inv_t = 0.0f;
+            ws->meta[r].tau = -INFINITY;
+            ws->meta[r].nuc_sum = 0.0;
+            ws->row_sum[r] = 0ULL;
+            return;
+        }
         float best_m = -INFINITY;
         uint32_t best_i = 0xFFFFFFFFu;
         for (int b = 0; b < n_blks; ++b) {
@@ -8287,7 +8472,9 @@ extern "C" int ds_dspark_markov_add_sample_batch_save_meta_f32(
     if (nb <= 0 || nb > 16 || vocab <= 0) return static_cast<int>(cudaErrorInvalidValue);
     auto st = static_cast<cudaStream_t>(stream);
     if (rank == 256 && vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         float* am_val = nullptr;
         uint32_t* am_idx = nullptr;
         uint32_t* am_done = nullptr;
@@ -8319,6 +8506,86 @@ extern "C" int ds_dspark_markov_add_sample_batch_save_meta_f32(
         if (rc != 0) return rc;
     }
     return 0;
+}
+
+extern "C" int ds_dspark_markov_add_local_f32(
+    float* logits_step,
+    const uint16_t* m_embed,
+    const uint16_t* m_head_shard,
+    const uint32_t* prev_toks,
+    int nb,
+    int local_vocab,
+    int full_vocab,
+    int rank,
+    ds_stream_t stream) {
+    if (nb <= 0 || nb > 16 || local_vocab <= 0 || full_vocab <= 0 || rank <= 0 || rank > 256
+        || logits_step == nullptr || m_embed == nullptr || m_head_shard == nullptr
+        || prev_toks == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    if (rank == 256) {
+        int blocks = min(DSPARK_AM_BLOCKS, max(1, (local_vocab + 7) / 8));
+        if (nb == 1) {
+            dspark_markov_add_local_kernel<1><<<blocks, 256, 0, st>>>(
+                logits_step, m_embed, m_head_shard, prev_toks, 1, local_vocab, full_vocab);
+        } else if (nb <= 8) {
+            dspark_markov_add_local_kernel<8><<<blocks, 256, 0, st>>>(
+                logits_step, m_embed, m_head_shard, prev_toks, nb, local_vocab, full_vocab);
+        } else {
+            dspark_markov_add_local_kernel<16><<<blocks, 256, 0, st>>>(
+                logits_step, m_embed, m_head_shard, prev_toks, nb, local_vocab, full_vocab);
+        }
+        return static_cast<int>(cudaGetLastError());
+    }
+    int blocks = min(DSPARK_AM_BLOCKS, max(1, (local_vocab + 255) / 256));
+    dspark_markov_add_local_generic_kernel<<<blocks, 256, 0, st>>>(
+        logits_step, m_embed, m_head_shard, prev_toks, nb, local_vocab, full_vocab, rank);
+    return static_cast<int>(cudaGetLastError());
+}
+
+extern "C" int ds_sample_top_p_save_meta_f32(
+    const float* logits,
+    const uint32_t* prev_toks,
+    const float* temps,
+    const float* top_ps,
+    const float* rng_u,
+    uint32_t* out_ids,
+    int nb,
+    int vocab,
+    int save_meta_base,
+    ds_stream_t stream) {
+    if (nb <= 0 || nb > 16 || vocab <= 0
+        || logits == nullptr || temps == nullptr || top_ps == nullptr
+        || rng_u == nullptr || out_ids == nullptr) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    if (save_meta_base >= 0 && (save_meta_base < nb || save_meta_base + nb > MB_MAX_ROWS)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    if (vocab < 4096) {
+        if (save_meta_base >= 0 || prev_toks != nullptr) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
+        return ds_sample_top_p_f32(logits, temps, top_ps, rng_u, out_ids, nb, vocab, stream);
+    }
+    MbSampleWorkspace* ws = nullptr;
+    cudaError_t ws_err = ensure_mb_ws(st, &ws);
+    if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
+    // Exact same n_blks as ds_dspark_markov_add_sample[_batch]_save_meta_f32
+    // (188 for nb == 1; min(MB_MAX_BLKS, max(16, 188 / nb)) for nb >= 1) -> 100% bit-exact draw!
+    int n_blks = min(MB_MAX_BLKS, max(16, 188 / nb));
+    dim3 g(n_blks, nb);
+    mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, nb, ws, n_blks, vocab);
+    mb_max_reduce_zero_kernel<<<nb, 256, 0, st>>>(temps, 0, ws, n_blks, prev_toks, vocab);
+    mb_hist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, nb, top_ps, 0, ws, n_blks, vocab);
+    mb_hist_find_bstar_kernel<<<nb, 256, 0, st>>>(temps, top_ps, 0, ws);
+    mb_subhist_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, nb, ws, n_blks, vocab);
+    mb_subhist_finalize_kernel<<<nb, 256, 0, st>>>(temps, top_ps, 0, ws, save_meta_base);
+    mb_sample_sum_kernel<<<g, MB_THREADS, 0, st>>>(logits, ws, n_blks, vocab);
+    mb_sample_pick_kernel<<<nb, MB_THREADS, 0, st>>>(logits, rng_u, out_ids, ws, n_blks, vocab);
+    return static_cast<int>(cudaGetLastError());
 }
 
 extern "C" int ds_dspark_stash_draft_meta_transpose(
@@ -8442,7 +8709,9 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
     if (rank == 256 && vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         float* am_val = nullptr;
         uint32_t* am_idx = nullptr;
         uint32_t* am_done = nullptr;

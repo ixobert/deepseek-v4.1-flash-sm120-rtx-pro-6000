@@ -877,16 +877,16 @@ impl Gb300ModelRunner {
         Ok(next_tokens)
     }
 
-    /// Gather sharded `[b, local_vocab]` logits on this rank into full `[b, VOCAB_SIZE]` `scratch.logits`.
+    /// Gather sharded `[b, local_vocab]` logits from all TP ranks into Rank 0's `[b, VOCAB_SIZE]` `scratch.logits`.
     pub(super) fn allgather_local_logits_shard(&mut self, b: usize) -> Result<()> {
         if self.tp.world_size <= 1 || b == 0 {
             return Ok(());
         }
         let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
         check_cuda(
-            // SAFETY: `local_logits` holds `[b, local_vocab]` and `logits` holds `[b, VOCAB_SIZE]` on `stream`.
+            // SAFETY: `local_logits` holds `[b, local_vocab]` on all ranks and `logits` holds `[b, VOCAB_SIZE]` on Rank 0.
             unsafe {
-                ffi::ds_p2p_allgather_logits_f32(
+                ffi::ds_p2p_gather_logits_rank0_f32(
                     count_i32(self.tp.rank),
                     self.scratch.local_logits.as_ptr(),
                     self.scratch.logits.as_ptr().cast_mut(),
@@ -895,13 +895,13 @@ impl Gb300ModelRunner {
                     self.stream.raw(),
                 )
             },
-            "allgather_local_logits_shard",
+            "gather_local_logits_rank0",
         )?;
         self.stream.sync()?;
         Ok(())
     }
 
-    /// Coordinate a P2P AllGather of `scratch.local_logits[0..b]` into `scratch.logits[0..b]` across all TP ranks.
+    /// Coordinate a Rank-0-only P2P gather of `scratch.local_logits[0..b]` into Rank 0's `scratch.logits[0..b]`.
     /// Only invoked on rank 0 when `T > 0` or structured-output logit masking requires full vocabulary logits.
     pub(super) fn gather_full_logits(&mut self, b: usize) -> Result<()> {
         if self.tp.world_size <= 1 || b == 0 {
@@ -1185,13 +1185,16 @@ impl Gb300ModelRunner {
         flight.set_subop(FlightSubop::HotSwap);
         self.step_async_hot_swap(12, 1)?;
 
-        let (cnt, toks) = {
-            let dsp = self.dspark.as_ref().expect("dspark loaded for the rejet path");            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
+        let (cnt, toks) = if self.tp.rank == 0 {
+            let dsp = self.dspark.as_ref().expect("dspark loaded for the rejet path");
+            let cnt = id_usize(dsp.d_reject_count.as_slice()[0]).clamp(1, 6);
             let mut toks = [0u32; 6];
             toks.copy_from_slice(&dsp.d_reject_tokens.as_slice()[..6]);
+            self.validate_output_tokens("dspark_verify_prob_b6", &toks[..cnt])?;
             (cnt, toks)
+        } else {
+            (0, [0u32; 6])
         };
-        self.validate_output_tokens("dspark_verify_prob_b6", &toks[..cnt])?;
         self.step_arena.reset();
         Ok((cnt, toks))
     }

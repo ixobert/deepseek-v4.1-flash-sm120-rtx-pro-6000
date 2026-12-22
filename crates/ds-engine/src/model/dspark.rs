@@ -848,8 +848,6 @@ impl Gb300ModelRunner {
             };
             if self.tp.world_size > 1 {
                 let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
-                let vocab_off_usize = self.tp.rank * local_vocab;
-                let vocab_offset = u32::try_from(vocab_off_usize).expect("vocab offset fits u32");
                 let local_dst = self.scratch.local_logits.as_ptr().cast_mut();
                 check_cuda(
                     // SAFETY: sharded `[local_vocab, d]` head GEMM writes `[head_rows, local_vocab]` into `local_logits`.
@@ -872,64 +870,58 @@ impl Gb300ModelRunner {
                     } else {
                         self.scratch.logits.as_ptr().cast_mut()
                     };
-                    check_cuda(
-                        // SAFETY: all TP ranks gather `[head_rows, local_vocab]` into `full_dst` `[head_rows, VOCAB_SIZE]`.
-                        unsafe {
-                            ffi::ds_p2p_allgather_logits_f32(
-                                count_i32(self.tp.rank),
-                                local_dst,
-                                full_dst,
-                                count_i32(head_rows),
-                                count_i32(local_vocab),
-                                s,
-                            )
-                        },
-                        "dspark_draft_p2p_allgather",
-                    )?;
-                    if nb == 1 {
-                        for step_j in 0..ks_clamped {
-                            // SAFETY: `step_j < ks_clamped <= 5` stays inside `full_dst`, `d_out_ids`, `d_prob_rng_u`.
-                            let logits_row = unsafe { full_dst.add(step_j * ds41::VOCAB_SIZE) };
-                            let out_id = unsafe { dsp.d_out_ids.as_ptr().add(step_j) };
-                            let out_id_next = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add(step_j + 1) };
-                            let temp_ptr = dsp.d_prob_temp.as_ptr();
-                            let top_p_ptr = dsp.d_prob_top_p.as_ptr();
-                            let rng_u = unsafe { dsp.d_prob_rng_u.as_ptr().add(step_j) };
+                    for step_j in 0..ks_clamped {
+                        // SAFETY: step-major `[ks_clamped, nb, local_vocab]` holds `nb` contiguous rows for `step_j`.
+                        let local_step = unsafe { local_dst.add(step_j * nb * local_vocab) };
+                        // SAFETY: step-major `[ks_clamped, nb, VOCAB_SIZE]` holds `nb` contiguous rows on Rank 0.
+                        let full_step = unsafe { full_dst.add(step_j * nb * ds41::VOCAB_SIZE) };
+                        // SAFETY: `step_j < ks_clamped <= 5` keeps `prev_toks` inside `[6, nb]`.
+                        let prev_toks = unsafe { dsp.d_out_ids.as_ptr().add(step_j * nb) };
+                        // SAFETY: `step_j + 1 <= ks_clamped <= 5` keeps `out_toks` inside `[6, nb]`.
+                        let out_toks = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add((step_j + 1) * nb) };
+                        // SAFETY: `step_j * nb < ks_clamped * nb <= max_draft_b`.
+                        let rng_u = unsafe { dsp.d_prob_rng_u.as_ptr().add(step_j * nb) };
+                        let save_meta_base = if nb == 1 { 6 + step_j } else { 96 + step_j * nb };
+                        check_cuda(
+                            // SAFETY: TP-sharded Markov bigram add over `[nb, local_vocab]` reads only this rank's
+                            // 16.5 MB `markov_head` shard (4x less GDDR7 traffic, 100% bit-exact FP32 math).
+                            unsafe {
+                                ffi::ds_dspark_markov_add_local_f32(
+                                    local_step,
+                                    dsp.markov_embed.as_ptr(),
+                                    dsp.markov_head.as_ptr(),
+                                    prev_toks,
+                                    count_i32(nb),
+                                    count_i32(local_vocab),
+                                    count_i32(ds41::VOCAB_SIZE),
+                                    count_i32(ds41::DSPARK_MARKOV_RANK),
+                                    s,
+                                )
+                            },
+                            "dspark_markov_add_local_step",
+                        )?;
+                        check_cuda(
+                            // SAFETY: gathers `[nb, local_vocab]` from peers into Rank 0's `full_step` only
+                            // (75% less PCIe traffic and zero GDDR7 full-logits writes on follower ranks).
+                            unsafe {
+                                ffi::ds_p2p_gather_logits_rank0_f32(
+                                    count_i32(self.tp.rank),
+                                    local_step,
+                                    full_step,
+                                    count_i32(nb),
+                                    count_i32(local_vocab),
+                                    s,
+                                )
+                            },
+                            "dspark_draft_p2p_gather_rank0",
+                        )?;
+                        if self.tp.rank == 0 {
                             check_cuda(
-                                // SAFETY: full `[VOCAB_SIZE]` logits row is live on `s`.
+                                // SAFETY: Rank 0 holds full `[nb, VOCAB_SIZE]` Markov-augmented logits in `full_step`;
+                                // samples `nb` tokens and saves exact `DsDistMeta` to `ws->meta[save_meta_base..+nb]`.
                                 unsafe {
-                                    ffi::ds_dspark_markov_add_sample_save_meta_f32(
-                                        logits_row,
-                                        dsp.markov_embed.as_ptr(),
-                                        dsp.markov_head.as_ptr(),
-                                        out_id,
-                                        temp_ptr,
-                                        top_p_ptr,
-                                        rng_u,
-                                        out_id_next,
-                                        count_i32(ds41::VOCAB_SIZE),
-                                        count_i32(ds41::DSPARK_MARKOV_RANK),
-                                        count_i32(6 + step_j),
-                                        s,
-                                    )
-                                },
-                                "dspark_markov_prob_step",
-                            )?;
-                        }
-                    } else {
-                        for step_j in 0..ks_clamped {
-                            // SAFETY: step-major `[ks_clamped, nb, VOCAB_SIZE]` holds all `nb` rows for `step_j` contiguously!
-                            let logits_step = unsafe { full_dst.add(step_j * nb * ds41::VOCAB_SIZE) };
-                            let prev_toks = unsafe { dsp.d_out_ids.as_ptr().add(step_j * nb) };
-                            let out_toks = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add((step_j + 1) * nb) };
-                            let rng_u = unsafe { dsp.d_prob_rng_u.as_ptr().add(step_j * nb) };
-                            check_cuda(
-                                // SAFETY: reads `markov_head` ONCE for all `nb` streams and saves meta at `96 + step_j * nb`.
-                                unsafe {
-                                    ffi::ds_dspark_markov_add_sample_batch_save_meta_f32(
-                                        logits_step,
-                                        dsp.markov_embed.as_ptr(),
-                                        dsp.markov_head.as_ptr(),
+                                    ffi::ds_sample_top_p_save_meta_f32(
+                                        full_step,
                                         prev_toks,
                                         dsp.d_prob_temp.as_ptr(),
                                         dsp.d_prob_top_p.as_ptr(),
@@ -937,16 +929,32 @@ impl Gb300ModelRunner {
                                         out_toks,
                                         count_i32(nb),
                                         count_i32(ds41::VOCAB_SIZE),
-                                        count_i32(ds41::DSPARK_MARKOV_RANK),
-                                        count_i32(96 + step_j * nb),
+                                        count_i32(save_meta_base),
                                         s,
                                     )
                                 },
-                                "dspark_markov_prob_batch_step",
+                                "dspark_sample_top_p_save_meta_step",
+                            )?;
+                        }
+                        if step_j + 1 < ks_clamped {
+                            check_cuda(
+                                // SAFETY: broadcasts `nb` (`<= 16`) sampled token IDs from Rank 0 to peers'
+                                // `d_out_ids[(step_j + 1) * nb..]` for the next step's `markov_embed` lookup.
+                                unsafe {
+                                    ffi::ds_p2p_broadcast_u32_from_rank0(
+                                        count_i32(self.tp.rank),
+                                        out_toks,
+                                        count_i32(nb),
+                                        s,
+                                    )
+                                },
+                                "dspark_draft_p2p_broadcast_toks",
                             )?;
                         }
                     }
                 } else {
+                    let vocab_offset = u32::try_from(self.tp.rank * local_vocab)
+                        .expect("vocab offset fits u32");
                     check_cuda(
                         // SAFETY: computes local base argmax `v0[0..head_rows]` in `[0, local_vocab)` for Cauchy-Schwarz pruning.
                         unsafe {
@@ -960,13 +968,8 @@ impl Gb300ModelRunner {
                         },
                         "dspark_base_argmax_v0_sharded",
                     )?;
-                    // SAFETY: `vocab_off_usize + local_vocab <= VOCAB_SIZE`.
-                    let m_head_shard = unsafe {
-                        dsp.markov_head
-                            .as_ptr()
-                            .add(vocab_off_usize * ds41::DSPARK_MARKOV_RANK)
-                    };
-                    let m_head_norm_shard = unsafe { dsp.markov_head_norm.as_ptr().add(vocab_off_usize) };
+                    let m_head_shard = dsp.markov_head.as_ptr();
+                    let m_head_norm_shard = dsp.markov_head_norm.as_ptr();
                     for step_j in 0..ks_clamped {
                         for s_idx in 0..nb {
                             let row_idx = step_j * nb + s_idx;
@@ -1418,6 +1421,7 @@ impl Gb300ModelRunner {
         let local_res = (|| -> Result<()> {
             let block = ds41::DSPARK_BLOCK_SIZE;
             {
+                let rank0_sampling = self.tp.rank == 0 || self.tp.world_size <= 1;
                 let dsp = self.dspark_mut();
                 let tids = dsp.d_draft_tids.as_mut_slice();
                 let pos = dsp.d_draft_pos.as_mut_slice();
@@ -1436,12 +1440,16 @@ impl Gb300ModelRunner {
                     for j in 0..block {
                         pos[row0 + j] = start_pos + 1 + count_i32(j);
                         slots[row0 + j] = seq_slot;
-                        rng_u[j * nb + s_idx] = u5[j];
+                        if rank0_sampling {
+                            rng_u[j * nb + s_idx] = u5[j];
+                        }
                     }
                     starts[s_idx] = start_pos;
                     out_ids[s_idx] = first_tok;
-                    temps[s_idx] = temp;
-                    top_ps[s_idx] = top_p;
+                    if rank0_sampling {
+                        temps[s_idx] = temp;
+                        top_ps[s_idx] = top_p;
+                    }
                 }
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -1459,7 +1467,8 @@ impl Gb300ModelRunner {
             }
             // Stash each stream's `ks` Markov-augmented draft logit rows (transposing step-major
             // `[ks, nb, vocab]` -> stream-major `[nb, ks, vocab]`) + transpose meta [96..+nb*ks] -> [64+base*ks..].
-            {
+            // Only Rank 0 gathers full logits, computes `DsDistMeta`, and executes rejection sampling.
+            if self.tp.rank == 0 {
                 let dsp = self.dspark();
                 let vocab = ds41::VOCAB_SIZE;
                 let one_row_bytes = vocab * std::mem::size_of::<f32>();
@@ -1508,6 +1517,9 @@ impl Gb300ModelRunner {
             Ok(())
         };
         local_res.and(follow_res)?;
+        if self.tp.rank != 0 {
+            return Ok(Vec::new());
+        }
         let mut drafts = vec![[0u32; 5]; nb];
         {
             let out = self.dspark().d_out_ids.as_slice();
@@ -1588,6 +1600,7 @@ impl Gb300ModelRunner {
         }
         let local_res = (|| -> Result<()> {
             {
+                let rank0_sampling = self.tp.rank == 0 || self.tp.world_size <= 1;
                 let dsp = self.dspark_mut();
                 let tids = dsp.d_draft_tids.as_mut_slice();
                 tids[0] = first_tok;
@@ -1602,10 +1615,12 @@ impl Gb300ModelRunner {
                 }
                 dsp.d_start_pos.as_mut_slice()[0] = start_pos;
                 dsp.d_out_ids.as_mut_slice()[0] = first_tok;
-                dsp.d_prob_temp.as_mut_slice()[0] = temperature;
-                dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
-                for slot in dsp.d_prob_rng_u.as_mut_slice().iter_mut().take(5) {
-                    *slot = next_uniform_f32(rng_state);
+                if rank0_sampling {
+                    dsp.d_prob_temp.as_mut_slice()[0] = temperature;
+                    dsp.d_prob_top_p.as_mut_slice()[0] = top_p;
+                    for slot in dsp.d_prob_rng_u.as_mut_slice().iter_mut().take(5) {
+                        *slot = next_uniform_f32(rng_state);
+                    }
                 }
             }
             std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
@@ -1629,7 +1644,7 @@ impl Gb300ModelRunner {
             if has_graph {
                 let dsp = self.dspark();
                 dsp.draft_prob_graph_for(ks).launch(&self.stream)?;
-                if let Some(s_idx) = stash_batch_idx {
+                if self.tp.rank == 0 && let Some(s_idx) = stash_batch_idx {
                     let vocab = ds41::VOCAB_SIZE;
                     // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
                     // residency this runner holds for the whole step, so every pointer and shape is
@@ -1680,7 +1695,7 @@ impl Gb300ModelRunner {
                     4 => dsp.draft_prob_graph_k4 = Some(graph),
                     _ => dsp.draft_prob_graph = Some(graph),
                 }
-                if let Some(s_idx) = stash_batch_idx {
+                if self.tp.rank == 0 && let Some(s_idx) = stash_batch_idx {
                     let dsp = self.dspark();
                     let vocab = ds41::VOCAB_SIZE;
                     // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
@@ -1727,6 +1742,9 @@ impl Gb300ModelRunner {
             Ok(())
         };
         local_res.and(follow_res)?;
+        if self.tp.rank != 0 {
+            return Ok([0u32; 5]);
+        }
         let draft = {
             let out = self.dspark().d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]

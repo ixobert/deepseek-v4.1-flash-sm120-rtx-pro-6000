@@ -3960,10 +3960,10 @@ impl Gb300ModelRunner {
                         "prefill_lm_head_last_tok_sharded",
                     )?;
                     check_cuda(
-                        // SAFETY: gather 1 row (129 KB/rank, ~15us once per prompt) into full `scratch.logits`
-                        // so greedy, stochastic, and masked prefill post-processing are all 100% uniform.
+                        // SAFETY: gather 1 row (129 KB/rank) into Rank 0's full `scratch.logits`
+                        // so greedy, stochastic, and masked prefill post-processing are all uniform.
                         unsafe {
-                            ffi::ds_p2p_allgather_logits_f32(
+                            ffi::ds_p2p_gather_logits_rank0_f32(
                                 count_i32(self.tp.rank),
                                 self.scratch.local_logits.as_ptr(),
                                 self.scratch.logits.as_ptr().cast_mut(),
@@ -3972,7 +3972,7 @@ impl Gb300ModelRunner {
                                 s,
                             )
                         },
-                        "prefill_lm_head_p2p_allgather",
+                        "prefill_lm_head_p2p_gather_rank0",
                     )?;
                 } else {
                     check_cuda(
@@ -3991,19 +3991,21 @@ impl Gb300ModelRunner {
                         "prefill_lm_head_last_tok",
                     )?;
                 }
-                check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_argmax_f32(
-                            self.scratch.logits.as_ptr(),
-                            self.scratch.out_ids.as_ptr().cast_mut(),
-                            1,
-                            count_i32(ds41::VOCAB_SIZE),
-                            s,
-                        )
-                    },
-                    "prefill_argmax_last_tok",
-                )?;
+                if self.tp.rank == 0 {
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_argmax_f32(
+                                self.scratch.logits.as_ptr(),
+                                self.scratch.out_ids.as_ptr().cast_mut(),
+                                1,
+                                count_i32(ds41::VOCAB_SIZE),
+                                s,
+                            )
+                        },
+                        "prefill_argmax_last_tok",
+                    )?;
+                }
                 if self.capture_readout_hidden && self.tp.rank == 0 {
                     let mut h_bf16 = vec![0u16; ds41::HIDDEN_SIZE];
                     prefill.h_norm.copy_prefix_to_host(&mut h_bf16, &self.stream)?;
@@ -5894,7 +5896,7 @@ impl Gb300ModelRunner {
             }
         }
 
-        // Batched `[n_seqs, VOCAB_SIZE]` LM head + AllGather (+ argmax if all greedy).
+        // Batched `[n_seqs, VOCAB_SIZE]` LM head + Rank-0 gather (+ Rank-0 argmax if all greedy).
         if let Some(ref head) = self.head_weight {
             if self.tp.world_size > 1 {
                 let local_vocab = ds41::VOCAB_SIZE / self.tp.world_size;
@@ -5914,9 +5916,9 @@ impl Gb300ModelRunner {
                     "packed_prefill_lm_head_sharded",
                 )?;
                 check_cuda(
-                    // SAFETY: gather `[n_seqs, local_vocab]` across TP4 into `scratch.logits`.
+                    // SAFETY: gather `[n_seqs, local_vocab]` across TP4 into Rank 0's `scratch.logits`.
                     unsafe {
-                        ffi::ds_p2p_allgather_logits_f32(
+                        ffi::ds_p2p_gather_logits_rank0_f32(
                             count_i32(self.tp.rank),
                             self.scratch.local_logits.as_ptr(),
                             self.scratch.logits.as_ptr().cast_mut(),
@@ -5925,7 +5927,7 @@ impl Gb300ModelRunner {
                             s,
                         )
                     },
-                    "packed_prefill_lm_head_allgather",
+                    "packed_prefill_lm_head_gather_rank0",
                 )?;
             } else {
                 check_cuda(
@@ -5944,9 +5946,9 @@ impl Gb300ModelRunner {
                     "packed_prefill_lm_head",
                 )?;
             }
-            if all_greedy {
+            if all_greedy && self.tp.rank == 0 {
                 check_cuda(
-                    // SAFETY: `logits[0..n_seqs]` -> `out_ids[0..n_seqs]`.
+                    // SAFETY: `logits[0..n_seqs]` -> `out_ids[0..n_seqs]` on Rank 0.
                     unsafe {
                         ffi::ds_argmax_f32(
                             self.scratch.logits.as_ptr(),
