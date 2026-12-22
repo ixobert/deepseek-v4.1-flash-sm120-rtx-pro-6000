@@ -2,6 +2,19 @@ use crate::nums::{count_i32, dim_i16, size_f32};
 
 use super::{Gb300ModelRunner, CudaStream, Result, ds41, check_cuda, ffi, WINDOW_RING_CAP, EXP_STRIDE, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF};
 
+/// Opt-in A/B knob (`DS_DECODE_FFN_AR_F32=1`, default `false`) that routes decode routed-MoE
+/// `AllReduce` through exact FP32 (`ds_p2p_allreduce_f32_moe_partials` / `ds_p2p_allreduce_f32`)
+/// instead of rounding per-rank FFN sums to BF16 before P2P reduction (M2).
+#[inline]
+fn decode_ffn_ar_f32() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("DS_DECODE_FFN_AR_F32")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes"))
+    })
+}
+
 impl Gb300ModelRunner {
     /// Record the pre-MoE portion of layer `lid` (static pointers -> 100% CUDA Graph capturable!).
     /// When `real_kv == true`, executes exact DeepSeek-V4.1 Engram (L1/L14), dual `RoPE` (10k SW / 160k `YaRN`),
@@ -1261,7 +1274,56 @@ impl Gb300ModelRunner {
         )?;
         self.ev_join_ffn.wait_on(stream)?;
         if self.tp.world_size > 1 {
-            if use_direct_partials {
+            if decode_ffn_ar_f32() {
+                if use_direct_partials {
+                    check_cuda(
+                        // SAFETY: reduces EP-owned `moe_w2_partial_f32` across ranks in exact FP32
+                        // into `scratch.sub_out_f32` (zero memsets, zero atomicAdd).
+                        unsafe {
+                            ffi::ds_p2p_allreduce_f32_moe_partials(
+                                count_i32(self.tp.rank),
+                                self.scratch.moe_w2_partial_f32.as_ptr(),
+                                self.scratch.moe_indices.as_ptr(),
+                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b),
+                                d,
+                                count_i32(ds41::NUM_EXPERTS_PER_TOK),
+                                s,
+                            )
+                        },
+                        "tp_allreduce_ffn_moe_partials_f32",
+                    )?;
+                } else {
+                    check_cuda(
+                        // SAFETY: reduces local EP routed MoE `sub_out_f32` across ranks in exact FP32.
+                        unsafe {
+                            ffi::ds_p2p_allreduce_f32(
+                                count_i32(self.tp.rank),
+                                self.scratch.sub_out_f32.as_ptr(),
+                                self.scratch.sub_out_f32.as_ptr().cast_mut(),
+                                count_i32(b * ds41::HIDDEN_SIZE),
+                                s,
+                            )
+                        },
+                        "tp_allreduce_ffn_moe_f32",
+                    )?;
+                }
+                check_cuda(
+                    // SAFETY: reduces TP-sharded `shared_w2` (`sub_out`) across ranks;
+                    // `record_layer_post_moe_opts` adds `sub_out + sub_out_f32` in FP32.
+                    unsafe {
+                        ffi::ds_p2p_allreduce_bf16(
+                            count_i32(self.tp.rank),
+                            self.scratch.sub_out.as_ptr(),
+                            std::ptr::null(),
+                            self.scratch.sub_out.as_ptr().cast_mut(),
+                            count_i32(b * ds41::HIDDEN_SIZE),
+                            s,
+                        )
+                    },
+                    "tp_allreduce_shared_ffn_bf16",
+                )?;
+            } else if use_direct_partials {
                 check_cuda(
                     // SAFETY: fuses zero-atomic EP-owned `moe_w2_partial_f32` + local `shared_w2`
                     // directly into the Ring-Bijection P2P AllReduce (0 memsets, 0 atomicAdd!).
@@ -1348,7 +1410,10 @@ impl Gb300ModelRunner {
 
         let is_last = lid + 1 == self.layers.len();
         let fuse_next_attn = !(is_last || (real_kv && self.layers[lid + 1].engram.is_some()));
-        let (f32_ptr, add_mode, topk_p) = if self.tp.world_size > 1 {
+        let tp_ffn_ar_f32 = self.tp.world_size > 1 && decode_ffn_ar_f32();
+        let (f32_ptr, add_mode, topk_p) = if tp_ffn_ar_f32 {
+            (self.scratch.sub_out_f32.as_ptr().cast_mut(), 1, 0)
+        } else if self.tp.world_size > 1 {
             (std::ptr::null_mut(), 0, 0)
         } else if b <= 16 {
             (
@@ -1398,7 +1463,7 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    if self.tp.world_size > 1 {
+                    if self.tp.world_size > 1 && !tp_ffn_ar_f32 {
                         ffi::ds_hc_post_bf16(
                             self.scratch.sub_out.as_ptr(),
                             h_b,
@@ -1410,7 +1475,7 @@ impl Gb300ModelRunner {
                             hc,
                             s,
                         )
-                    } else if b <= 16 {
+                    } else if self.tp.world_size == 1 && b <= 16 {
                         ffi::ds_hc_post_add_moe_partials_batch_bf16(
                             self.scratch.sub_out.as_ptr(),
                             self.scratch.moe_w2_partial_f32.as_ptr(),

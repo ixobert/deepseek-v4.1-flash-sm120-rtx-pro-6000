@@ -4615,4 +4615,731 @@ mod tests {
             );
         }
     }
+
+    fn cpu_compressor_pair_norm_ref(
+        k0: &[f32],
+        s0: &[f32],
+        k1: &[f32],
+        s1: &[f32],
+        norm_w: &[u16],
+        eps: f32,
+    ) -> Vec<u16> {
+        let dim = k0.len();
+        let mut pooled = vec![0.0f32; dim];
+        let mut sum_sq = 0.0f32;
+        for d in 0..dim {
+            let mx = s0[d].max(s1[d]);
+            let e0 = (s0[d] - mx).exp();
+            let e1 = (s1[d] - mx).exp();
+            let p = e0.mul_add(k0[d], e1 * k1[d]) / (e0 + e1);
+            let q = bf16::from_f32(p).to_f32();
+            pooled[d] = q;
+            sum_sq = q.mul_add(q, sum_sq);
+        }
+        let inv_rms = (sum_sq / sh(dim) + eps).sqrt().recip();
+        (0..dim)
+            .map(|d| {
+                let wf = bf16::from_bits(norm_w[d]).to_f32();
+                bf16::from_f32(pooled[d] * inv_rms * wf).to_bits()
+            })
+            .collect()
+    }
+
+    fn fill_compressor_token_exact(
+        seq_slot: usize,
+        pos: usize,
+        head_dim: usize,
+        kv_dst: &mut [f32],
+        sc_dst: &mut [f32],
+    ) {
+        let pair_id = pos >> 1;
+        let is_odd = (pos & 1) == 1;
+        for d in 0..head_dim {
+            let sign = if ((seq_slot * 7 + pair_id * 13 + d * 3) & 1) == 0 {
+                1.0f32
+            } else {
+                -1.0f32
+            };
+            // Exercise all 3 softmax regimes (equal, even-dominant, odd-dominant) while
+            // keeping every pooled element at exact +/-2.0 (mean_sq == 4.0, inv_rms == 0.5)
+            // so CPU FP32 vs GPU --use_fast_math is provably 0-ULP bit-exact.
+            match (seq_slot + pair_id + d) % 3 {
+                0 => {
+                    kv_dst[d] = if is_odd { sign * 1.0 } else { sign * 3.0 };
+                    sc_dst[d] = 0.0;
+                }
+                1 => {
+                    kv_dst[d] = if is_odd { -sign * 6.0 } else { sign * 2.0 };
+                    sc_dst[d] = if is_odd { -16.0 } else { 0.0 };
+                }
+                _ => {
+                    kv_dst[d] = if is_odd { sign * 2.0 } else { -sign * 6.0 };
+                    sc_dst[d] = if is_odd { 0.0 } else { -16.0 };
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies single-seq odd-offset lengths {64,128,1024} plus packed multi-seq race freedom and dangling-even persistence in one setup"
+    )]
+    fn test_compressor_pool_norm_odd_offset_race_free() {
+        const HEAD_DIM: usize = 512;
+        const COMP_RING: usize = 32;
+        const MAX_SLOTS: usize = 4;
+        const EPS: f32 = 1e-20;
+        const REPS: usize = 8;
+
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+
+        let w_vals = [0.5f32, 0.75, 1.0, 1.25, 1.5, 1.75];
+        let norm_w: Vec<u16> = (0..HEAD_DIM)
+            .map(|d| bf16::from_f32(w_vals[d % w_vals.len()]).to_bits())
+            .collect();
+        let d_norm_w = DeviceBuf::from_slice(&norm_w, &stream).expect("norm_w");
+
+        let mut d_kv_state = DeviceBuf::<f32>::alloc(MAX_SLOTS * COMP_RING * HEAD_DIM).expect("kv_state");
+        let mut d_sc_state = DeviceBuf::<f32>::alloc(MAX_SLOTS * COMP_RING * HEAD_DIM).expect("sc_state");
+
+        // 1. Single-sequence odd-offset batches where CTA tok=0 (odd) and CTA tok=L-1 (dangling even)
+        //    alias the exact same pair_ring = (pos >> 1) & 31 slot.
+        for &(start_pos, len) in &[
+            (1usize, 64usize),
+            (65, 64),
+            (1, 128),
+            (65, 1024),
+            (1, 2048),
+            (65, 4096),
+        ] {
+            let slot = 0usize;
+            let mut seed_kv = vec![0.0f32; HEAD_DIM];
+            let mut seed_sc = vec![0.0f32; HEAD_DIM];
+            fill_compressor_token_exact(slot, start_pos - 1, HEAD_DIM, &mut seed_kv, &mut seed_sc);
+
+            let mut batch_kv = vec![0.0f32; len * HEAD_DIM];
+            let mut batch_sc = vec![0.0f32; len * HEAD_DIM];
+            let mut pos_ids = Vec::with_capacity(len);
+            let seq_slots = vec![d32(slot); len];
+            for t in 0..len {
+                let pos = start_pos + t;
+                pos_ids.push(d32(pos));
+                fill_compressor_token_exact(
+                    slot,
+                    pos,
+                    HEAD_DIM,
+                    &mut batch_kv[t * HEAD_DIM..(t + 1) * HEAD_DIM],
+                    &mut batch_sc[t * HEAD_DIM..(t + 1) * HEAD_DIM],
+                );
+            }
+
+            let mut expected_odd = vec![0u16; len * HEAD_DIM];
+            for t in 0..len {
+                let pos = start_pos + t;
+                if (pos & 1) == 1 {
+                    let (k0, s0) = if t == 0 {
+                        (&seed_kv[..], &seed_sc[..])
+                    } else {
+                        (
+                            &batch_kv[(t - 1) * HEAD_DIM..t * HEAD_DIM],
+                            &batch_sc[(t - 1) * HEAD_DIM..t * HEAD_DIM],
+                        )
+                    };
+                    let ref_row = cpu_compressor_pair_norm_ref(
+                        k0,
+                        s0,
+                        &batch_kv[t * HEAD_DIM..(t + 1) * HEAD_DIM],
+                        &batch_sc[t * HEAD_DIM..(t + 1) * HEAD_DIM],
+                        &norm_w,
+                        EPS,
+                    );
+                    expected_odd[t * HEAD_DIM..(t + 1) * HEAD_DIM].copy_from_slice(&ref_row);
+                }
+            }
+
+            let d_seed_kv = DeviceBuf::from_slice(&seed_kv, &stream).expect("seed_kv");
+            let d_seed_sc = DeviceBuf::from_slice(&seed_sc, &stream).expect("seed_sc");
+            let d_seed_pos = DeviceBuf::from_slice(&[d32(start_pos - 1)], &stream).expect("seed_pos");
+            let d_seed_slot = DeviceBuf::from_slice(&[d32(slot)], &stream).expect("seed_slot");
+            let mut d_seed_out = DeviceBuf::<u16>::alloc(HEAD_DIM).expect("seed_out");
+
+            let d_batch_kv = DeviceBuf::from_slice(&batch_kv, &stream).expect("batch_kv");
+            let d_batch_sc = DeviceBuf::from_slice(&batch_sc, &stream).expect("batch_sc");
+            let d_pos = DeviceBuf::from_slice(&pos_ids, &stream).expect("pos_ids");
+            let d_slots = DeviceBuf::from_slice(&seq_slots, &stream).expect("seq_slots");
+            let mut d_out = DeviceBuf::<u16>::alloc(len * HEAD_DIM).expect("out_latent");
+
+            let mut first_run = vec![0u16; len * HEAD_DIM];
+            let mut cur_run = vec![0u16; len * HEAD_DIM];
+
+            for rep in 0..REPS {
+                d_kv_state.zero_async(&stream).expect("zero kv_state");
+                d_sc_state.zero_async(&stream).expect("zero sc_state");
+                d_out.zero_async(&stream).expect("zero out");
+
+                check_cuda(
+                    // SAFETY: all device buffers are owned by this test and live past stream sync.
+                    unsafe {
+                        ffi::ds_compressor_pool_norm_bf16(
+                            d_seed_kv.as_ptr(),
+                            d_seed_sc.as_ptr(),
+                            d_norm_w.as_ptr(),
+                            d_kv_state.as_mut_ptr(),
+                            d_sc_state.as_mut_ptr(),
+                            d_seed_pos.as_ptr(),
+                            d_seed_slot.as_ptr(),
+                            d_seed_out.as_mut_ptr(),
+                            1,
+                            d32(HEAD_DIM),
+                            2,
+                            EPS,
+                            stream.raw(),
+                        )
+                    },
+                    "compressor_seed_even",
+                )
+                .expect("seed even launch");
+
+                check_cuda(
+                    // SAFETY: all device buffers are owned by this test and live past stream sync.
+                    unsafe {
+                        ffi::ds_compressor_pool_norm_bf16(
+                            d_batch_kv.as_ptr(),
+                            d_batch_sc.as_ptr(),
+                            d_norm_w.as_ptr(),
+                            d_kv_state.as_mut_ptr(),
+                            d_sc_state.as_mut_ptr(),
+                            d_pos.as_ptr(),
+                            d_slots.as_ptr(),
+                            d_out.as_mut_ptr(),
+                            d32(len),
+                            d32(HEAD_DIM),
+                            2,
+                            EPS,
+                            stream.raw(),
+                        )
+                    },
+                    "compressor_odd_batch",
+                )
+                .expect("odd batch launch");
+
+                d_out.copy_to_host(&mut cur_run, &stream).expect("d2h out");
+                stream.sync().expect("sync compressor");
+
+                if rep == 0 {
+                    first_run.copy_from_slice(&cur_run);
+                } else {
+                    assert_eq!(
+                        cur_run, first_run,
+                        "compressor output diverged across repeated run {rep} (start_pos={start_pos}, len={len})"
+                    );
+                }
+                for t in 0..len {
+                    if ((start_pos + t) & 1) == 1 {
+                        assert_eq!(
+                            &cur_run[t * HEAD_DIM..(t + 1) * HEAD_DIM],
+                            &expected_odd[t * HEAD_DIM..(t + 1) * HEAD_DIM],
+                            "compressor 0-ULP mismatch at start_pos={start_pos} len={len} tok={t} rep={rep}"
+                        );
+                    }
+                }
+            }
+
+            // Verify trailing dangling even token (tok = len - 1) was persisted bit-exact
+            // and is consumed cleanly by a follow-up 1-token odd decode step.
+            let next_pos = start_pos + len;
+            let mut next_kv = vec![0.0f32; HEAD_DIM];
+            let mut next_sc = vec![0.0f32; HEAD_DIM];
+            fill_compressor_token_exact(slot, next_pos, HEAD_DIM, &mut next_kv, &mut next_sc);
+            let exp_next = cpu_compressor_pair_norm_ref(
+                &batch_kv[(len - 1) * HEAD_DIM..len * HEAD_DIM],
+                &batch_sc[(len - 1) * HEAD_DIM..len * HEAD_DIM],
+                &next_kv,
+                &next_sc,
+                &norm_w,
+                EPS,
+            );
+            let d_next_kv = DeviceBuf::from_slice(&next_kv, &stream).expect("next_kv");
+            let d_next_sc = DeviceBuf::from_slice(&next_sc, &stream).expect("next_sc");
+            let d_next_pos = DeviceBuf::from_slice(&[d32(next_pos)], &stream).expect("next_pos");
+            let mut d_next_out = DeviceBuf::<u16>::alloc(HEAD_DIM).expect("next_out");
+            check_cuda(
+                // SAFETY: all device buffers are owned by this test and live past stream sync.
+                unsafe {
+                    ffi::ds_compressor_pool_norm_bf16(
+                        d_next_kv.as_ptr(),
+                        d_next_sc.as_ptr(),
+                        d_norm_w.as_ptr(),
+                        d_kv_state.as_mut_ptr(),
+                        d_sc_state.as_mut_ptr(),
+                        d_next_pos.as_ptr(),
+                        d_seed_slot.as_ptr(),
+                        d_next_out.as_mut_ptr(),
+                        1,
+                        d32(HEAD_DIM),
+                        2,
+                        EPS,
+                        stream.raw(),
+                    )
+                },
+                "compressor_followup_odd",
+            )
+            .expect("followup odd launch");
+            let mut got_next = vec![0u16; HEAD_DIM];
+            d_next_out.copy_to_host(&mut got_next, &stream).expect("d2h next");
+            stream.sync().expect("sync followup");
+            assert_eq!(
+                got_next, exp_next,
+                "persisted dangling-even state mismatch on follow-up odd token (start_pos={start_pos}, len={len})"
+            );
+        }
+
+        // 2. Packed multi-sequence batch with mixed odd/even 64-token segments across 4 slots.
+        let segs: [(usize, usize, usize); 4] = [(0, 1, 64), (1, 2, 64), (2, 65, 64), (3, 3, 64)];
+        let total_toks: usize = segs.iter().map(|s| s.2).sum();
+        let mut p_kv = vec![0.0f32; total_toks * HEAD_DIM];
+        let mut p_sc = vec![0.0f32; total_toks * HEAD_DIM];
+        let mut p_pos = Vec::with_capacity(total_toks);
+        let mut p_slots = Vec::with_capacity(total_toks);
+        let mut p_exp = vec![0u16; total_toks * HEAD_DIM];
+        let mut seed_kvs = vec![vec![0.0f32; HEAD_DIM]; MAX_SLOTS];
+        let mut seed_scs = vec![vec![0.0f32; HEAD_DIM]; MAX_SLOTS];
+
+        let mut cursor = 0usize;
+        for &(slot, start_pos, seg_len) in &segs {
+            if (start_pos & 1) == 1 {
+                fill_compressor_token_exact(
+                    slot,
+                    start_pos - 1,
+                    HEAD_DIM,
+                    &mut seed_kvs[slot],
+                    &mut seed_scs[slot],
+                );
+            }
+            for t in 0..seg_len {
+                let pos = start_pos + t;
+                let g = cursor + t;
+                p_pos.push(d32(pos));
+                p_slots.push(d32(slot));
+                fill_compressor_token_exact(
+                    slot,
+                    pos,
+                    HEAD_DIM,
+                    &mut p_kv[g * HEAD_DIM..(g + 1) * HEAD_DIM],
+                    &mut p_sc[g * HEAD_DIM..(g + 1) * HEAD_DIM],
+                );
+            }
+            for t in 0..seg_len {
+                let pos = start_pos + t;
+                let g = cursor + t;
+                if (pos & 1) == 1 {
+                    let (k0, s0) = if t == 0 {
+                        (&seed_kvs[slot][..], &seed_scs[slot][..])
+                    } else {
+                        (
+                            &p_kv[(g - 1) * HEAD_DIM..g * HEAD_DIM],
+                            &p_sc[(g - 1) * HEAD_DIM..g * HEAD_DIM],
+                        )
+                    };
+                    let ref_row = cpu_compressor_pair_norm_ref(
+                        k0,
+                        s0,
+                        &p_kv[g * HEAD_DIM..(g + 1) * HEAD_DIM],
+                        &p_sc[g * HEAD_DIM..(g + 1) * HEAD_DIM],
+                        &norm_w,
+                        EPS,
+                    );
+                    p_exp[g * HEAD_DIM..(g + 1) * HEAD_DIM].copy_from_slice(&ref_row);
+                }
+            }
+            cursor += seg_len;
+        }
+
+        let d_p_kv = DeviceBuf::from_slice(&p_kv, &stream).expect("p_kv");
+        let d_p_sc = DeviceBuf::from_slice(&p_sc, &stream).expect("p_sc");
+        let d_p_pos = DeviceBuf::from_slice(&p_pos, &stream).expect("p_pos");
+        let d_p_slots = DeviceBuf::from_slice(&p_slots, &stream).expect("p_slots");
+        let mut d_p_out = DeviceBuf::<u16>::alloc(total_toks * HEAD_DIM).expect("p_out");
+        let mut got_packed = vec![0u16; total_toks * HEAD_DIM];
+        let mut first_packed = vec![0u16; total_toks * HEAD_DIM];
+        let mut d_tmp_out = DeviceBuf::<u16>::alloc(HEAD_DIM).expect("tmp_out");
+
+        for rep in 0..REPS {
+            d_kv_state.zero_async(&stream).expect("zero kv_state");
+            d_sc_state.zero_async(&stream).expect("zero sc_state");
+            d_p_out.zero_async(&stream).expect("zero p_out");
+            for &(slot, start_pos, _) in &segs {
+                if (start_pos & 1) == 1 {
+                    let d_skv = DeviceBuf::from_slice(&seed_kvs[slot], &stream).expect("skv");
+                    let d_ssc = DeviceBuf::from_slice(&seed_scs[slot], &stream).expect("ssc");
+                    let d_sp = DeviceBuf::from_slice(&[d32(start_pos - 1)], &stream).expect("sp");
+                    let d_ss = DeviceBuf::from_slice(&[d32(slot)], &stream).expect("ss");
+                    check_cuda(
+                        // SAFETY: buffers live until stream sync below.
+                        unsafe {
+                            ffi::ds_compressor_pool_norm_bf16(
+                                d_skv.as_ptr(),
+                                d_ssc.as_ptr(),
+                                d_norm_w.as_ptr(),
+                                d_kv_state.as_mut_ptr(),
+                                d_sc_state.as_mut_ptr(),
+                                d_sp.as_ptr(),
+                                d_ss.as_ptr(),
+                                d_tmp_out.as_mut_ptr(),
+                                1,
+                                d32(HEAD_DIM),
+                                2,
+                                EPS,
+                                stream.raw(),
+                            )
+                        },
+                        "packed_seed_even",
+                    )
+                    .expect("packed seed launch");
+                    stream.sync().expect("sync packed seed");
+                }
+            }
+            check_cuda(
+                // SAFETY: all packed batch device buffers stay live until stream sync below.
+                unsafe {
+                    ffi::ds_compressor_pool_norm_bf16(
+                        d_p_kv.as_ptr(),
+                        d_p_sc.as_ptr(),
+                        d_norm_w.as_ptr(),
+                        d_kv_state.as_mut_ptr(),
+                        d_sc_state.as_mut_ptr(),
+                        d_p_pos.as_ptr(),
+                        d_p_slots.as_ptr(),
+                        d_p_out.as_mut_ptr(),
+                        d32(total_toks),
+                        d32(HEAD_DIM),
+                        2,
+                        EPS,
+                        stream.raw(),
+                    )
+                },
+                "packed_compressor_pool_norm",
+            )
+            .expect("packed launch");
+            d_p_out.copy_to_host(&mut got_packed, &stream).expect("d2h packed");
+            stream.sync().expect("sync packed");
+            if rep == 0 {
+                first_packed.copy_from_slice(&got_packed);
+            } else {
+                assert_eq!(
+                    got_packed, first_packed,
+                    "packed multi-seq compressor output diverged on rep {rep}"
+                );
+            }
+            for (g, &pos_i32) in p_pos.iter().enumerate() {
+                if (pos_i32 & 1) == 1 {
+                    assert_eq!(
+                        &got_packed[g * HEAD_DIM..(g + 1) * HEAD_DIM],
+                        &p_exp[g * HEAD_DIM..(g + 1) * HEAD_DIM],
+                        "packed multi-seq 0-ULP mismatch at tok={g} pos={pos_i32} rep={rep}"
+                    );
+                }
+            }
+        }
+    }
+
+    fn f64_sqrt_softplus_ref(x: f64) -> f64 {
+        if x > 35.0 {
+            x.sqrt()
+        } else if x < -35.0 {
+            (0.5 * x).exp()
+        } else {
+            x.exp().ln_1p().sqrt()
+        }
+    }
+
+    #[test]
+    fn test_moe_gate_sqrt_softplus_sweep_stability() {
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+
+        // Direct raw sqrt_softplus(x) sweep over x in [-40.0, +40.0] (step 0.25 -> 321 points)
+        // via moe_gate_topk_kernel with topk=1, route_scale=1.0 (zero normalization!).
+        let n_experts = 32usize;
+        let mut xs: Vec<f32> = (0..=320).map(|i| 0.25f32.mul_add(sh(i), -40.0f32)).collect();
+        xs.extend_from_slice(&[-210.0f32, -3.0e38f32, f32::NEG_INFINITY]);
+        let m = xs.len();
+        let mut h_logits = vec![-100.0f32; m * n_experts];
+        for (row, &x) in xs.iter().enumerate() {
+            h_logits[row * n_experts] = x;
+        }
+        let mut h_bias = vec![0.0f32; n_experts];
+        h_bias[0] = 100.0;
+
+        let d_logits = DeviceBuf::from_slice(&h_logits, &stream).expect("logits");
+        let d_bias = DeviceBuf::from_slice(&h_bias, &stream).expect("bias");
+        let mut d_weights = DeviceBuf::<f32>::alloc(m).expect("weights");
+        let mut d_indices = DeviceBuf::<i32>::alloc(m).expect("indices");
+
+        check_cuda(
+            // SAFETY: all device buffers are owned by this test and live past stream sync.
+            unsafe {
+                ffi::ds_moe_gate_topk(
+                    d_logits.as_ptr(),
+                    d_bias.as_ptr(),
+                    d_weights.as_mut_ptr(),
+                    d_indices.as_mut_ptr(),
+                    d32(m),
+                    d32(n_experts),
+                    1,
+                    1.0,
+                    stream.raw(),
+                )
+            },
+            "moe_gate_topk_sweep",
+        )
+        .expect("moe_gate_topk sweep launch");
+
+        let mut got_w = vec![0.0f32; m];
+        let mut got_i = vec![0i32; m];
+        d_weights.copy_to_host(&mut got_w, &stream).expect("d2h weights");
+        d_indices.copy_to_host(&mut got_i, &stream).expect("d2h indices");
+        stream.sync().expect("sync sweep");
+
+        for (row, &x) in xs.iter().enumerate() {
+            assert_eq!(got_i[row], 0, "expert 0 must win top-1 at x={x}");
+            let got = got_w[row];
+            if x <= -210.0 {
+                assert!(
+                    got.is_finite() && got == 0.0,
+                    "sqrt_softplus({x}) must flush cleanly to 0.0 (never NaN/+Inf), got {got}"
+                );
+                continue;
+            }
+            let expected = f64_sqrt_softplus_ref(f64::from(x));
+            assert!(
+                got.is_finite() && got > 0.0,
+                "sqrt_softplus({x}) must stay finite and strictly positive, got {got}"
+            );
+            let rel_err = (f64::from(got) - expected).abs() / expected;
+            let tol = if (-30.0..=30.0).contains(&x) { 1e-6 } else { 3e-6 };
+            assert!(
+                rel_err < tol,
+                "sqrt_softplus({x}) rel_err={rel_err:.3e} >= {tol:.1e} (got={got}, ref={expected})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_moe_gate_384_6_negative_logit_weight() {
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+
+        // Specialized 384-expert top-6 path: negative-logit expert (x=-20.0) winning via
+        // positive bias must retain its exact non-zero normalized router weight.
+        let n384 = 384usize;
+        let topk = 6usize;
+        let mut l384 = vec![-50.0f32; n384];
+        let mut b384 = vec![0.0f32; n384];
+        l384[0] = -20.0;
+        b384[0] = 10.0;
+        for e in 1..topk {
+            l384[e] = -18.0;
+            b384[e] = 9.0;
+        }
+        let d_l384 = DeviceBuf::from_slice(&l384, &stream).expect("l384");
+        let d_b384 = DeviceBuf::from_slice(&b384, &stream).expect("b384");
+        let mut d_w384 = DeviceBuf::<f32>::alloc(topk).expect("w384");
+        let mut d_i384 = DeviceBuf::<i32>::alloc(topk).expect("i384");
+        check_cuda(
+            // SAFETY: all device buffers are owned by this test and live past stream sync.
+            unsafe {
+                ffi::ds_moe_gate_topk(
+                    d_l384.as_ptr(),
+                    d_b384.as_ptr(),
+                    d_w384.as_mut_ptr(),
+                    d_i384.as_mut_ptr(),
+                    1,
+                    d32(n384),
+                    d32(topk),
+                    1.0,
+                    stream.raw(),
+                )
+            },
+            "moe_gate_topk_384_6_neg",
+        )
+        .expect("moe_gate_topk 384x6 launch");
+        let mut got_w384 = vec![0.0f32; topk];
+        let mut got_i384 = vec![0i32; topk];
+        d_w384.copy_to_host(&mut got_w384, &stream).expect("d2h w384");
+        d_i384.copy_to_host(&mut got_i384, &stream).expect("d2h i384");
+        stream.sync().expect("sync 384x6");
+
+        let r0 = f64_sqrt_softplus_ref(-20.0);
+        let r1 = f64_sqrt_softplus_ref(-18.0);
+        let exp_w0 = r0 / 5.0_f64.mul_add(r1, r0);
+        assert_eq!(got_i384[0], 0, "expert 0 (x=-20, bias=+10) must rank first");
+        assert!(got_w384[0] > 0.0, "expert 0 weight must not flush to zero");
+        let rel0 = (f64::from(got_w384[0]) - exp_w0).abs() / exp_w0;
+        assert!(
+            rel0 < 1e-5,
+            "384x6 normalized weight at x=-20 drifted: got={}, ref={exp_w0}, rel_err={rel0:.3e}",
+            got_w384[0]
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests multi-block (V=129280) and single-block (V=1024) top-p tail and sub-bin-255 boundary exactness together"
+    )]
+    fn test_sample_top_p_tail_and_subbin255_exact() {
+        let dev = Gb300Device::init().expect("GB300 init");
+        let stream = dev.create_stream().expect("stream");
+
+        // 1. Multi-block fast path (vocab = 129,280 >= 4096):
+        //    row 0: high top_p=0.9995 with 100,000 tail tokens at d=16.5 (coarse bin 175,
+        //           mass ~0.678% > 0.05%) verified against row 2 (top_p=1.0)
+        //    row 1: top_p=0.78 hitting sub-bin 255 of coarse bin bstar=10 (d_hi = 11*24/255):
+        //           tok 1 at d_hi - 1e-4 (inside sub-bin 255), tok 2 at d_hi + 1.8e-4 (inside
+        //           coarse bin 11 and inside the old HIST_BINS-1 overshoot window -> must have 0 hits!)
+        //    row 2: top_p=1.0 reference on the same row-0 logits
+        let vocab = 129_280usize;
+        let tail_cnt = 100_000usize;
+        let d_hi: f32 = 11.0 * (24.0 / 255.0);
+        let d1: f32 = d_hi - 1e-4;
+        let d2: f32 = d_hi + 1.8e-4;
+
+        let mut h_logits = vec![-100.0f32; 3 * vocab];
+        h_logits[0] = 0.0;
+        h_logits[1..=tail_cnt].fill(-16.5);
+        h_logits[vocab] = 0.0;
+        h_logits[vocab + 1] = -d1;
+        h_logits[vocab + 2] = -d2;
+        h_logits[2 * vocab] = 0.0;
+        h_logits[2 * vocab + 1..=2 * vocab + tail_cnt].fill(-16.5);
+
+        let d_logits = DeviceBuf::from_slice(&h_logits, &stream).expect("logits");
+        let mut d_temps = UvaPinnedBuf::<f32>::alloc(3).expect("temps");
+        let mut d_top_ps = UvaPinnedBuf::<f32>::alloc(3).expect("top_ps");
+        let mut d_u = UvaPinnedBuf::<f32>::alloc(3).expect("rng_u");
+        let mut d_out = UvaPinnedBuf::<u32>::alloc(3).expect("out");
+        d_temps.as_mut_slice().copy_from_slice(&[1.0, 1.0, 1.0]);
+        d_top_ps.as_mut_slice().copy_from_slice(&[0.9995, 0.78, 1.0]);
+
+        let n_draws = 2048usize;
+        let mut r0_tail = 0usize;
+        let mut r2_tail = 0usize;
+        let mut r1_c0 = 0usize;
+        let mut r1_c1 = 0usize;
+
+        for step in 0..n_draws {
+            let u = (sh(step) + 0.5) / sh(n_draws);
+            d_u.as_mut_slice().copy_from_slice(&[u, u, u]);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                // SAFETY: all buffers live until stream sync below.
+                unsafe {
+                    ffi::ds_sample_top_p_f32(
+                        d_logits.as_ptr(),
+                        d_temps.as_ptr(),
+                        d_top_ps.as_ptr(),
+                        d_u.as_ptr(),
+                        d_out.as_mut_ptr(),
+                        3,
+                        d32(vocab),
+                        stream.raw(),
+                    )
+                },
+                "sample_top_p_m4_mb",
+            )
+            .expect("multi-block sample launch");
+            stream.sync().expect("sync mb sample");
+            let got = d_out.as_slice();
+
+            let t0 = z32(got[0]);
+            assert!(t0 <= tail_cnt, "row 0 sampled outside support [0..={tail_cnt}]: {t0}");
+            if t0 > 0 {
+                r0_tail += 1;
+            }
+            let t2 = z32(got[2]);
+            assert!(t2 <= tail_cnt, "row 2 sampled outside support [0..={tail_cnt}]: {t2}");
+            if t2 > 0 {
+                r2_tail += 1;
+            }
+            match got[1] {
+                0 => r1_c0 += 1,
+                1 => r1_c1 += 1,
+                other => panic!(
+                    "row 1 sub-bin 255 overshot into coarse bin bstar+1 (sampled token {other}, expected only {{0, 1}})"
+                ),
+            }
+        }
+
+        let exp_tail_mass = f64_of(tail_cnt) * (-16.5f64).exp();
+        let exp_tail_p = exp_tail_mass / (1.0 + exp_tail_mass);
+        let emp_r0_tail = f64_of(r0_tail) / f64_of(n_draws);
+        assert!(
+            r0_tail > 0 && (emp_r0_tail - exp_tail_p).abs() < 0.003,
+            "row 0 top_p=0.9995 tail freq {emp_r0_tail:.5} (hits={r0_tail}) deviated from expected {exp_tail_p:.5}"
+        );
+        assert_eq!(
+            r0_tail, r2_tail,
+            "row 0 (top_p=0.9995 with full tail needed) and row 2 (top_p=1.0) must match stratified tail draws"
+        );
+        let exp_p0 = 1.0 / (1.0 + (-f64::from(d1)).exp());
+        let emp_p0 = f64_of(r1_c0) / f64_of(n_draws);
+        assert!(
+            (emp_p0 - exp_p0).abs() < 0.01,
+            "row 1 sub-bin 255 empirical p(0)={emp_p0:.4} (c0={r1_c0}, c1={r1_c1}) deviated from {exp_p0:.4}"
+        );
+
+        // 2. Single-block fallback (vocab = 1024 < 4096): verify identical sub-bin 255 exactness.
+        let small_v = 1024usize;
+        let mut h_small = vec![-100.0f32; small_v];
+        h_small[0] = 0.0;
+        h_small[1] = -d1;
+        h_small[2] = -d2;
+        let d_small = DeviceBuf::from_slice(&h_small, &stream).expect("small_logits");
+        let mut d_st = UvaPinnedBuf::<f32>::alloc(1).expect("st");
+        let mut d_sp = UvaPinnedBuf::<f32>::alloc(1).expect("sp");
+        let mut d_su = UvaPinnedBuf::<f32>::alloc(1).expect("su");
+        let mut d_so = UvaPinnedBuf::<u32>::alloc(1).expect("so");
+        d_st.as_mut_slice()[0] = 1.0;
+        d_sp.as_mut_slice()[0] = 0.78;
+
+        let small_draws = 512usize;
+        let mut s_c0 = 0usize;
+        for step in 0..small_draws {
+            d_su.as_mut_slice()[0] = (sh(step) + 0.5) / sh(small_draws);
+            std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+            check_cuda(
+                // SAFETY: all buffers live until stream sync below.
+                unsafe {
+                    ffi::ds_sample_top_p_f32(
+                        d_small.as_ptr(),
+                        d_st.as_ptr(),
+                        d_sp.as_ptr(),
+                        d_su.as_ptr(),
+                        d_so.as_mut_ptr(),
+                        1,
+                        d32(small_v),
+                        stream.raw(),
+                    )
+                },
+                "sample_top_p_m4_small",
+            )
+            .expect("small sample launch");
+            stream.sync().expect("sync small sample");
+            match d_so.as_slice()[0] {
+                0 => s_c0 += 1,
+                1 => {}
+                other => panic!(
+                    "single-block fallback sub-bin 255 overshot into bin bstar+1: got {other}"
+                ),
+            }
+        }
+        let emp_sp0 = f64_of(s_c0) / f64_of(small_draws);
+        assert!(
+            (emp_sp0 - exp_p0).abs() < 0.015,
+            "single-block sub-bin 255 empirical p(0)={emp_sp0:.4} deviated from {exp_p0:.4}"
+        );
+    }
 }

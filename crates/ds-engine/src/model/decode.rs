@@ -447,6 +447,7 @@ impl Gb300ModelRunner {
             top_ps,
             rng_states,
             use_allgather,
+            None,
         )
     }
 
@@ -477,8 +478,17 @@ impl Gb300ModelRunner {
             &one_top_ps,
             &mut dummy_rng,
             true,
+            None,
         )?;
         Ok(())
+    }
+
+    /// Compute the next non-zero Engram synchronization epoch without committing `self.engram_epoch`
+    /// until all fallible pre-dispatch checks succeed (C3).
+    #[inline]
+    const fn next_engram_epoch(&self) -> u32 {
+        let next = self.engram_epoch.wrapping_add(1);
+        if next == 0 { 1 } else { next }
     }
 
     #[expect(
@@ -499,6 +509,7 @@ impl Gb300ModelRunner {
         top_ps: &[f32],
         rng_states: &mut [u64],
         allgather_logits: bool,
+        explicit_epoch: Option<u32>,
     ) -> Result<Vec<u32>> {
         ensure!(
             rng_states.len() == token_ids.len(),
@@ -527,19 +538,13 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeBatched, b);
         flight.set_subop(FlightSubop::GpuExec);
 
-        // 1. Write ATS-coherent UVA inputs & epoch BEFORE graph launch/capture!
-        self.engram_epoch = self.engram_epoch.wrapping_add(1);
-        if self.engram_epoch == 0 {
-            self.engram_epoch = 1;
-        }
-        let epoch = self.engram_epoch;
+        // 1. Compute candidate non-zero epoch (or adopt Rank 0's explicit epoch on followers),
+        //    staging UVA inputs without advancing `self.engram_epoch` until pre-dispatch checks
+        //    pass (C3).
+        let epoch = explicit_epoch.unwrap_or_else(|| self.next_engram_epoch());
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
-        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
-        unsafe {
-            uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
-        }
 
         // 2. Lazily capture whole-step real-KV CUDA Graph per batch size, OR launch warm graph FIRST
         //    and overlap CPU/GPU Engram gathers (L1, L14) completely behind GPU L0..L13!
@@ -556,6 +561,10 @@ impl Gb300ModelRunner {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+            unsafe {
+                uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
+            }
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealStep {
                     token_ids: token_ids.to_vec(),
@@ -566,8 +575,10 @@ impl Gb300ModelRunner {
                     top_ps: top_ps.to_vec(),
                     rng_states: rng_states.to_vec(),
                     allgather_logits: use_ag_graph,
+                    engram_epoch: epoch,
                 })?;
             }
+            self.engram_epoch = epoch;
             let launch_res = if use_ag_graph {
                 self.real_allgather_graphs[&b].launch(&self.stream)
             } else {
@@ -663,6 +674,14 @@ impl Gb300ModelRunner {
                 }
             }
         } else {
+            // Commit `epoch` before `populate_decode_engram_layer` can publish `epoch` into
+            // followers' `d_engram_ready`, ensuring a failed cold populate never reuses `epoch`
+            // on the next step while explicit `engram_epoch` keeps followers synchronized (C3).
+            self.engram_epoch = epoch;
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+            unsafe {
+                uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
+            }
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
                 self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, false)?;
@@ -692,6 +711,7 @@ impl Gb300ModelRunner {
                     top_ps: top_ps.to_vec(),
                     rng_states: rng_states.to_vec(),
                     allgather_logits: use_ag_graph,
+                    engram_epoch: epoch,
                 })?;
             }
             let head_mode: u8 = if use_ag_graph { 2 } else { 0 };
@@ -865,9 +885,6 @@ impl Gb300ModelRunner {
     #[expect(
         clippy::too_many_arguments,
         reason = "the B=6 verifi step needs the row shape, positions, KV table and stream in one call site"
-    )]    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
     pub(super) fn forward_real_verify_prob_b6(
         &mut self,
@@ -878,6 +895,37 @@ impl Gb300ModelRunner {
         temperature: f32,
         top_p: f32,
         rng_state: &mut u64,
+    ) -> Result<(usize, [u32; 6])> {
+        self.forward_real_verify_prob_b6_impl(
+            token_ids,
+            pos_ids,
+            seq_slots,
+            engram_histories,
+            temperature,
+            top_p,
+            rng_state,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the B=6 verifi step needs the row shape, positions, KV table, epoch and stream in one call site"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    pub(super) fn forward_real_verify_prob_b6_impl(
+        &mut self,
+        token_ids: &[u32; 6],
+        pos_ids: &[i32; 6],
+        seq_slots: &[i32; 6],
+        engram_histories: &[[i64; 3]; 6],
+        temperature: f32,
+        top_p: f32,
+        rng_state: &mut u64,
+        explicit_epoch: Option<u32>,
     ) -> Result<(usize, [u32; 6])> {
         let b = 6usize;
         let dummy_temps = [0.0f32; 6];
@@ -902,12 +950,18 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::DecodeDspark, b);
         flight.set_subop(FlightSubop::GpuExec);
 
-        // 1. Write ATS-coherent UVA inputs, epoch, AND rejection sampler params BEFORE graph launch!
-        self.engram_epoch = self.engram_epoch.wrapping_add(1);
-        if self.engram_epoch == 0 {
-            self.engram_epoch = 1;
+        // 1. Validate DSpark presence & compute candidate epoch before any fallible pre-dispatch
+        //    checks so an early error cannot desync `self.engram_epoch` vs TP followers (C3).
+        let has_graph = self
+            .dspark
+            .as_ref()
+            .context("dspark not loaded")?
+            .verify_prob_graph_b6
+            .is_some();
+        let epoch = explicit_epoch.unwrap_or_else(|| self.next_engram_epoch());
+        if has_graph && !self.pending_swaps.is_empty() {
+            self.commit_completed_hot_swaps()?;
         }
-        let epoch = self.engram_epoch;
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
@@ -928,14 +982,7 @@ impl Gb300ModelRunner {
             uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
         }
 
-        let has_graph = self
-            .dspark
-            .as_ref()
-            .is_some_and(|d| d.verify_prob_graph_b6.is_some());
         if has_graph {
-            if !self.pending_swaps.is_empty() {
-                self.commit_completed_hot_swaps()?;
-            }
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealVerifyProbB6 {
                     token_ids: *token_ids,
@@ -945,8 +992,10 @@ impl Gb300ModelRunner {
                     temperature,
                     top_p,
                     rng_state: rng_snapshot,
+                    engram_epoch: epoch,
                 })?;
             }
+            self.engram_epoch = epoch;
             if let Err(err) = self
                 .dspark
                 .as_ref()
@@ -1021,6 +1070,10 @@ impl Gb300ModelRunner {
             };
             sync_res.and(follow_res)?;
         } else {
+            // Burn `epoch` before `populate_decode_engram_layer` can publish into followers'
+            // `d_engram_ready`, preventing epoch reuse on failure while explicit `engram_epoch`
+            // keeps followers in lockstep (C3).
+            self.engram_epoch = epoch;
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
                 self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, false)?;
@@ -1049,6 +1102,7 @@ impl Gb300ModelRunner {
                     temperature,
                     top_p,
                     rng_state: rng_snapshot,
+                    engram_epoch: epoch,
                 })?;
             }
             let local_res = (|| -> Result<()> {
@@ -1104,16 +1158,27 @@ impl Gb300ModelRunner {
     /// # Errors
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
-    )]
     pub fn forward_real_prefill_step(
         &mut self,
         token_ids: &[u32],
         pos_ids: &[i32],
         seq_slots: &[i32],
         engram_histories: &[[i64; 3]],
+    ) -> Result<()> {
+        self.forward_real_prefill_step_impl(token_ids, pos_ids, seq_slots, engram_histories, None)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
+    )]
+    pub(super) fn forward_real_prefill_step_impl(
+        &mut self,
+        token_ids: &[u32],
+        pos_ids: &[i32],
+        seq_slots: &[i32],
+        engram_histories: &[[i64; 3]],
+        explicit_epoch: Option<u32>,
     ) -> Result<()> {
         let b = token_ids.len();
         let dummy_temps = [0.0f32; MAX_RUNNER_TOKENS];
@@ -1138,22 +1203,18 @@ impl Gb300ModelRunner {
         let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::PrefillSmall, b);
         flight.set_subop(FlightSubop::GpuExec);
 
-        self.engram_epoch = self.engram_epoch.wrapping_add(1);
-        if self.engram_epoch == 0 {
-            self.engram_epoch = 1;
-        }
-        let epoch = self.engram_epoch;
+        let epoch = explicit_epoch.unwrap_or_else(|| self.next_engram_epoch());
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
-        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
-        unsafe {
-            uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
-        }
 
         if self.real_prefill_graphs.contains_key(&b) {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
+            }
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+            unsafe {
+                uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
             }
             if let Some(ref followers) = self.tp_followers {
                 followers.send_all(|| tp4::TpCmd::ForwardRealPrefillStep {
@@ -1161,8 +1222,10 @@ impl Gb300ModelRunner {
                     pos_ids: pos_ids.to_vec(),
                     seq_slots: seq_slots.to_vec(),
                     engram_histories: engram_histories.to_vec(),
+                    engram_epoch: epoch,
                 })?;
             }
+            self.engram_epoch = epoch;
             if let Err(err) = self.real_prefill_graphs[&b].launch(&self.stream) {
                 if let Some(ref followers) = self.tp_followers {
                     followers.signal_engram_ready(0, epoch);
@@ -1227,6 +1290,11 @@ impl Gb300ModelRunner {
             };
             sync_res.and(follow_res)?;
         } else {
+            self.engram_epoch = epoch;
+            // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
+            unsafe {
+                uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
+            }
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
                 self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, false)?;
                 self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, false)?;
@@ -1252,6 +1320,7 @@ impl Gb300ModelRunner {
                     pos_ids: pos_ids.to_vec(),
                     seq_slots: seq_slots.to_vec(),
                     engram_histories: engram_histories.to_vec(),
+                    engram_epoch: epoch,
                 })?;
             }
             let local_res = (|| -> Result<()> {

@@ -31,6 +31,44 @@ impl PrefixHash {
         }
         Self(h)
     }
+
+    /// Chains `parent` with `block_tokens` spanning `[block_start .. block_start + block_tokens.len())`
+    /// and mixes any overlapping [`crate::vision::ImageSpanKey`]s so prompts with identical
+    /// placeholder token IDs (`IMAGE_TOKEN_ID`) but distinct image content never collide (M6).
+    ///
+    /// Callers must pass `image_keys` in canonical sorted order by `(start, end)` (guaranteed by
+    /// `vision::image_span_keys`). Performs zero extra work when `image_keys` is empty, returning
+    /// the exact same hash as [`Self::chain`].
+    #[inline]
+    pub fn chain_multimodal(
+        parent: u64,
+        block_start: usize,
+        block_tokens: &[u32],
+        image_keys: &[crate::vision::ImageSpanKey],
+    ) -> Self {
+        let mut h = Self::chain(parent, block_tokens).0;
+        if image_keys.is_empty() {
+            return Self(h);
+        }
+        let block_end = block_start.saturating_add(block_tokens.len());
+        for img in image_keys {
+            if img.end <= block_start || img.start >= block_end {
+                continue;
+            }
+            for v in [
+                0xD1B5_4A32_D192_ED03u64,
+                u64::try_from(img.start).unwrap_or(u64::MAX),
+                u64::try_from(img.end).unwrap_or(u64::MAX),
+                img.hash[0],
+                img.hash[1],
+            ] {
+                h ^= v;
+                h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 31;
+            }
+        }
+        Self(h)
+    }
 }
 
 #[derive(Debug)]
@@ -104,6 +142,17 @@ impl PagedKvAllocator {
     /// Match as many leading full `KV_BLOCK_TOKENS` blocks as possible in the prefix cache,
     /// pinning their refcounts and returning `(matched_block_ids, cached_token_count)`.
     pub fn match_prefix(&mut self, tokens: &[u32]) -> (Vec<usize>, usize) {
+        self.match_prefix_with_images(tokens, &[])
+    }
+
+    /// Match as many leading full `KV_BLOCK_TOKENS` blocks as possible in the prefix cache,
+    /// incorporating overlapping [`crate::vision::ImageSpanKey`]s so prompts with identical
+    /// image placeholder token counts but distinct image payloads never collide (M6).
+    pub fn match_prefix_with_images(
+        &mut self,
+        tokens: &[u32],
+        image_keys: &[crate::vision::ImageSpanKey],
+    ) -> (Vec<usize>, usize) {
         let mut matched = Vec::new();
         let mut parent_hash = 0u64;
         let full_blocks = tokens.len() / KV_BLOCK_TOKENS;
@@ -115,8 +164,9 @@ impl PagedKvAllocator {
         };
 
         for blk in 0..usable_blocks {
-            let chunk = &tokens[blk * KV_BLOCK_TOKENS..(blk + 1) * KV_BLOCK_TOKENS];
-            let h = PrefixHash::chain(parent_hash, chunk);
+            let block_start = blk * KV_BLOCK_TOKENS;
+            let chunk = &tokens[block_start..block_start + KV_BLOCK_TOKENS];
+            let h = PrefixHash::chain_multimodal(parent_hash, block_start, chunk, image_keys);
             parent_hash = h.0;
             if let Some(&block_id) = self.prefix_index.get(&h) {
                 self.aply(block_id, kv_block::Event::Match);
@@ -351,6 +401,106 @@ mod tests {
             }
             assert!(alloc.invariants_hold());
         }
+    }
+
+    #[test]
+    fn multimodal_match_prefix_separates_distinct_images_with_identical_placeholder_tokens() {
+        use crate::vision::ImageSpanKey;
+
+        let mut alloc = PagedKvAllocator::new(32);
+        // 4 full blocks + 1 trailing token:
+        // - Block 0 [0..16):  shared text prefix
+        // - Blocks 1..3 [16..48): 32 repeated IMAGE_TOKEN_ID placeholders
+        // - Block 3 [48..64): shared text suffix + 1 trailing token at 64
+        let mut prompt: Vec<u32> = (10..26).collect();
+        prompt.extend(std::iter::repeat_n(ds_config::ds41::IMAGE_TOKEN_ID, 32));
+        prompt.extend(100..117);
+        assert_eq!(prompt.len(), 65, "65 tokens gives 4 usable full blocks");
+
+        let img_a = [ImageSpanKey {
+            start: 16,
+            end: 48,
+            hash: [0x1111_2222_3333_4444, 0x5555_6666_7777_8888],
+        }];
+        let img_b = [ImageSpanKey {
+            start: 16,
+            end: 48,
+            hash: [0x9999_AAAA_BBBB_CCCC, 0xDDDD_EEEE_FFFF_0000],
+        }];
+
+        // Empty image_keys must match PrefixHash::chain identically.
+        assert_eq!(
+            PrefixHash::chain_multimodal(0, 0, &prompt[0..16], &[]),
+            PrefixHash::chain(0, &prompt[0..16]),
+            "empty image_keys must preserve exact text-only PrefixHash"
+        );
+
+        // Allocate all 4 full blocks for Prompt A (with img_a), then release to prefix cache.
+        let mut parent = 0u64;
+        let mut blocks_a = Vec::new();
+        for blk in 0..4 {
+            let start = blk * KV_BLOCK_TOKENS;
+            let h = PrefixHash::chain_multimodal(
+                parent,
+                start,
+                &prompt[start..start + KV_BLOCK_TOKENS],
+                &img_a,
+            );
+            parent = h.0;
+            blocks_a.push(alloc.alloc_block(Some(h)).unwrap());
+        }
+        alloc.release_blocks(&blocks_a);
+
+        // Prompt B has identical token IDs (same IMAGE_TOKEN_ID count) but a DIFFERENT image:
+        // must match ONLY block 0 (text before image), never blocks 1..4!
+        let (matched_b, cached_b) = alloc.match_prefix_with_images(&prompt, &img_b);
+        assert_eq!(
+            matched_b,
+            vec![blocks_a[0]],
+            "distinct image must not collide on image or post-image KV blocks"
+        );
+        assert_eq!(
+            cached_b, KV_BLOCK_TOKENS,
+            "only the pre-image text block should match for a different image"
+        );
+        alloc.release_blocks(&matched_b);
+
+        // Prompt C with the SAME image (img_a) must match all 4 cached blocks (64 tokens).
+        let (matched_c, cached_c) = alloc.match_prefix_with_images(&prompt, &img_a);
+        assert_eq!(
+            matched_c, blocks_a,
+            "identical multimodal prompt must hit all cached KV blocks"
+        );
+        assert_eq!(
+            cached_c,
+            4 * KV_BLOCK_TOKENS,
+            "identical multimodal prompt must report all 64 cached tokens"
+        );
+        alloc.release_blocks(&matched_c);
+
+        // Unaligned image spanning [10..42) partially overlaps block 0 [0..16), covers block 1
+        // [16..32), and partially overlaps block 2 [32..48): distinct content must diverge at block 0.
+        let unaligned_a = [ImageSpanKey {
+            start: 10,
+            end: 42,
+            hash: [0xAAAA_BBBB_CCCC_DDDD, 0x1111_2222_3333_4444],
+        }];
+        let unaligned_b = [ImageSpanKey {
+            start: 10,
+            end: 42,
+            hash: [0xEEEE_FFFF_0000_1111, 0x2222_3333_4444_5555],
+        }];
+        assert_ne!(
+            PrefixHash::chain_multimodal(0, 0, &prompt[0..16], &unaligned_a),
+            PrefixHash::chain_multimodal(0, 0, &prompt[0..16], &unaligned_b),
+            "partial overlap at tail of block 0 must separate distinct images"
+        );
+        assert_ne!(
+            PrefixHash::chain_multimodal(0, 32, &prompt[32..48], &unaligned_a),
+            PrefixHash::chain_multimodal(0, 32, &prompt[32..48], &unaligned_b),
+            "partial overlap at head of block 2 must separate distinct images"
+        );
+        assert!(alloc.invariants_hold(), "allocator invariants must hold");
     }
 
     #[test]

@@ -53,8 +53,16 @@ static inline float* get_mega_hc_partials() {
 }
 
 __device__ __forceinline__ float r_sqrt_softplus(float x) {
-    float sp = fmaxf(x, 0.0f) + __logf(1.0f + __expf(-fabsf(x)));
-    return sqrtf(sp);
+    if (x > 20.0f) return sqrtf(x);
+    if (x <= -210.0f) return 0.0f;
+    if (x < -16.0f) {
+        float hx = 0.5f * x;
+        float k = rintf(hx * 1.4426950408889634f);
+        float r = fmaf(-k, 0.693145751953125f, hx);
+        r = fmaf(-k, 1.428606765330187e-6f, r);
+        return ldexpf(expf(r), __float2int_rn(k));
+    }
+    return sqrtf(log1pf(expf(x)));
 }
 
 __device__ __forceinline__ uint32_t mega_atom_acq_rel_add(uint32_t* p, uint32_t v) {

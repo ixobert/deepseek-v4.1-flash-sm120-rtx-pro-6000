@@ -5683,10 +5683,7 @@ int ds_moe_grouped_mxfp4_forward(
                     dst_add_bf16, sub_out_f32, hidden_dim);
             }
         }
-    } else if ((m <= 16
-                || (m <= 32 && sub_out_f32 == nullptr && moe_w2_partial_f32 != nullptr
-                    && dst_add_bf16 == nullptr))
-               && hidden_dim <= 5120 && inter_dim <= 2304) {
+    } else if (m <= 32 && hidden_dim <= 5120 && inter_dim <= 2304) {
         __half* a_f16 = get_moe_a_f16();
         if (a_bf16 != nullptr) {
             int a_elems = m * hidden_dim;
@@ -5713,9 +5710,10 @@ int ds_moe_grouped_mxfp4_forward(
             moe_grouped_w2_bf_stream_kernel<true><<<g2, 256, 0, st>>>(
                 moe_act_f16, experts, group_ws, moe_w2_partial_f32, topk, hidden_dim, inter_dim);
         } else {
-            if (dst_add_bf16 != nullptr) {
-                cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
+            if (sub_out_f32 == nullptr) {
+                return static_cast<int>(cudaErrorInvalidValue);
             }
+            cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
             moe_grouped_w2_bf_stream_kernel<false><<<g2, 256, 0, st>>>(
                 moe_act_f16, experts, group_ws, sub_out_f32, topk, hidden_dim, inter_dim);
             if (dst_add_bf16 != nullptr) {
@@ -5725,17 +5723,24 @@ int ds_moe_grouped_mxfp4_forward(
             }
         }
     } else {
+        if (sub_out_f32 == nullptr) {
+            return static_cast<int>(cudaErrorInvalidValue);
+        }
         ensure_tc_smem_attr();
         uint16_t* w13_buf = get_moe_w13_buf();
         __half* a_f16 = get_moe_a_f16();
-        int a_elems = m * hidden_dim;
-        int n8 = a_elems >> 3;
-        moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+        if (a_bf16 != nullptr) {
+            int a_elems = m * hidden_dim;
+            int n8 = a_elems >> 3;
+            moe_bf16_to_fp16_kernel<<<(n8 + 255) / 256, 256, 0, st>>>(a_bf16, a_f16, a_elems);
+        }
 
         int max_groups = min(
             m * topk,
             min(n_loaded_experts + (m * topk) / MAX_TOKS_PER_GROUP, MAX_MOE_GROUPS));
-        moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
+        if (moe_indices != nullptr) {
+            moe_group_routes_kernel<<<1, 32, 0, st>>>(moe_indices, experts, group_ws, m, topk, n_loaded_experts);
+        }
         // UVA-first single-wave launch: blockIdx.x = n_block, blockIdx.y = g_idx (cold UVA first!)
         dim3 g1((inter_dim * 2 + 63) / 64, max_groups);
         moe_grouped_w13_async_tc_kernel<<<g1, 128, TC_SMEM_BYTES, st>>>(

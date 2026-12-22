@@ -9,6 +9,9 @@
 //!   zero `mmap_lock` contention, 100% bit-exact to `mmap`).
 
 #[cfg(not(target_os = "linux"))]
+use std::fmt::{self, Debug};
+
+#[cfg(not(target_os = "linux"))]
 use anyhow::Result;
 #[cfg(not(target_os = "linux"))]
 use ds_weights::SafetensorsStore;
@@ -215,6 +218,9 @@ mod linux_impl {
         weight_file_offset: usize,
         num_rows: usize,
         cache: HotRowCache,
+        /// Set if an error drain could not reap every in-flight/queued SQE, preventing any
+        /// subsequent call from aliasing live kernel `O_DIRECT` DMA slots or stale CQEs (H5).
+        poisoned: bool,
         // Reusable scratch buffers (zero heap allocations on steady-state decode!).
         block_map: HashMap<usize, u32>,
         blocks: Vec<BlockReq>,
@@ -326,6 +332,53 @@ mod linux_impl {
         }
     }
 
+    /// Reap all `remaining` in-flight (and any already-queued) `io_uring` completions before
+    /// returning an error so no kernel `O_DIRECT` read keeps writing into `AlignedDmaBuf` and no
+    /// stale CQEs leak into subsequent calls (H5).
+    ///
+    /// Returns the number of entries that could NOT be reaped (`0` means the ring is clean).
+    fn drain_in_flight_cqes(ring: &mut IoUring, mut remaining: usize) -> usize {
+        const MAX_TRANSIENT_RETRIES: usize = 64;
+        let mut transient_retries = 0usize;
+        while remaining > 0 || !ring.submission().is_empty() {
+            {
+                let mut cq = ring.completion();
+                for _ in &mut cq {
+                    remaining = remaining.saturating_sub(1);
+                }
+            }
+            if remaining == 0 && ring.submission().is_empty() {
+                break;
+            }
+            let wait_nr = usize::from(remaining > 0);
+            match ring.submit_and_wait(wait_nr) {
+                Ok(_) => {
+                    transient_retries = 0;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if matches!(err.raw_os_error(), Some(libc::EBUSY | libc::EAGAIN))
+                        && transient_retries < MAX_TRANSIENT_RETRIES =>
+                {
+                    transient_retries += 1;
+                    let mut cq = ring.completion();
+                    for _ in &mut cq {
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    std::thread::yield_now();
+                }
+                Err(_) => {
+                    let mut cq = ring.completion();
+                    for _ in &mut cq {
+                        remaining = remaining.saturating_sub(1);
+                    }
+                    break;
+                }
+            }
+        }
+        remaining
+    }
+
     impl EngramUringStore {
         /// Open both Engram weight shards with `O_DIRECT` + `io_uring` (QD=256), pin both
         /// `F8_E8M0` scale tables (`5.72 GiB`) in host RAM, and allocate the bounded CLOCK cache.
@@ -360,6 +413,7 @@ mod linux_impl {
                     weight_file_offset: w_off,
                     num_rows: w_len / HEAD_DIM,
                     cache: HotRowCache::new(per_layer_cache_bytes),
+                    poisoned: false,
                     block_map: HashMap::with_capacity(1024),
                     blocks: Vec::with_capacity(1024),
                     consumers: Vec::with_capacity(2048),
@@ -407,6 +461,14 @@ mod linux_impl {
         }
 
         /// Gather and bit-exact AVX-512BW dequantize `hashes` for `layer_idx` into `out_bf16`.
+        ///
+        /// # Errors
+        /// Returns an error if `io_uring` submission, completion wait, or `O_DIRECT` read fails
+        /// (including short reads), after draining all remaining in-flight CQEs.
+        #[expect(
+            clippy::too_many_lines,
+            reason = "keeps the two-phase CLOCK lookup, pipelined io_uring SQ/CQ loop, and in-flight CQE error drain together"
+        )]
         pub fn gather_dequant_rows(
             &self,
             layer_idx: usize,
@@ -501,6 +563,10 @@ mod linux_impl {
             );
 
             // Phase 2: Sustained QD=256 pipelined `io_uring` `O_DIRECT` reads + inline cache fill & dequant!
+            anyhow::ensure!(
+                !eng.poisoned,
+                "io_uring Engram engine for layer {layer_idx} is poisoned after an incomplete error drain"
+            );
             let raw_fd = eng.direct_file.as_raw_fd();
             let mut free_slots = [0u16; RING_DEPTH];
             for (i, slot) in free_slots.iter_mut().enumerate() {
@@ -508,23 +574,40 @@ mod linux_impl {
             }
             let mut free_top = RING_DEPTH;
             let mut next_blk = 0usize;
-            let mut in_flight = 0usize;
+            // Track kernel-submitted in-flight entries separately from queued-but-unsubmitted SQEs
+            // so partial submissions or `submit_and_wait` errors never desynchronize drain counts.
+            let mut submitted_in_flight = 0usize;
+            let mut queued_unsubmitted = 0usize;
 
             // Split borrows across `eng` fields cleanly.
             let UringLayerEngine {
                 ref mut ring,
                 ref mut dma,
                 ref mut cache,
+                ref mut poisoned,
                 ref blocks,
                 ref consumers,
                 ..
             } = *eng;
 
-            while next_blk < total_blocks || in_flight > 0 {
+            let drain_and_poison_if_dirty =
+                |ring: &mut IoUring, poisoned: &mut bool, pending: usize| {
+                    let un_reaped = drain_in_flight_cqes(ring, pending);
+                    if un_reaped > 0 || !ring.submission().is_empty() {
+                        *poisoned = true;
+                    }
+                };
+
+            let mut first_err: Option<anyhow::Error> = None;
+            while next_blk < total_blocks || submitted_in_flight > 0 || queued_unsubmitted > 0 {
                 // Refill SQ up to QD=256
                 {
                     let mut sq = ring.submission();
-                    while next_blk < total_blocks && free_top > 0 && !sq.is_full() {
+                    while first_err.is_none()
+                        && next_blk < total_blocks
+                        && free_top > 0
+                        && !sq.is_full()
+                    {
                         free_top -= 1;
                         let slot = usize::from(free_slots[free_top]);
                         let blk = blocks[next_blk];
@@ -536,70 +619,184 @@ mod linux_impl {
                             .build()
                             .user_data(ud);
                         // SAFETY: `buf_ptr` points to a 4 KiB-aligned `SLOT_BYTES` region owned by
-                        // `dma` that remains live and unaliased until this `slot` is reaped from CQ.
-                        unsafe {
-                            sq.push(&entry).context("io_uring SQ push failed")?;
+                        // `dma` that remains live and unaliased until this `slot` is reaped from CQ
+                        // (or `eng.poisoned` permanently prevents reuse if drain fails).
+                        let push_res = unsafe { sq.push(&entry) };
+                        if let Err(err) = push_res {
+                            free_slots[free_top] = u16::try_from(slot).expect("slot fits u16");
+                            free_top += 1;
+                            first_err =
+                                Some(anyhow::Error::new(err).context("io_uring SQ push failed"));
+                            break;
                         }
                         next_blk += 1;
-                        in_flight += 1;
+                        queued_unsubmitted += 1;
                     }
+                }
+                if let Some(err) = first_err {
+                    drain_and_poison_if_dirty(
+                        ring,
+                        poisoned,
+                        submitted_in_flight + queued_unsubmitted,
+                    );
+                    return Err(err);
                 }
 
                 // Wait for completions: reap eagerly (`1`) on the tail so CPU dequant overlaps slow
                 // tail NVMe reads; batch (`16`) during large prefill to minimize syscalls.
+                let total_active = submitted_in_flight + queued_unsubmitted;
                 let want_wait = if next_blk < total_blocks {
-                    in_flight.min(16)
+                    total_active.min(16)
                 } else {
                     1
                 };
-                ring.submit_and_wait(want_wait)
-                    .context("io_uring submit_and_wait failed")?;
-
-                let mut cq = ring.completion();
-                for cqe in &mut cq {
-                    let res = cqe.result();
-                    let ud = cqe.user_data();
-                    let slot = usize::try_from(ud >> 32).expect("slot fits usize");
-                    let blk_idx = usize::try_from(ud & 0xFFFF_FFFF).expect("blk_idx fits usize");
-                    if res < 0 {
-                        bail!(
-                            "io_uring O_DIRECT read failed at offset {} (errno={})",
-                            blocks[blk_idx].aligned_off,
-                            -res
+                match ring.submit_and_wait(want_wait) {
+                    Ok(submitted) => {
+                        let consumed = submitted.min(queued_unsubmitted);
+                        queued_unsubmitted -= consumed;
+                        submitted_in_flight += consumed;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        drain_and_poison_if_dirty(
+                            ring,
+                            poisoned,
+                            submitted_in_flight + queued_unsubmitted,
+                        );
+                        return Err(
+                            anyhow::Error::new(err).context("io_uring submit_and_wait failed"),
                         );
                     }
-                    let n_read = res.cast_unsigned();
-                    let slot_data = dma.slot_slice(slot);
+                }
 
-                    let mut c_idx = blocks[blk_idx].head_consumer;
-                    while c_idx != NONE_IDX {
-                        let cons = consumers[usize::try_from(c_idx).expect("c_idx fits usize")];
-                        let intra = usize::from(cons.intra);
-                        if intra + HEAD_DIM > usize::try_from(n_read).unwrap_or(0) {
-                            bail!(
-                                "io_uring short read at offset {}: got {n_read} B, need {} B",
-                                blocks[blk_idx].aligned_off,
-                                intra + HEAD_DIM
-                            );
+                {
+                    let mut cq = ring.completion();
+                    for cqe in &mut cq {
+                        let res = cqe.result();
+                        let ud = cqe.user_data();
+                        let slot = usize::try_from(ud >> 32).expect("slot fits usize");
+                        let blk_idx =
+                            usize::try_from(ud & 0xFFFF_FFFF).expect("blk_idx fits usize");
+                        free_slots[free_top] = u16::try_from(slot).expect("slot fits u16");
+                        free_top += 1;
+                        submitted_in_flight = submitted_in_flight.saturating_sub(1);
+
+                        if first_err.is_some() {
+                            continue;
                         }
-                        let w_row = &slot_data[intra..intra + HEAD_DIM];
-                        cache.insert(cons.row_u64, w_row);
-                        let row_usize = usize::try_from(cons.row_u64).expect("row fits usize");
-                        let s_off = row_usize * BLOCKS_PER_ROW;
-                        let s_row = &scale_bytes[s_off..s_off + BLOCKS_PER_ROW];
-                        let out_i = usize::try_from(cons.out_idx).expect("out_idx fits usize");
-                        let dst = &mut out_bf16[out_i * HEAD_DIM..(out_i + 1) * HEAD_DIM];
-                        dequant_row_from_slices(w_row, s_row, dst, f32_lut, bf16_lut);
-                        c_idx = cons.next;
-                    }
+                        if res < 0 {
+                            first_err = Some(anyhow::anyhow!(
+                                "io_uring O_DIRECT read failed at offset {} (errno={})",
+                                blocks[blk_idx].aligned_off,
+                                -res
+                            ));
+                            continue;
+                        }
+                        let n_read = res.cast_unsigned();
+                        let slot_data = dma.slot_slice(slot);
 
-                    free_slots[free_top] = u16::try_from(slot).expect("slot fits u16");
-                    free_top += 1;
-                    in_flight -= 1;
+                        let mut c_idx = blocks[blk_idx].head_consumer;
+                        while c_idx != NONE_IDX {
+                            let cons =
+                                consumers[usize::try_from(c_idx).expect("c_idx fits usize")];
+                            let intra = usize::from(cons.intra);
+                            if intra + HEAD_DIM > usize::try_from(n_read).unwrap_or(0) {
+                                first_err = Some(anyhow::anyhow!(
+                                    "io_uring short read at offset {}: got {n_read} B, need {} B",
+                                    blocks[blk_idx].aligned_off,
+                                    intra + HEAD_DIM
+                                ));
+                                break;
+                            }
+                            let w_row = &slot_data[intra..intra + HEAD_DIM];
+                            cache.insert(cons.row_u64, w_row);
+                            let row_usize =
+                                usize::try_from(cons.row_u64).expect("row fits usize");
+                            let s_off = row_usize * BLOCKS_PER_ROW;
+                            let s_row = &scale_bytes[s_off..s_off + BLOCKS_PER_ROW];
+                            let out_i = usize::try_from(cons.out_idx).expect("out_idx fits usize");
+                            let dst = &mut out_bf16[out_i * HEAD_DIM..(out_i + 1) * HEAD_DIM];
+                            dequant_row_from_slices(w_row, s_row, dst, f32_lut, bf16_lut);
+                            c_idx = cons.next;
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    drain_and_poison_if_dirty(
+                        ring,
+                        poisoned,
+                        submitted_in_flight + queued_unsubmitted,
+                    );
+                    return Err(err);
                 }
             }
 
             Ok(())
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::{IoUring, drain_in_flight_cqes, opcode};
+
+        #[test]
+        fn drain_in_flight_cqes_reaps_all_remaining_entries() {
+            let Ok(mut ring) = IoUring::new(16) else {
+                // Skip cleanly if seccomp restricts io_uring_setup in this container.
+                return;
+            };
+            let total = 4usize;
+            {
+                let mut sq = ring.submission();
+                for i in 0..total {
+                    let entry = opcode::Nop::new()
+                        .build()
+                        .user_data(u64::try_from(i + 1).expect("fits u64"));
+                    // SAFETY: `Nop` references no external memory.
+                    unsafe {
+                        sq.push(&entry).expect("push Nop SQE");
+                    }
+                }
+            }
+            ring.submit_and_wait(1).expect("submit Nop batch");
+            let mut remaining = total;
+            {
+                let mut cq = ring.completion();
+                if cq.next().is_some() {
+                    remaining -= 1;
+                }
+            }
+            assert_eq!(
+                drain_in_flight_cqes(&mut ring, remaining),
+                0,
+                "drain must reap every remaining in-flight CQE"
+            );
+            assert_eq!(
+                ring.completion().len(),
+                0,
+                "drain_in_flight_cqes must leave zero stale CQEs in the ring"
+            );
+
+            // Next submission must observe only its own CQE (user_data = 99), never stale ones.
+            {
+                let mut sq = ring.submission();
+                let entry = opcode::Nop::new().build().user_data(99);
+                // SAFETY: `Nop` references no external memory.
+                unsafe {
+                    sq.push(&entry).expect("push follow-up Nop SQE");
+                }
+            }
+            ring.submit_and_wait(1).expect("submit follow-up Nop");
+            let mut cq = ring.completion();
+            let cqe = cq.next().expect("follow-up CQE present");
+            assert_eq!(
+                cqe.user_data(),
+                99,
+                "follow-up submission must see its own CQE without stale entries"
+            );
+            assert!(
+                cq.next().is_none(),
+                "no extra stale CQEs may remain after follow-up"
+            );
         }
     }
 }

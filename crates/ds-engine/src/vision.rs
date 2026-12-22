@@ -132,6 +132,35 @@ impl Drop for PooledVisionUva {
     }
 }
 
+/// RAII guard that synchronizes a `CudaStream` on drop unless explicitly disarmed after the
+/// normal completion sync, ensuring early `?` returns drain in-flight async H2D/ViT/D2H ops
+/// before releasing `VisionScratchArena`, returning `PooledVisionUva`, or dropping caller patches (H4).
+struct StreamSyncGuard<'a> {
+    stream: Option<&'a CudaStream>,
+}
+
+impl<'a> StreamSyncGuard<'a> {
+    #[inline]
+    const fn new(stream: &'a CudaStream) -> Self {
+        Self {
+            stream: Some(stream),
+        }
+    }
+
+    #[inline]
+    fn disarm(&mut self) {
+        self.stream = None;
+    }
+}
+
+impl Drop for StreamSyncGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.sync();
+        }
+    }
+}
+
 /// Compact content-addressed image span key stored in `PrefixSnapshot` and `ActiveSeq`
 /// so multimodal prefix-cache matching is O(num_images) and 100% collision-free across images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -597,11 +626,19 @@ impl VisionState {
         let inter = ds41::VISION_INTERMEDIATE_SIZE;
         let llm_d = ds41::HIDDEN_SIZE;
         let n_llm = img.n_llm_h * img.n_llm_w;
+        let out_elems = n_llm * llm_d;
+        let span_len = img.types.len();
         let s = stream.raw();
+
+        // Acquire pooled pinned staging BEFORE locking `arena` and arming `sync_guard` so LIFO
+        // drop on any early `?` return runs: (1) `sync_guard` -> `stream.sync()`, (2) unlock
+        // `arena`, (3) return `staging` to pool, (4) return to caller (`img.patches_bf16`) (H4).
+        let mut staging = PooledVisionUva::acquire(&self.staging_pool, out_elems, span_len)?;
 
         // O(1) bump-allocate all transient ViT + Aligner buffers from reusable GPU 0 GDDR7
         // VisionScratchArena (0 per-image cudaMalloc/cudaFree, 0 PCIe UVA traffic inside ViT!).
         let mut arena = self.arena.lock();
+        let mut sync_guard = StreamSyncGuard::new(stream);
         arena.reset();
         let patches_ptr = arena.bump(img.patches_bf16.len())?;
         let patch_bytes = std::mem::size_of_val(img.patches_bf16.as_slice());
@@ -909,9 +946,6 @@ impl VisionState {
         let unfold_ptr = arena.bump(n_llm * ds41::VISION_ALIGNER_IN_DIM)?;
         let align1_ptr = arena.bump(n_llm * llm_d)?;
         let align2_ptr = arena.bump(n_llm * llm_d)?;
-        let out_elems = n_llm * llm_d;
-        let span_len = img.types.len();
-        let mut staging = PooledVisionUva::acquire(&self.staging_pool, out_elems, span_len)?;
 
         check_cuda(
             // SAFETY: every pointer `ds_vision_unfold_3x3_bf16` takes lives in the vision arena or
@@ -1023,6 +1057,7 @@ impl VisionState {
             )?;
         }
         stream.sync()?;
+        sync_guard.disarm();
         drop(arena);
 
         staging.types_mut_slice()[..span_len].copy_from_slice(&img.types);

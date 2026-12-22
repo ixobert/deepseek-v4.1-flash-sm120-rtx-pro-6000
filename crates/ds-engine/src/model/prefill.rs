@@ -104,6 +104,18 @@ fn prefill_ffn_ar_bf16() -> bool {
     *PREFILL_FFN_AR_BF16.get_or_init(|| std::env::var_os("DS_PREFILL_FFN_AR_BF16").is_some())
 }
 
+/// Matches `ds_quant_gemm.cu:use_sm120_mxfp4_prefill()` (`DS_PREFILL_MOE_TC32=1` disables SM120
+/// MXFP8 prefill MoE in favor of the legacy FP16 TC32 path).
+#[inline]
+fn prefill_moe_tc32() -> bool {
+    static PREFILL_MOE_TC32: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *PREFILL_MOE_TC32.get_or_init(|| {
+        std::env::var("DS_PREFILL_MOE_TC32")
+            .ok()
+            .is_some_and(|v| v.starts_with('1'))
+    })
+}
+
 /// Optional per-stage prefill timing profiler (`DS_PROFILE_STAGES=1`).
 #[inline]
 fn prefill_profile_stages() -> bool {
@@ -1145,6 +1157,7 @@ impl Gb300ModelRunner {
             let use_microbatch = self.tp.world_size > 1
                 && k >= 2048
                 && k <= strip_m
+                && !prefill_moe_tc32()
                 && self.layers.iter().all(|l| l.uva_expert_slab.is_none());
 
             if use_microbatch {
@@ -1154,11 +1167,22 @@ impl Gb300ModelRunner {
                     m_a >= 1024 && m_b >= 1024 && m_b >= dspark_tail_m,
                     "micro-batch halves must hold DSpark tail"
                 );
-                // Verify each half's `h_hc` slice (`m_half * 4 * 5120 * 2B`) holds MoE MXFP8 scratch.
+                // Verify each half's `h_hc` slice (`m_half * 4 * 5120 * 2B = 40,960 B/tok`) holds
+                // both SM120 MXFP8 MoE scratch sub-regions without overlap (H2):
+                // - `moe_a_s` `[0 .. d_u * 2)` (`10,240 B/tok`): `a_fp8 + a_sf` = `5,120 + 160 = 5,280 B/tok`
+                // - `moe_act_s` `[d_u * 2 .. hc_u * d_u * 2)` (`30,720 B/tok`): `act_fp8 + act_sf` = `6*2304 + 6*72 = 14,256 B/tok`
+                // Total peak footprint inside `h_a_s` = `10,240 + 14,256 = 24,496 B/tok <= 40,960 B/tok`.
+                let moe_a_mxfp8_bytes_per_tok = d_u + d_u / ds41::FP8_BLOCK_SIZE;
+                let moe_act_mxfp8_bytes_per_tok = ds41::NUM_EXPERTS_PER_TOK
+                    * (ds41::MOE_INTERMEDIATE_SIZE
+                        + ds41::MOE_INTERMEDIATE_SIZE / ds41::FP8_BLOCK_SIZE);
                 debug_assert!(
-                    d_u * 2 + ds41::NUM_EXPERTS_PER_TOK * ds41::MOE_INTERMEDIATE_SIZE * 2
-                        <= hc_u * d_u * 2,
-                    "micro-batch half h_hc slab must hold MoE MXFP8 activations + routed outputs"
+                    moe_a_mxfp8_bytes_per_tok <= d_u * 2,
+                    "micro-batch moe_a_s slice must hold a_fp8 + a_sf without overlapping moe_act_s"
+                );
+                debug_assert!(
+                    d_u * 2 + moe_act_mxfp8_bytes_per_tok <= hc_u * d_u * 2,
+                    "micro-batch half h_hc slab must hold moe_a_s offset + act_fp8 + act_sf"
                 );
                 let halves: [(usize, usize); 2] = [(0, m_a), (m_a, m_b)];
                 let cs = &self.prefill_compute_stream;
@@ -2093,8 +2117,10 @@ impl Gb300ModelRunner {
                     // Routed MXFP4 MoE for this half: quant + hist + scatter + W13 run concurrently with
                     // `aux_stream` shared FFN + `bf16_to_f32`, then `cs` waits `ev_join_ffn` right before W2!
                     check_cuda(
-                        // SAFETY: `h_a_s` is dead after `hc_post_attn` and holds `40960 B/tok > 24496 B/tok`
-                        // needed by `a_fp8 + act_fp8`; strictly disjoint from the other half's `h_a`!
+                        // SAFETY: `h_a_s` is dead after `hc_post_attn` and holds `40960 B/tok`
+                        // (`moe_a_s`: `5280 <= 10240 B/tok`; `moe_act_s`: `14256 <= 30720 B/tok`,
+                        // peak offset `24496 <= 40960 B/tok` for SM120 MXFP8); strictly disjoint
+                        // from the other half's `h_a`!
                         unsafe {
                             ffi::ds_moe_prefill_mxfp4_prepare_and_hbm(
                                 h_norm_s,

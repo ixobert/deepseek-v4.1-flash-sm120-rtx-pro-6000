@@ -4556,22 +4556,55 @@ impl Gb300ModelRunner {
             (usable_kv_bytes / (kv_bytes_per_tok * crate::kv_cache::KV_BLOCK_TOKENS)).max(1);
     }
 
-    /// Enable or disable local GDDR7 `engram_emb_dev` mode on this rank. When disabling, ensures
-    /// the pinned UVA fallback buffers exist, releases unused GDDR7 cache slabs, and refreshes
-    /// `kv_vram_capacity_blocks` (HIGH-1).
+    /// Enable or disable local GDDR7 `engram_emb_dev` mode on this rank. When disabling, drains
+    /// all compute and Engram streams, clears every captured CUDA graph that may bake in
+    /// `engram_emb_dev`, clears prefetched prefill Engram metadata, ensures the pinned UVA
+    /// fallback buffers exist, releases unused GDDR7 cache slabs, and refreshes
+    /// `kv_vram_capacity_blocks` (HIGH-1, C2).
     pub(super) fn set_engram_gpu_active_local(&mut self, active: bool) -> Result<()> {
         self.engram_gpu_active = active;
         if !active {
+            // Drain all compute and Engram streams before tearing down captured CUDA graphs or
+            // freeing `engram_emb_dev` / `engram_gpu_shard`, so no in-flight kernel or P2P
+            // gather reads or writes freed GDDR7 pointers (C2).
+            let mut first_err: Option<anyhow::Error> = None;
+            let mut record_err = |res: Result<()>| {
+                if let Err(e) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            };
+            record_err(self.stream.sync());
+            record_err(self.prefill_compute_stream.sync());
+            record_err(self.aux_stream.sync());
+            if let Some(ref shard) = self.engram_gpu_shard {
+                record_err(shard.sync_streams());
+            }
+
+            // Clear every captured CUDA graph that can bake in `engram_emb_dev` pointers so
+            // subsequent steps cleanly re-capture against `engram_emb_uva`.
+            self.real_graphs.clear();
+            self.real_allgather_graphs.clear();
+            self.real_prefill_graphs.clear();
+            if let Some(ref mut dsp) = self.dspark {
+                dsp.verify_prob_graph_b6 = None;
+            }
+
             self.engram_gpu_shard = None;
             self.scratch.engram_emb_dev = None;
             if let Some(ref mut ps) = self.prefill_scratch {
+                ps.prefetched_engram = None;
                 let max_m = ps.max_m;
                 for bank in &mut ps.input_banks {
                     bank.engram_emb_dev = None;
-                    bank.ensure_engram_uva(max_m)?;
+                    record_err(bank.ensure_engram_uva(max_m));
                 }
             }
             self.recompute_kv_vram_capacity_blocks();
+            if let Some(e) = first_err {
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -4582,17 +4615,48 @@ impl Gb300ModelRunner {
         // tearing down GDDR7 Engram slabs across ranks.
         let flush_res = self.flush_async_prefill();
         self.engram_gpu_coordinator = None;
+
+        // Drain every rank's Engram streams BEFORE any rank frees its `engram_emb_dev` or
+        // `engram_gpu_shard`, preventing cross-GPU P2P stores from landing in freed GDDR7 (C2).
+        let mut pre_sync_res: Result<()> = Ok(());
+        if let Some(ref shard) = self.engram_gpu_shard
+            && let Err(e) = shard.sync_streams()
+        {
+            pre_sync_res = Err(e);
+        }
+        if let Some(ref followers) = self.tp_followers {
+            for sink in followers.engram_sinks() {
+                let Some(sh) = sink.gpu_shard else {
+                    continue;
+                };
+                // SAFETY: followers have not received `SetEngramGpuActive(false)` yet, so
+                // each `Some(sh)` still points to a live `GpuEngramShard` on that rank.
+                let sync_res = unsafe { sh.sync_streams() };
+                if let Err(e) = sync_res
+                    && pre_sync_res.is_ok()
+                {
+                    pre_sync_res = Err(e);
+                }
+            }
+        }
+
         let local_res = self.set_engram_gpu_active_local(false);
         // Always notify TP followers even if local UVA fallback failed so no rank stays on stale
-        // `engram_emb_dev`.
-        let follower_res = if let Some(ref followers) = self.tp_followers {
-            followers
+        // `engram_emb_dev` or captured CUDA graphs referencing freed GDDR7 pointers.
+        let follower_res = if let Some(ref mut followers) = self.tp_followers {
+            let res = followers
                 .send_all(|| tp4::TpCmd::SetEngramGpuActive(false))
-                .and_then(|()| followers.wait_all())
+                .and_then(|()| followers.wait_all());
+            // Invalidate stored non-owning follower shard/target handles once followers drop them.
+            followers.clear_engram_gpu_shards();
+            res
         } else {
             Ok(())
         };
-        flush_res.and(local_res).and(follower_res)
+        flush_res
+            .and(pre_sync_res)
+            .and(local_res)
+            .and(follower_res)
     }
 
     /// Finalize the 1-GPU or 4-GPU `GpuEngramCoordinator` after all ranks finish loading.

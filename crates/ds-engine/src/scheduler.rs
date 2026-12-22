@@ -512,7 +512,7 @@ impl EngineHandle {
                 )?);
                 let engram_hasher = if let Some(ref tok) = tokenizer {
                     on_phase("Building Engram 99K hasher & pinning 5.72 GiB scales (io_uring)");
-                    let mut h = EngramHasher::from_tokenizer(tok.inner());
+                    let mut h = EngramHasher::from_tokenizer(tok.inner())?;
                     h.init_backend_from_env(&store);
                     Some(Arc::new(h))
                 } else {
@@ -846,40 +846,68 @@ impl EngineHandle {
                                             )
                                         })
                                         .collect();
-                                if let Ok(restored_vec) = r.restore_prefix_snapshots_batch(&batch_reqs) {
-                                    for (&i, res_opt) in new_idxs.iter().zip(restored_vec) {
-                                        if let Some((restored_len, hist, dspark_restored)) = res_opt {
-                                            let seq = &mut active[i];
-                                            seq.prefill_idx = restored_len;
-                                            seq.pos = restored_len;
-                                            seq.engram_hist = hist;
-                                            seq.cached_tokens = restored_len;
-                                            slot_dspark_synced[seq.seq_slot] = dspark_restored;
-                                            metrics_thread.add_prompt_tokens(restored_len, restored_len);
-                                            if let Some(t0) = trace_pr_t0 {
-                                                crate::trace_dump::record_engine_step(&
-                                                    crate::trace_dump::StepTraceEvent {
-                                                        dur_us: total_u64(t0.elapsed().as_micros()),
-                                                        kind: "prefix_restore",
-                                                        active: 0,
-                                                        waiting: 0,
-                                                        decode_ready: 0,
-                                                        prefill_ready: new_idxs.len(),
-                                                        batch: restored_len,
-                                                        pos_max: restored_len,
-                                                        prompt_tokens: seq.req.prompt_tokens.len(),
-                                                        cached_tokens: restored_len,
-                                                        temps: Vec::new(),
-                                                        dspark_synced: usize::from(dspark_restored),
-                                                        dspark_emitted: 0,
-                                                        dspark_accepted: 0,
-                                                        dspark_skip_reason: None,
-                                                        draft_us: 0,
-                                                        verify_us: 0,
-                                                        node1_hbm_free_mib: None,
-                                                    },
-                                                );
+                                match r.restore_prefix_snapshots_batch(&batch_reqs) {
+                                    Ok(restored_vec) => {
+                                        for (&i, res_opt) in new_idxs.iter().zip(restored_vec) {
+                                            if let Some((restored_len, hist, dspark_restored)) =
+                                                res_opt
+                                            {
+                                                let seq = &mut active[i];
+                                                seq.prefill_idx = restored_len;
+                                                seq.pos = restored_len;
+                                                seq.engram_hist = hist;
+                                                seq.cached_tokens = restored_len;
+                                                slot_dspark_synced[seq.seq_slot] = dspark_restored;
+                                                metrics_thread
+                                                    .add_prompt_tokens(restored_len, restored_len);
+                                                if let Some(t0) = trace_pr_t0 {
+                                                    crate::trace_dump::record_engine_step(&
+                                                        crate::trace_dump::StepTraceEvent {
+                                                            dur_us: total_u64(
+                                                                t0.elapsed().as_micros(),
+                                                            ),
+                                                            kind: "prefix_restore",
+                                                            active: 0,
+                                                            waiting: 0,
+                                                            decode_ready: 0,
+                                                            prefill_ready: new_idxs.len(),
+                                                            batch: restored_len,
+                                                            pos_max: restored_len,
+                                                            prompt_tokens: seq
+                                                                .req
+                                                                .prompt_tokens
+                                                                .len(),
+                                                            cached_tokens: restored_len,
+                                                            temps: Vec::new(),
+                                                            dspark_synced: usize::from(
+                                                                dspark_restored,
+                                                            ),
+                                                            dspark_emitted: 0,
+                                                            dspark_accepted: 0,
+                                                            dspark_skip_reason: None,
+                                                            draft_us: 0,
+                                                            verify_us: 0,
+                                                            node1_hbm_free_mib: None,
+                                                        },
+                                                    );
+                                                }
                                             }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            error = %err,
+                                            n_slots = new_idxs.len(),
+                                            "batch prefix snapshot restore failed; resetting touched slots for cold prefill"
+                                        );
+                                        for &i in &new_idxs {
+                                            let sl = active[i].seq_slot;
+                                            r.reset_slot_prefix_blocks(sl);
+                                            slot_dspark_synced[sl] = false;
+                                            active[i].prefill_idx = 0;
+                                            active[i].pos = 0;
+                                            active[i].engram_hist = [pad_cid; 3];
+                                            active[i].cached_tokens = 0;
                                         }
                                     }
                                 }
@@ -1281,24 +1309,46 @@ impl EngineHandle {
                                                     .iter()
                                                     .map(|&j| active[j].seq_slot)
                                                     .collect();
-                                                if let Ok(dspark_ok) = r.clone_live_slot_prefix_d2d(
+                                                match r.clone_live_slot_prefix_d2d(
                                                     slot_u,
                                                     &dst_slots,
                                                     snap_len,
                                                     save_mtp,
                                                 ) {
-                                                    for j in upgrade_idxs {
-                                                        let o_slot = active[j].seq_slot;
-                                                        let prev_idx = active[j].prefill_idx;
-                                                        let delta = snap_len.saturating_sub(prev_idx);
-                                                        active[j].prefill_idx = snap_len;
-                                                        active[j].pos = snap_len;
-                                                        active[j].engram_hist = new_hist;
-                                                        active[j].cached_tokens = active[j]
-                                                            .cached_tokens
-                                                            .saturating_add(delta);
-                                                        slot_dspark_synced[o_slot] = dspark_ok;
-                                                        metrics_thread.add_prompt_tokens(delta, delta);
+                                                    Ok(dspark_ok) => {
+                                                        for j in upgrade_idxs {
+                                                            let o_slot = active[j].seq_slot;
+                                                            let prev_idx = active[j].prefill_idx;
+                                                            let delta =
+                                                                snap_len.saturating_sub(prev_idx);
+                                                            active[j].prefill_idx = snap_len;
+                                                            active[j].pos = snap_len;
+                                                            active[j].engram_hist = new_hist;
+                                                            active[j].cached_tokens = active[j]
+                                                                .cached_tokens
+                                                                .saturating_add(delta);
+                                                            slot_dspark_synced[o_slot] = dspark_ok;
+                                                            metrics_thread
+                                                                .add_prompt_tokens(delta, delta);
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        tracing::warn!(
+                                                            error = %err,
+                                                            src_slot = slot_u,
+                                                            n_dst = upgrade_idxs.len(),
+                                                            snap_len,
+                                                            "live-slot D2D prefix clone failed; resetting target slots for cold prefill"
+                                                        );
+                                                        for j in upgrade_idxs {
+                                                            let o_slot = active[j].seq_slot;
+                                                            r.reset_slot_prefix_blocks(o_slot);
+                                                            slot_dspark_synced[o_slot] = false;
+                                                            active[j].prefill_idx = 0;
+                                                            active[j].pos = 0;
+                                                            active[j].engram_hist = [pad_cid; 3];
+                                                            active[j].cached_tokens = 0;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -2316,7 +2366,8 @@ fn admit_waiting_sequences(
         let decode_blocks_reserved =
             decode_blocks_needed.min(MAX_UPFRONT_DECODE_RESERVATION_BLOCKS);
 
-        let (mut blocks, matched_cached_tokens) = kv.match_prefix(&job.req.prompt_tokens);
+        let (mut blocks, matched_cached_tokens) =
+            kv.match_prefix_with_images(&job.req.prompt_tokens, &job.image_keys);
         let cached_tokens = effective_cached_tokens(mode, matched_cached_tokens);
         let prompt_new_blocks = total_prompt_blocks.saturating_sub(blocks.len());
         let total_new_blocks_needed = prompt_new_blocks.saturating_add(decode_blocks_reserved);
@@ -2342,7 +2393,7 @@ fn admit_waiting_sequences(
             let end = (start + KV_BLOCK_TOKENS).min(job.req.prompt_tokens.len());
             let chunk = &job.req.prompt_tokens[start..end];
             let p_hash = if chunk.len() == KV_BLOCK_TOKENS {
-                let h = PrefixHash::chain(parent_hash, chunk);
+                let h = PrefixHash::chain_multimodal(parent_hash, start, chunk, &job.image_keys);
                 parent_hash = h.0;
                 Some(h)
             } else {

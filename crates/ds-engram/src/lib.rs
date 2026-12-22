@@ -8,7 +8,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, bail, ensure};
 use ds_arena::BumpArena;
 use ds_config::ds41;
 use ds_weights::SafetensorsStore;
@@ -400,10 +400,15 @@ impl Debug for EngramHasher {
 impl EngramHasher {
     /// Build the compressed token map straight from the checkpoint's `tokenizer.json`.
     ///
+    /// # Errors
+    /// Returns an error if the normalized compressed vocabulary size does not equal
+    /// [`ds41::ENGRAM_COMPRESSED_VOCAB_SIZE`] (`99_092`), guarding against silent tokenizer or
+    /// normalizer drift that would mis-hash every 189 GiB Engram table lookup.
+    ///
     /// # Panics
     /// Panics if the tokenizer vocab is larger than `u32::MAX` token ids or its compressed
     /// vocab is larger than `i64::MAX` entries; both are load-time invariants of this model.
-    pub fn from_tokenizer(tokenizer: &Tokenizer) -> Self {
+    pub fn from_tokenizer(tokenizer: &Tokenizer) -> Result<Self> {
         let vocab_size = tokenizer.get_vocab_size(true);
         let normalizer = build_engram_normalizer();
         let mut key_to_new: HashMap<String, i64> = HashMap::with_capacity(100_000);
@@ -431,6 +436,11 @@ impl EngramHasher {
         }
 
         let compressed_vocab_size = key_to_new.len();
+        ensure!(
+            compressed_vocab_size == ds41::ENGRAM_COMPRESSED_VOCAB_SIZE,
+            "Engram compressed vocab size mismatch: tokenizer produced {compressed_vocab_size} entries, expected {} (check tokenizer.json / normalizer parity)",
+            ds41::ENGRAM_COMPRESSED_VOCAB_SIZE,
+        );
         let pad_compressed_id = token_map
             .get(usize::try_from(ds41::ENGRAM_PAD_TOKEN_ID).expect("pad token id fits in usize"))
             .copied()
@@ -439,7 +449,7 @@ impl EngramHasher {
         let fp8_lut = fp8_e4m3_to_f32_lut();
         let fp8_bf16_lut = fp8_e4m3_to_bf16_bits_lut(&fp8_lut);
 
-        Self {
+        Ok(Self {
             layout: EngramLayout::deepseek_v41(),
             token_map,
             compressed_vocab_size,
@@ -447,7 +457,7 @@ impl EngramHasher {
             fp8_lut,
             fp8_bf16_lut,
             uring: None,
-        }
+        })
     }
 
     /// Advisory Linux `POSIX_FADV_WILLNEED` prefetch of the 5.72 GiB `F8_E8M0` Engram scale tables.
@@ -925,7 +935,7 @@ mod tests {
             return;
         }
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("load tokenizer");
-        let hasher = EngramHasher::from_tokenizer(&tok);
+        let hasher = EngramHasher::from_tokenizer(&tok).expect("build engram hasher");
         assert_eq!(
             hasher.compressed_vocab_size,
             ds41::ENGRAM_COMPRESSED_VOCAB_SIZE,
@@ -1010,7 +1020,7 @@ mod tests {
             return;
         }
         let tok = Tokenizer::from_file(dir.join("tokenizer.json")).expect("load tokenizer");
-        let hasher = EngramHasher::from_tokenizer(&tok);
+        let hasher = EngramHasher::from_tokenizer(&tok).expect("build engram hasher");
         let store = SafetensorsStore::open(&dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
             .expect("open store");
         let tables = EngramTables::from_store(&store).expect("engram tables");
@@ -1091,8 +1101,9 @@ mod tests {
             .expect("open store");
         let tables = EngramTables::from_store(&store).expect("engram tables");
 
-        let mmap_hasher = EngramHasher::from_tokenizer(&tok);
-        let mut uring_hasher = EngramHasher::from_tokenizer(&tok);
+        let mmap_hasher = EngramHasher::from_tokenizer(&tok).expect("build mmap engram hasher");
+        let mut uring_hasher =
+            EngramHasher::from_tokenizer(&tok).expect("build uring engram hasher");
         let Ok(u) = EngramUringStore::open(&store, 1) else {
             panic!("EngramUringStore::open failed (ensure --security-opt seccomp=unconfined)");
         };
@@ -1218,5 +1229,25 @@ mod tests {
         // Token 60 (4th after IMG): fully unblocked.
         hasher.hash_single(0, &[30, 40, 50], 60, &mut expected);
         assert_eq!(&seq_hashes[6 * 24..7 * 24], &expected);
+    }
+
+    #[test]
+    fn from_tokenizer_rejects_mismatched_compressed_vocab_size() {
+        let tiny_json = r#"{
+            "version": "1.0",
+            "model": {
+                "type": "WordLevel",
+                "vocab": {"<pad>": 0, "hello": 1, "world": 2},
+                "unk_token": "<pad>"
+            }
+        }"#;
+        let tok = Tokenizer::from_bytes(tiny_json.as_bytes()).expect("parse tiny tokenizer");
+        let err = EngramHasher::from_tokenizer(&tok)
+            .expect_err("tiny tokenizer must fail compressed vocab size invariant");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains(&ds41::ENGRAM_COMPRESSED_VOCAB_SIZE.to_string()),
+            "error message should mention expected compressed vocab size 99092, got: {msg}"
+        );
     }
 }

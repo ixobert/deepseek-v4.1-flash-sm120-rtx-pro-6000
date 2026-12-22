@@ -1112,16 +1112,13 @@ __global__ void __launch_bounds__(160, 6) rmsnorm_act_quant_mxfp8_1280_v160_kern
         fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)), fmaxf(fabsf(f3.x), fabsf(f3.y))));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 1));
     amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, 2));
-    uint8_t e8m0 = 127;
-    float inv_s = 1.0f;
-    if (amax > 0.0f) {
-        float raw = amax * (1.0f / 448.0f);
-        uint32_t bits = __float_as_uint(raw);
-        int exp = static_cast<int>((bits >> 23) & 0xFFu);
-        if ((bits & 0x7FFFFFu) != 0) exp += 1;
-        e8m0 = static_cast<uint8_t>(min(254, max(1, exp)));
-        inv_s = __uint_as_float(static_cast<uint32_t>(254 - e8m0) << 23);
-    }
+    amax = fmaxf(amax, 1e-4f);
+    float raw = amax * (1.0f / 448.0f);
+    uint32_t bits = __float_as_uint(raw);
+    int exp = static_cast<int>((bits >> 23) & 0xFFu);
+    if ((bits & 0x7FFFFFu) != 0) exp += 1;
+    uint8_t e8m0 = static_cast<uint8_t>(min(254, max(1, exp)));
+    float inv_s = __uint_as_float(static_cast<uint32_t>(254 - e8m0) << 23);
     uint2 packed;
     uint16_t* ph = reinterpret_cast<uint16_t*>(&packed);
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(ph[0]) : "f"(f0.y * inv_s), "f"(f0.x * inv_s));
@@ -1174,17 +1171,14 @@ __global__ void rmsnorm_act_quant_mxfp8_1280_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
         }
-        uint8_t e8m0 = 127;
-        float inv_s = 1.0f;
-        if (amax > 0.0f) {
-            float raw = amax * (1.0f / 448.0f);
-            uint32_t bits = __float_as_uint(raw);
-            int exp = static_cast<int>((bits >> 23) & 0xFFu);
-            if ((bits & 0x7FFFFFu) != 0) exp += 1;
-            exp = max(1, min(254, exp));
-            e8m0 = static_cast<uint8_t>(exp);
-            inv_s = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
-        }
+        amax = fmaxf(amax, 1e-4f);
+        float raw = amax * (1.0f / 448.0f);
+        uint32_t bits = __float_as_uint(raw);
+        int exp = static_cast<int>((bits >> 23) & 0xFFu);
+        if ((bits & 0x7FFFFFu) != 0) exp += 1;
+        exp = max(1, min(254, exp));
+        uint8_t e8m0 = static_cast<uint8_t>(exp);
+        float inv_s = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
         float scaled = fmaxf(-448.0f, fminf(448.0f, val * inv_s));
         dst_row[col] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3));
         if (lane == 0) {
@@ -1240,17 +1234,14 @@ __global__ void rmsnorm_act_quant_mxfp8_swizzled_kernel(
         for (int off = 16; off > 0; off >>= 1) {
             amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFFu, amax, off));
         }
-        uint8_t e8m0 = 127;
-        float inv_s = 1.0f;
-        if (amax > 0.0f) {
-            float raw = amax * (1.0f / 448.0f);
-            uint32_t bits = __float_as_uint(raw);
-            int exp = static_cast<int>((bits >> 23) & 0xFFu);
-            if ((bits & 0x7FFFFFu) != 0) exp += 1;
-            exp = max(1, min(254, exp));
-            e8m0 = static_cast<uint8_t>(exp);
-            inv_s = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
-        }
+        amax = fmaxf(amax, 1e-4f);
+        float raw = amax * (1.0f / 448.0f);
+        uint32_t bits = __float_as_uint(raw);
+        int exp = static_cast<int>((bits >> 23) & 0xFFu);
+        if ((bits & 0x7FFFFFu) != 0) exp += 1;
+        exp = max(1, min(254, exp));
+        uint8_t e8m0 = static_cast<uint8_t>(exp);
+        float inv_s = __uint_as_float(static_cast<uint32_t>(254 - exp) << 23);
         float scaled = fmaxf(-448.0f, fminf(448.0f, val * inv_s));
         dst_row[col] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(scaled, __NV_SATFINITE, __NV_E4M3));
         if (lane == 0) {

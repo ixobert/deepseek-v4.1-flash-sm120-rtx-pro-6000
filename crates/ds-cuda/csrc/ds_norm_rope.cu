@@ -2178,6 +2178,7 @@ __global__ void kv_norm_rope_scatter_strided_bf16_kernel(
 // via 32-slot even-pair ring buffer in kv_state_f32/sc_state_f32 ([max_batch, 32, head_dim]).
 static constexpr int COMP_STATE_RING = 32;
 
+template <bool WRITE_STATE>
 __global__ void compressor_pool_norm_bf16_kernel(
     const float* __restrict__ comp_kv_f32,
     const float* __restrict__ comp_sc_f32,
@@ -2195,6 +2196,9 @@ __global__ void compressor_pool_norm_bf16_kernel(
     int tid = threadIdx.x; // 0..255 (256 pairs = 512 dims)
     int dim2 = head_dim >> 1;
     int pos = pos_ids[tok];
+    if constexpr (!WRITE_STATE) {
+        if (compress_ratio == 2 && (pos & 1) == 0) return;
+    }
     int seq_slot = seq_slots[tok];
 
     float2 kv_val = (tid < dim2)
@@ -2209,11 +2213,10 @@ __global__ void compressor_pool_norm_bf16_kernel(
         int pair_ring = (pos >> 1) & (COMP_STATE_RING - 1);
         size_t state_off = (static_cast<size_t>(seq_slot) * COMP_STATE_RING + pair_ring) * head_dim;
         if (slot == 0) {
-            // For small batches (<=64, decode/DSpark verify), always write every even pair to the
-            // 32-slot rollback ring. For large prefill chunks (>64), only persist dangling even
-            // tokens whose odd partner is NOT at tok+1 so parallel blocks never race on pair_ring.
-            bool partner_in_batch = (tok + 1 < n_tokens && seq_slots[tok + 1] == seq_slot && pos_ids[tok + 1] == pos + 1);
-            if (n_tokens <= COMP_STATE_RING * 2 || !partner_in_batch) {
+            if constexpr (WRITE_STATE) {
+                // Small batches (n_tokens <= 62, incl. all decode/DSpark verify steps):
+                // every even pair in a sequence maps to a distinct pair_ring mod 32, so writing
+                // directly into the 32-slot rollback ring is race-free and supports rollback.
                 if (tid < dim2) {
                     reinterpret_cast<float2*>(kv_state_f32 + state_off)[tid] = kv_val;
                     reinterpret_cast<float2*>(sc_state_f32 + state_off)[tid] = sc_val;
@@ -2267,6 +2270,39 @@ __global__ void compressor_pool_norm_bf16_kernel(
         float2 wf = __bfloat1622float2(w2[tid]);
         reinterpret_cast<__nv_bfloat162*>(out_latent_bf16 + static_cast<size_t>(tok) * head_dim)[tid] =
             __floats2bfloat162_rn(kv_val.x * inv_rms * wf.x, kv_val.y * inv_rms * wf.y);
+    }
+}
+
+// Companion epilogue for n_tokens > 62 (compress_ratio == 2): runs on the same stream strictly
+// after read-only compressor_pool_norm_bf16_kernel<false> so trailing dangling even tokens
+// (`!partner_in_batch`) never race with CTA tok=0 on aliased pair_ring = (pos >> 1) & 31 slots.
+__global__ void compressor_persist_dangling_even_kernel(
+    const float* __restrict__ comp_kv_f32,
+    const float* __restrict__ comp_sc_f32,
+    float* __restrict__ kv_state_f32,
+    float* __restrict__ sc_state_f32,
+    const int32_t* __restrict__ pos_ids,
+    const int32_t* __restrict__ seq_slots,
+    int n_tokens,
+    int head_dim) {
+    int tid = threadIdx.x;
+    int dim2 = head_dim >> 1;
+    for (int tok = static_cast<int>(blockIdx.x); tok < n_tokens; tok += static_cast<int>(gridDim.x)) {
+        int pos = pos_ids[tok];
+        if ((pos & 1) != 0) continue;
+        int seq_slot = seq_slots[tok];
+        bool partner_in_batch = (tok + 1 < n_tokens
+            && seq_slots[tok + 1] == seq_slot
+            && pos_ids[tok + 1] == pos + 1);
+        if (partner_in_batch) continue;
+        if (tid < dim2) {
+            int pair_ring = (pos >> 1) & (COMP_STATE_RING - 1);
+            size_t state_off = (static_cast<size_t>(seq_slot) * COMP_STATE_RING + pair_ring) * head_dim;
+            reinterpret_cast<float2*>(kv_state_f32 + state_off)[tid] =
+                reinterpret_cast<const float2*>(comp_kv_f32 + static_cast<size_t>(tok) * head_dim)[tid];
+            reinterpret_cast<float2*>(sc_state_f32 + state_off)[tid] =
+                reinterpret_cast<const float2*>(comp_sc_f32 + static_cast<size_t>(tok) * head_dim)[tid];
+        }
     }
 }
 
@@ -4389,7 +4425,10 @@ struct alignas(128) IdxTc5SharedSmem {
     uint16_t s_k[3][16][129][8]; // 99,072 B (3 stages x 128 keys x 128 dims)
     float    s_w[8][32];         // 1,024 B
     int      s_clens[8];
-    int      s_slot0;
+    int      s_slots[8];
+    int      s_pass_slots[8];
+    int      s_pass_max_clen[8];
+    int      s_n_slot_passes;
     int      s_max_clen;
     int      s_any_active;
     uint64_t mbar_mma[2];
@@ -4430,20 +4469,50 @@ indexer_score_tc5_shared_m128n256_kernel(
         htc_mbar_init(htc_u32(&sm.mbar_kfree[0]), 1);
         htc_mbar_init(htc_u32(&sm.mbar_kfree[1]), 1);
         htc_mbar_init(htc_u32(&sm.mbar_kfree[2]), 1);
-        int slot0 = seq_slots[q_base], mx = 0, act = 0;
+        int slot0 = seq_slots[q_base], same = 1, mx = 0, act = 0;
         for (int i = 0; i < 8; ++i) {
             int cl = 0;
+            int sl = slot0;
             if (i < q_count) {
+                sl = seq_slots[q_base + i];
+                if (sl != slot0) same = 0;
                 int pos = pos_ids[q_base + i];
                 cl = (pos >= 0) ? min((pos + 1) / compress_ratio, max_comp_len) : 0;
             }
+            sm.s_slots[i] = sl;
             sm.s_clens[i] = cl;
             if (cl > mx) mx = cl;
             if (cl > index_topk) act = 1;
         }
-        sm.s_slot0 = slot0;
         sm.s_max_clen = mx;
         sm.s_any_active = act;
+        if (same) {
+            sm.s_n_slot_passes = act ? 1 : 0;
+            sm.s_pass_slots[0] = slot0;
+            sm.s_pass_max_clen[0] = mx;
+        } else {
+            int n_passes = 0;
+            for (int i = 0; i < q_count; ++i) {
+                int cl = sm.s_clens[i];
+                if (cl <= index_topk) continue;
+                int sl = sm.s_slots[i];
+                int found = -1;
+                for (int j = 0; j < n_passes; ++j) {
+                    if (sm.s_pass_slots[j] == sl) {
+                        found = j;
+                        break;
+                    }
+                }
+                if (found >= 0) {
+                    if (cl > sm.s_pass_max_clen[found]) sm.s_pass_max_clen[found] = cl;
+                } else {
+                    sm.s_pass_slots[n_passes] = sl;
+                    sm.s_pass_max_clen[n_passes] = cl;
+                    ++n_passes;
+                }
+            }
+            sm.s_n_slot_passes = n_passes;
+        }
     }
     __syncthreads();
     const uint32_t tmem = sm.tmem_base;
@@ -4455,7 +4524,6 @@ indexer_score_tc5_shared_m128n256_kernel(
         return;
     }
 
-    const int max_clen = sm.s_max_clen;
     const float scale = 1.0f / 64.0f;
     if (tid < 256) {
         int qi = tid >> 5, hi = tid & 31;
@@ -4477,121 +4545,143 @@ indexer_score_tc5_shared_m128n256_kernel(
         }
     }
     hc_cp_async_commit();
-
-    const uint4* k_seq4 = reinterpret_cast<const uint4*>(
-        index_k_cache + static_cast<size_t>(sm.s_slot0) * max_comp_len * 128);
-    auto load_k128 = [&](int t_base, int stg) {
-        #pragma unroll
-        for (int rb = 0; rb < 128; rb += 32) {
-            int r = rb + r_sub;
-            if (t_base + r < max_clen) {
-                itc_cp16_ca(&sm.s_k[stg][k8][r][0], k_seq4 + static_cast<size_t>(t_base + r) * 16 + k8);
-            } else {
-                *reinterpret_cast<uint4*>(&sm.s_k[stg][k8][r][0]) = zero4;
-            }
-        }
-        hc_cp_async_commit();
-    };
-
-    const int t_first = k_split * 128;
-    const int t_step = k_splits * 128;
-    const int n_iters = (max_clen - t_first + t_step - 1) / t_step;
-
-    if (n_iters > 0) load_k128(t_first, 0);
-    if (n_iters > 1) load_k128(t_first + t_step, 1);
-
-    if (n_iters > 1) hc_cp_async_wait<1>();
-    else hc_cp_async_wait<0>();
-    asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
     __syncthreads();
 
     const int q0_l = wg * 2, q1_l = wg * 2 + 1;
     const int cl0 = sm.s_clens[q0_l], cl1 = sm.s_clens[q1_l];
-    const bool act0 = (q0_l < q_count) && (cl0 > index_topk);
-    const bool act1 = (q1_l < q_count) && (cl1 > index_topk);
+    const bool q0_valid = (q0_l < q_count) && (cl0 > index_topk);
+    const bool q1_valid = (q1_l < q_count) && (cl1 > index_topk);
     float w0[32], w1[32];
     #pragma unroll
     for (int h = 0; h < 32; ++h) { w0[h] = sm.s_w[q0_l][h]; w1[h] = sm.s_w[q1_l][h]; }
-    float* sc0 = act0 ? (score_scratch + static_cast<size_t>(q_base + q0_l) * score_stride) : nullptr;
-    float* sc1 = act1 ? (score_scratch + static_cast<size_t>(q_base + q1_l) * score_stride) : nullptr;
+    float* sc0 = q0_valid ? (score_scratch + static_cast<size_t>(q_base + q0_l) * score_stride) : nullptr;
+    float* sc1 = q1_valid ? (score_scratch + static_cast<size_t>(q_base + q1_l) * score_stride) : nullptr;
 
     const uint32_t idesc = htc_idesc(128, 256, 0, 0);
     const uint32_t row_off_tmem = (static_cast<uint32_t>(lw * 32) << 16) + static_cast<uint32_t>(wg * 64);
     const int k_local = lw * 32 + lane;
+    const int t_first = k_split * 128;
+    const int t_step = k_splits * 128;
 
     uint32_t ph_mma[2] = {0u, 0u};
     uint32_t ph_kfree[3] = {0u, 0u, 0u};
+    const int n_slot_passes = sm.s_n_slot_passes;
 
-    if (tid == 0) {
-        #pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            htc_mma(tmem + 0u,
-                htc_sdesc(htc_u32(sm.s_k[0][ks * 2]), IDX_TC5_K128_LBO, 128),
-                htc_sdesc(htc_u32(sm.s_q[ks * 2]), IDX_TC5_Q256_LBO, 128),
-                idesc, (ks > 0) ? 1 : 0);
-        }
-        htc_commit_mbar(htc_u32(&sm.mbar_mma[0]));
-        htc_commit_mbar(htc_u32(&sm.mbar_kfree[0]));
-    }
+    for (int sp = 0; sp < n_slot_passes; ++sp) {
+        const int cur_slot = sm.s_pass_slots[sp];
+        const int max_clen = sm.s_pass_max_clen[sp];
+        if (t_first >= max_clen) continue;
 
-    for (int it = 0; it < n_iters; ++it) {
-        const int tbuf = it & 1;
-        const int nxt_tbuf = tbuf ^ 1;
-        const int nxt_it = it + 1;
-        const int p_it = it + 2;
-
-        if (p_it < n_iters) {
-            int p_stg = p_it % 3;
-            if (p_it >= 3) {
-                htc_mbar_wait(htc_u32(&sm.mbar_kfree[p_stg]), ph_kfree[p_stg]);
-                ph_kfree[p_stg] ^= 1u;
-            }
-            load_k128(t_first + p_it * t_step, p_stg);
-        }
-
-        htc_mbar_wait(htc_u32(&sm.mbar_mma[tbuf]), ph_mma[tbuf]);
-        ph_mma[tbuf] ^= 1u;
-        asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
-
-        if (nxt_it < n_iters) {
-            if (p_it < n_iters) hc_cp_async_wait<1>();
-            else hc_cp_async_wait<0>();
-            asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
-            __syncthreads();
-            if (tid == 0) {
-                int n_stg = nxt_it % 3;
-                uint32_t dst_t = tmem + static_cast<uint32_t>(nxt_tbuf * 256);
-                #pragma unroll
-                for (int ks = 0; ks < 8; ++ks) {
-                    htc_mma(dst_t,
-                        htc_sdesc(htc_u32(sm.s_k[n_stg][ks * 2]), IDX_TC5_K128_LBO, 128),
-                        htc_sdesc(htc_u32(sm.s_q[ks * 2]), IDX_TC5_Q256_LBO, 128),
-                        idesc, (ks > 0) ? 1 : 0);
+        const bool act0 = q0_valid && (sm.s_slots[q0_l] == cur_slot);
+        const bool act1 = q1_valid && (sm.s_slots[q1_l] == cur_slot);
+        const uint4* k_seq4 = reinterpret_cast<const uint4*>(
+            index_k_cache + static_cast<size_t>(cur_slot) * max_comp_len * 128);
+        auto load_k128 = [&](int t_base, int stg) {
+            #pragma unroll
+            for (int rb = 0; rb < 128; rb += 32) {
+                int r = rb + r_sub;
+                if (t_base + r < max_clen) {
+                    itc_cp16_ca(&sm.s_k[stg][k8][r][0], k_seq4 + static_cast<size_t>(t_base + r) * 16 + k8);
+                } else {
+                    *reinterpret_cast<uint4*>(&sm.s_k[stg][k8][r][0]) = zero4;
                 }
-                htc_commit_mbar(htc_u32(&sm.mbar_mma[nxt_tbuf]));
-                htc_commit_mbar(htc_u32(&sm.mbar_kfree[n_stg]));
             }
+            hc_cp_async_commit();
+        };
+
+        const int n_iters = (max_clen - t_first + t_step - 1) / t_step;
+
+        load_k128(t_first, 0);
+        if (n_iters > 1) load_k128(t_first + t_step, 1);
+
+        if (n_iters > 1) hc_cp_async_wait<1>();
+        else hc_cp_async_wait<0>();
+        asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+        __syncthreads();
+
+        if (tid == 0) {
+            #pragma unroll
+            for (int ks = 0; ks < 8; ++ks) {
+                htc_mma(tmem + 0u,
+                    htc_sdesc(htc_u32(sm.s_k[0][ks * 2]), IDX_TC5_K128_LBO, 128),
+                    htc_sdesc(htc_u32(sm.s_q[ks * 2]), IDX_TC5_Q256_LBO, 128),
+                    idesc, (ks > 0) ? 1 : 0);
+            }
+            htc_commit_mbar(htc_u32(&sm.mbar_mma[0]));
+            htc_commit_mbar(htc_u32(&sm.mbar_kfree[0]));
         }
 
-        const int t_idx = t_first + it * t_step + k_local;
-        const uint32_t cur_base = tmem + static_cast<uint32_t>(tbuf * 256) + row_off_tmem;
-        if (act0) {
-            float d[32];
-            itc_ld32(d, cur_base);
-            float s = 0.0f;
-            #pragma unroll
-            for (int h = 0; h < 32; ++h) s = fmaf(fmaxf(d[h], 0.0f), w0[h], s);
-            if (t_idx < cl0) sc0[t_idx] = s;
+        for (int it = 0; it < n_iters; ++it) {
+            const int tbuf = it & 1;
+            const int nxt_tbuf = tbuf ^ 1;
+            const int nxt_it = it + 1;
+            const int p_it = it + 2;
+
+            if (p_it < n_iters) {
+                int p_stg = p_it % 3;
+                if (p_it >= 3) {
+                    htc_mbar_wait(htc_u32(&sm.mbar_kfree[p_stg]), ph_kfree[p_stg]);
+                    ph_kfree[p_stg] ^= 1u;
+                }
+                load_k128(t_first + p_it * t_step, p_stg);
+            }
+
+            htc_mbar_wait(htc_u32(&sm.mbar_mma[tbuf]), ph_mma[tbuf]);
+            ph_mma[tbuf] ^= 1u;
+            asm volatile("tcgen05.fence::after_thread_sync;\n" ::: "memory");
+
+            if (nxt_it < n_iters) {
+                if (p_it < n_iters) hc_cp_async_wait<1>();
+                else hc_cp_async_wait<0>();
+                asm volatile("fence.proxy.async.shared::cta;\n" ::: "memory");
+                __syncthreads();
+                if (tid == 0) {
+                    int n_stg = nxt_it % 3;
+                    uint32_t dst_t = tmem + static_cast<uint32_t>(nxt_tbuf * 256);
+                    #pragma unroll
+                    for (int ks = 0; ks < 8; ++ks) {
+                        htc_mma(dst_t,
+                            htc_sdesc(htc_u32(sm.s_k[n_stg][ks * 2]), IDX_TC5_K128_LBO, 128),
+                            htc_sdesc(htc_u32(sm.s_q[ks * 2]), IDX_TC5_Q256_LBO, 128),
+                            idesc, (ks > 0) ? 1 : 0);
+                    }
+                    htc_commit_mbar(htc_u32(&sm.mbar_mma[nxt_tbuf]));
+                    htc_commit_mbar(htc_u32(&sm.mbar_kfree[n_stg]));
+                }
+            }
+
+            const int t_idx = t_first + it * t_step + k_local;
+            const uint32_t cur_base = tmem + static_cast<uint32_t>(tbuf * 256) + row_off_tmem;
+            if (act0) {
+                float d[32];
+                itc_ld32(d, cur_base);
+                float s = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 32; ++h) s = fmaf(fmaxf(d[h], 0.0f), w0[h], s);
+                if (t_idx < cl0) sc0[t_idx] = s;
+            }
+            if (act1) {
+                float d[32];
+                itc_ld32(d, cur_base + 32u);
+                float s = 0.0f;
+                #pragma unroll
+                for (int h = 0; h < 32; ++h) s = fmaf(fmaxf(d[h], 0.0f), w1[h], s);
+                if (t_idx < cl1) sc1[t_idx] = s;
+            }
+            if (it + 2 < n_iters) __syncthreads();
         }
-        if (act1) {
-            float d[32];
-            itc_ld32(d, cur_base + 32u);
-            float s = 0.0f;
-            #pragma unroll
-            for (int h = 0; h < 32; ++h) s = fmaf(fmaxf(d[h], 0.0f), w1[h], s);
-            if (t_idx < cl1) sc1[t_idx] = s;
+
+        if (sp + 1 < n_slot_passes) {
+            // Drain remaining mbar_kfree arrivals and wait for all warpgroup TMEM loads
+            // before the next distinct sequence slot overwrites s_k and tmem.
+            int drain_start = max(0, n_iters - 3);
+            for (int d_it = drain_start; d_it < n_iters; ++d_it) {
+                int d_stg = d_it % 3;
+                htc_mbar_wait(htc_u32(&sm.mbar_kfree[d_stg]), ph_kfree[d_stg]);
+                ph_kfree[d_stg] ^= 1u;
+            }
+            __syncthreads();
         }
-        if (it + 2 < n_iters) __syncthreads();
     }
 
     __syncthreads();
@@ -5507,7 +5597,24 @@ int ds_compressor_pool_norm_bf16(
     float eps,
     ds_stream_t stream) {
     if (n_tokens <= 0) return 0;
-    compressor_pool_norm_bf16_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
+    auto st = static_cast<cudaStream_t>(stream);
+    if (compress_ratio == 2 && n_tokens > COMP_STATE_RING * 2 - 2) {
+        // Large / packed prefill batches (>62 tokens) can alias pair_ring = (pos >> 1) & 31
+        // between CTA tok=0 (odd read) and CTA tok=L-1 (dangling even write). Keep pass 1
+        // strictly read-only on kv_state_f32/sc_state_f32, then persist dangling even tokens
+        // in pass 2 on the same stream.
+        compressor_pool_norm_bf16_kernel<false><<<n_tokens, 256, 0, st>>>(
+            comp_kv_f32, comp_sc_f32, norm_w, kv_state_f32, sc_state_f32,
+            pos_ids, seq_slots, out_latent_bf16, n_tokens, head_dim, compress_ratio, eps);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+        int persist_blocks = min(n_tokens, 256);
+        compressor_persist_dangling_even_kernel<<<persist_blocks, 256, 0, st>>>(
+            comp_kv_f32, comp_sc_f32, kv_state_f32, sc_state_f32,
+            pos_ids, seq_slots, n_tokens, head_dim);
+        return static_cast<int>(cudaGetLastError());
+    }
+    compressor_pool_norm_bf16_kernel<true><<<n_tokens, 256, 0, st>>>(
         comp_kv_f32, comp_sc_f32, norm_w, kv_state_f32, sc_state_f32,
         pos_ids, seq_slots, out_latent_bf16, n_tokens, head_dim, compress_ratio, eps);
     return static_cast<int>(cudaGetLastError());
@@ -6200,23 +6307,18 @@ __device__ __forceinline__ void block_compute_dist_params(
 
     int bstar = s_bstar;
     if (bstar >= HIST_BINS - 1) {
-        out_tau = out_max - HIST_RANGE * temp;
-        double ns = 0.0;
-        for (int i = tid; i < vocab; i += SAMPLE_THREADS) {
-            float v = row[i];
-            if (isfinite(v) && v >= out_tau) {
-                ns += static_cast<double>(expf((v - out_max) * out_inv_t));
-            }
-        }
-        out_nuc_sum = block_sum_f64(ns, s_warp);
+        // Mass inside [0, HIST_RANGE) is below top_p * sum_exp; keep full support
+        // so tau and nuc_sum match identically without clipping tail mass.
+        out_tau = -INFINITY;
+        out_nuc_sum = sum_exp;
         return;
     }
 
-    // Pass 3: 256-bin sub-histogram inside ONLY the single crossing bin [d_lo, d_hi]
-    // (width 24*T/255 -> refined to 24*T/65025 = 0.00037*T, exact to 3.7e-4 T in 1 pass!).
+    // Pass 3: 256-bin sub-histogram inside ONLY the single crossing bin [d_lo, d_hi)
+    // (width 24*T/255 -> refined across 256 equal sub-bins to 24*T/65280 = 0.00037*T!).
     float d_lo = static_cast<float>(bstar) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
     float d_hi = static_cast<float>(bstar + 1) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
-    float sub_scale = static_cast<float>(HIST_BINS - 1) / fmaxf(d_hi - d_lo, 1e-7f);
+    float sub_scale = static_cast<float>(HIST_BINS) / fmaxf(d_hi - d_lo, 1e-7f);
     if (tid < HIST_BINS) s_hist[tid] = 0.0;
     __syncthreads();
 
@@ -6246,7 +6348,9 @@ __device__ __forceinline__ void block_compute_dist_params(
                 break;
             }
         }
-        float d_cut = d_lo + static_cast<float>(sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS - 1));
+        float d_cut = (sstar >= HIST_BINS - 1)
+            ? d_hi
+            : (d_lo + static_cast<float>(sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS)));
         s_tau_final = out_max - d_cut * temp;
         s_nuc_final = cum;
     }
@@ -7291,12 +7395,14 @@ __global__ void __launch_bounds__(256, 4) mb_hist_find_bstar_kernel(
     }
     __syncthreads();
     if (tid == 0) {
+        (void)temps;
         int bstar = s_bstar;
         ws->row_bstar[r] = bstar;
         ws->row_prefix_bstar[r] = s_prefix;
         if (bstar >= HIST_BINS - 1) {
-            float temp = mb_load_param(temps, param_mode, r);
-            ws->meta[r].tau = ws->meta[r].max_val - HIST_RANGE * temp;
+            // Mass in [0, HIST_RANGE) is below top_p * row_sum; include tail mass so
+            // tau and nuc_sum (already set to full row_sum) have identical support.
+            ws->meta[r].tau = -INFINITY;
         }
     }
 }
@@ -7319,7 +7425,7 @@ __global__ void __launch_bounds__(MB_THREADS, 4) mb_subhist_s1_kernel(
     const float* row = mb_row_ptr(a_logits, b_logits, n_a, r, vocab);
     float d_lo = static_cast<float>(bstar) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
     float d_hi = static_cast<float>(bstar + 1) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
-    float sub_scale = static_cast<float>(HIST_BINS - 1) / fmaxf(d_hi - d_lo, 1e-7f);
+    float sub_scale = static_cast<float>(HIST_BINS) / fmaxf(d_hi - d_lo, 1e-7f);
 
     __shared__ unsigned long long s_sub[HIST_BINS];
     s_sub[tid] = 0ULL;
@@ -7427,7 +7533,9 @@ __global__ void __launch_bounds__(256, 4) mb_subhist_finalize_kernel(
         float temp = mb_load_param(temps, param_mode, r);
         float d_lo = static_cast<float>(bstar) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
         float d_hi = static_cast<float>(bstar + 1) * (HIST_RANGE / static_cast<float>(HIST_BINS - 1));
-        float d_cut = d_lo + static_cast<float>(s_sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS - 1));
+        float d_cut = (s_sstar >= HIST_BINS - 1)
+            ? d_hi
+            : (d_lo + static_cast<float>(s_sstar + 1) * ((d_hi - d_lo) / static_cast<float>(HIST_BINS)));
         ws->meta[r].tau = ws->meta[r].max_val - d_cut * temp;
         unsigned long long nuc_u64 = (s_cum > 0ULL) ? s_cum : sum_u64;
         ws->meta[r].nuc_sum = static_cast<double>(nuc_u64) * MB_FX_INV_D;

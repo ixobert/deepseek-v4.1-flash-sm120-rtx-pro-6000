@@ -2,9 +2,19 @@
 #include "ds_kernels.h"
 
 __device__ __forceinline__ float sqrt_softplus(float x) {
-    // Branchless exact softplus + single MUFU.SQRT (ZERO CALL.REL, ZERO BSSY/BSYNC!)
-    float sp = fmaxf(x, 0.0f) + __logf(1.0f + __expf(-fabsf(x)));
-    return sqrtf(sp);
+    // Numerically stable sqrt(log(1 + exp(x))) across the full FP32 domain under --use_fast_math:
+    // uses Cody-Waite FP32 range reduction for x < -16 so relative error stays < 3e-7 without
+    // premature zero flush or MUFU.EX2 mul-rounding drift.
+    if (x > 20.0f) return sqrtf(x);
+    if (x <= -210.0f) return 0.0f;
+    if (x < -16.0f) {
+        float hx = 0.5f * x;
+        float k = rintf(hx * 1.4426950408889634f);
+        float r = fmaf(-k, 0.693145751953125f, hx);
+        r = fmaf(-k, 1.428606765330187e-6f, r);
+        return ldexpf(expf(r), __float2int_rn(k));
+    }
+    return sqrtf(log1pf(expf(x)));
 }
 
 // Specialized zero-stack-frame 100%-register warp-parallel Top-6 over 384 experts!

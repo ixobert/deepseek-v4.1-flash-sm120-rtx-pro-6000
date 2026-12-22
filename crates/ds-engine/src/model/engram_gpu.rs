@@ -266,6 +266,17 @@ impl GpuEngramShard {
         }))
     }
 
+    /// Synchronize both the high-priority decode and normal-priority prefill streams owned by
+    /// this shard before releasing GDDR7 cache slabs or target buffers (C2).
+    ///
+    /// # Errors
+    /// Propagates the first CUDA stream synchronization error, if any.
+    pub fn sync_streams(&self) -> Result<()> {
+        let hp = self.stream.sync();
+        let pf = self.prefill_stream.sync();
+        hp.and(pf)
+    }
+
     /// Build a raw non-owning handle for rank 0's `GpuEngramCoordinator`.
     pub fn handle(&self) -> GpuEngramShardHandle {
         GpuEngramShardHandle {
@@ -349,6 +360,36 @@ impl GpuEngramShardHandle {
             EngramStreamKind::PrefillBackground => (self.prefill_stream, self.prefill_done_ev),
         }
     }
+
+    /// Synchronize both the high-priority and background-prefill streams referenced by this handle.
+    ///
+    /// # Safety
+    /// The owning [`GpuEngramShard`] must still be alive so its `cudaStream_t` handles remain valid.
+    ///
+    /// # Errors
+    /// Propagates the first CUDA stream synchronization error, if any.
+    pub unsafe fn sync_streams(self) -> Result<()> {
+        let mut first_err: Option<anyhow::Error> = None;
+        for (stream_addr, label) in [
+            (self.stream, "engram_shard_handle_sync_hp_stream"),
+            (self.prefill_stream, "engram_shard_handle_sync_pf_stream"),
+        ] {
+            if stream_addr != 0 {
+                let st: ffi::DsStream = addr_ptr_mut(stream_addr);
+                // SAFETY: caller guarantees the shard owning `st` is still alive.
+                let res = check_cuda(unsafe { ffi::ds_cuda_stream_sync(st) }, label);
+                if let Err(e) = res
+                    && first_err.is_none()
+                {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
 }
 
 /// Non-owning target device buffer addresses on one rank (decode + 2 prefill ping-pong banks).
@@ -386,6 +427,21 @@ struct ShardClockDir {
     touched_sets: Vec<u32>,
     /// Deferred `(src_row_id, dst_raw_slot)` copy list so cold mmap reads run at full Rayon NVMe QD.
     pending_reads: Vec<(u32, u32)>,
+}
+
+/// Compute the 4 KiB page-aligned `(offset, len)` byte range covering `[byte_off .. byte_off + row_bytes)`.
+///
+/// When a 256-byte row starts near the end of a 4 KiB page and straddles into the next page,
+/// `len` expands to `8192` so `posix_fadvise(..., POSIX_FADV_WILLNEED)` prefetches both pages.
+#[cfg(any(unix, test))]
+#[inline]
+const fn fadvise_page_aligned_range(byte_off: usize, row_bytes: usize) -> (usize, usize) {
+    let page_off = byte_off & !4095usize;
+    let end = byte_off
+        .saturating_add(row_bytes)
+        .saturating_add(4095)
+        & !4095usize;
+    (page_off, end.saturating_sub(page_off))
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -586,11 +642,20 @@ impl ShardClockDir {
             {
                 for &(row_u32, _) in &self.pending_reads {
                     let row_u = usize::try_from(row_u32).unwrap_or(0);
-                    let page_off = (w_base + row_u * HEAD_DIM) & !4095usize;
-                    if let Ok(off_i64) = i64::try_from(page_off) {
+                    let Some(byte_off) = row_u
+                        .checked_mul(HEAD_DIM)
+                        .and_then(|off| w_base.checked_add(off))
+                    else {
+                        continue;
+                    };
+                    let (page_off, advise_len) = fadvise_page_aligned_range(byte_off, HEAD_DIM);
+                    if advise_len > 0
+                        && let (Ok(off_i64), Ok(len_i64)) =
+                            (i64::try_from(page_off), i64::try_from(advise_len))
+                    {
                         // SAFETY: `w_fd` is the open shard fd and `posix_fadvise` is advisory.
                         unsafe {
-                            let _ = posix_fadvise(w_fd, off_i64, 4096, POSIX_FADV_WILLNEED);
+                            let _ = posix_fadvise(w_fd, off_i64, len_i64, POSIX_FADV_WILLNEED);
                         }
                     }
                 }
@@ -1387,6 +1452,41 @@ mod tests {
             h.stream_and_event(EngramStreamKind::PrefillBackground),
             (0x2000, 0x4000),
             "PrefillBackground must select prefill_stream and prefill_done_ev"
+        );
+    }
+
+    #[test]
+    fn fadvise_page_aligned_range_covers_straddling_rows() {
+        // Aligned row at start of page 0 -> single 4 KiB page.
+        assert_eq!(
+            fadvise_page_aligned_range(0, HEAD_DIM),
+            (0, 4096),
+            "row at offset 0 fits in one 4 KiB page"
+        );
+        // Row ending exactly at byte 4096 (3840..4096) -> still single 4 KiB page.
+        assert_eq!(
+            fadvise_page_aligned_range(4096 - HEAD_DIM, HEAD_DIM),
+            (0, 4096),
+            "row ending on page boundary fits in one 4 KiB page"
+        );
+        // Row starting at 3841 (straddles 1 byte into page 1) -> must span 8 KiB (both pages).
+        assert_eq!(
+            fadvise_page_aligned_range(4096 - HEAD_DIM + 1, HEAD_DIM),
+            (0, 8192),
+            "row straddling by 1 byte must advise both pages"
+        );
+        // Unaligned safetensors header base + row near end of page 10 -> spans pages 10 and 11.
+        let base = 10 * 4096 + 4000;
+        assert_eq!(
+            fadvise_page_aligned_range(base, HEAD_DIM),
+            (10 * 4096, 8192),
+            "straddling row on arbitrary page must cover both pages"
+        );
+        // Row starting exactly at next page boundary -> single 4 KiB page.
+        assert_eq!(
+            fadvise_page_aligned_range(11 * 4096, HEAD_DIM),
+            (11 * 4096, 4096),
+            "row at next page boundary fits in one 4 KiB page"
         );
     }
 }

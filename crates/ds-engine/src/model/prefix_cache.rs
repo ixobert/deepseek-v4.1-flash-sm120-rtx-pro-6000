@@ -866,6 +866,35 @@ impl Gb300ModelRunner {
         use_tail_ring: bool,
         donor_comp_slot: Option<usize>,
     ) -> Result<bool> {
+        let res = self.restore_prefix_snapshot_apply_inner(
+            seq_slot,
+            snap,
+            best_len,
+            best_exact,
+            use_tail_ring,
+            donor_comp_slot,
+        );
+        if res.is_err() {
+            // Drain any in-flight async H2D/D2D copies off `prefix_bounce_u16` before error recovery
+            // reuses the pinned bounce buffer on a subsequent restore (H3).
+            let _ = self.stream.sync();
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "prefix restore copies window KV, MTP window KV, compressor state, and compressed KV/indexer slabs in one stream pass"
+    )]
+    fn restore_prefix_snapshot_apply_inner(
+        &mut self,
+        seq_slot: usize,
+        snap: &PrefixSnapshot,
+        best_len: usize,
+        best_exact: bool,
+        use_tail_ring: bool,
+        donor_comp_slot: Option<usize>,
+    ) -> Result<bool> {
         let n_layers = self.layers.len();
         let max_b = self.scratch.max_batch;
         let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
@@ -1245,6 +1274,34 @@ impl Gb300ModelRunner {
     /// into one or more peer `dst_slots` on this rank (1.8 TB/s local VRAM, ~0.25 ms at 64K
     /// instead of ~55 ms/slot redundant PCIe H2D!).
     pub(super) fn clone_slot_prefix_d2d_apply(
+        &mut self,
+        src_slot: usize,
+        dst_slots: &[usize],
+        best_len: usize,
+        copy_comp_state: bool,
+        copy_mtp: bool,
+        skip_comp_mask: u64,
+    ) -> Result<()> {
+        let res = self.clone_slot_prefix_d2d_apply_inner(
+            src_slot,
+            dst_slots,
+            best_len,
+            copy_comp_state,
+            copy_mtp,
+            skip_comp_mask,
+        );
+        if res.is_err() {
+            // Drain any in-flight async D2D copies before error recovery resets/reuses slots (H3).
+            let _ = self.stream.sync();
+        }
+        res
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "D2D prefix broadcast copies window KV, MTP window KV, compressor state, and compressed KV/indexer slabs in one stream pass"
+    )]
+    fn clone_slot_prefix_d2d_apply_inner(
         &mut self,
         src_slot: usize,
         dst_slots: &[usize],

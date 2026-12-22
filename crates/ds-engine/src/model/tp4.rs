@@ -47,6 +47,7 @@ pub(super) enum TpCmd {
         top_ps: Vec<f32>,
         rng_states: Vec<u64>,
         allgather_logits: bool,
+        engram_epoch: u32,
     },
     ForwardRealVerifyProbB6 {
         token_ids: [u32; 6],
@@ -56,12 +57,14 @@ pub(super) enum TpCmd {
         temperature: f32,
         top_p: f32,
         rng_state: u64,
+        engram_epoch: u32,
     },
     ForwardRealPrefillStep {
         token_ids: Vec<u32>,
         pos_ids: Vec<i32>,
         seq_slots: Vec<i32>,
         engram_histories: Vec<[i64; 3]>,
+        engram_epoch: u32,
     },
     ForwardRealPrefillLarge {
         seq_slot: i32,
@@ -269,6 +272,7 @@ impl TpFollowers {
                                 top_ps,
                                 mut rng_states,
                                 allgather_logits,
+                                engram_epoch,
                             } => runner
                                 .forward_real_step_impl(
                                     &token_ids,
@@ -279,6 +283,7 @@ impl TpFollowers {
                                     &top_ps,
                                     &mut rng_states,
                                     allgather_logits,
+                                    Some(engram_epoch),
                                 )
                                 .map(|_| ()),
                             TpCmd::ForwardRealVerifyProbB6 {
@@ -289,8 +294,9 @@ impl TpFollowers {
                                 temperature,
                                 top_p,
                                 mut rng_state,
+                                engram_epoch,
                             } => runner
-                                .forward_real_verify_prob_b6(
+                                .forward_real_verify_prob_b6_impl(
                                     &token_ids,
                                     &pos_ids,
                                     &seq_slots,
@@ -298,6 +304,7 @@ impl TpFollowers {
                                     temperature,
                                     top_p,
                                     &mut rng_state,
+                                    Some(engram_epoch),
                                 )
                                 .map(|_| ()),
                             TpCmd::ForwardRealPrefillStep {
@@ -305,11 +312,13 @@ impl TpFollowers {
                                 pos_ids,
                                 seq_slots,
                                 engram_histories,
-                            } => runner.forward_real_prefill_step(
+                                engram_epoch,
+                            } => runner.forward_real_prefill_step_impl(
                                 &token_ids,
                                 &pos_ids,
                                 &seq_slots,
                                 &engram_histories,
+                                Some(engram_epoch),
                             ),
                             TpCmd::ForwardRealPrefillLarge {
                                 seq_slot,
@@ -490,6 +499,19 @@ impl TpFollowers {
     #[inline]
     pub(super) fn engram_sinks(&self) -> &[FollowerEngramSink] {
         &self.engram_sinks
+    }
+
+    /// Clear non-owning follower GPU Engram shard & target handles after disabling GDDR7 Engram
+    /// across the TP world so stale CUDA handles cannot be touched on a repeat disable (C2).
+    pub(super) fn clear_engram_gpu_shards(&mut self) {
+        for sink in &mut self.engram_sinks {
+            sink.gpu_shard = None;
+            sink.dev_targets = engram_gpu::RankEngramDevTargets {
+                decode_dev: [0, 0],
+                prefill_dev: [[0, 0], [0, 0]],
+                prefill_done_ev: [0, 0],
+            };
+        }
     }
 
     /// Dispatch a command to all follower threads without waiting for completion yet.
