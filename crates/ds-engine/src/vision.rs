@@ -1513,6 +1513,7 @@ mod tests {
                     arena_busy: bool,
                     arena_cursor: u8,
                     encoding_key: u64,
+                    layers_done: u8,
                     pinned: &[u64]| {
             let mut p_sorted = pinned.to_vec();
             p_sorted.sort_unstable();
@@ -1528,38 +1529,52 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join(",");
             format!(
-                r#"{{"state":{{"cache":[{c_str}],"arenaBusy":{arena_busy},"arenaCursor":{arena_cursor},"encodingKey":{encoding_key},"pinned":[{p_str}],"arenaViolation":false}}}}"#
+                r#"{{"state":{{"cache":[{c_str}],"arenaBusy":{arena_busy},"arenaCursor":{arena_cursor},"encodingKey":{encoding_key},"layersDone":{layers_done},"pinned":[{p_str}],"arenaViolation":false}}}}"#
             )
         };
 
+        // `Layers = 2` in `specs/VisionCache.cfg`: an encode is parked, runs two slices, finishes.
         // Init
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Miss img 1 -> encode -> insert
-        trace.push(snap(&cache, true, 1, 1, &pinned));
+        trace.push(snap(&cache, false, 0, 0, 0, &pinned));
+        // Miss img 1 -> parked -> slice, slice -> insert
+        trace.push(snap(&cache, true, 1, 1, 0, &pinned));
+        trace.push(snap(&cache, true, 1, 1, 1, &pinned));
+        trace.push(snap(&cache, true, 1, 1, 2, &pinned));
         cache.push_back(1);
         pinned.push(1);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Miss img 2 -> encode -> insert
-        trace.push(snap(&cache, true, 1, 2, &pinned));
+        trace.push(snap(&cache, false, 0, 0, 0, &pinned));
+        // Miss img 2 -> parked -> slice, slice -> insert
+        trace.push(snap(&cache, true, 1, 2, 0, &pinned));
+        trace.push(snap(&cache, true, 1, 2, 1, &pinned));
+        trace.push(snap(&cache, true, 1, 2, 2, &pinned));
         cache.push_back(2);
         pinned.push(2);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Cache hit on img 1 -> promote to MRU (no arena touch!)
+        trace.push(snap(&cache, false, 0, 0, 0, &pinned));
+        // Miss img 3 -> parked -> one slice
+        trace.push(snap(&cache, true, 1, 3, 0, &pinned));
+        trace.push(snap(&cache, true, 1, 3, 1, &pinned));
+        // Cache hit on img 1 while img 3 is parked between two slices -> promote to MRU
+        // (no arena touch, the parked encode is left alone)
         let pos = cache.iter().position(|&k| k == 1).unwrap();
         let k = cache.remove(pos).unwrap();
         cache.push_back(k);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Miss img 3 -> evict LRU (img 2, still pinned via Arc!) -> insert img 3
-        trace.push(snap(&cache, true, 1, 3, &pinned));
+        trace.push(snap(&cache, true, 1, 3, 1, &pinned));
+        // The request of img 3 goes away -> abort: arena freed and reset, cache untouched
+        trace.push(snap(&cache, false, 0, 0, 0, &pinned));
+        // Miss img 3 again -> parked -> slice, slice -> evict LRU (img 2, still pinned via Arc!)
+        // -> insert img 3
+        trace.push(snap(&cache, true, 1, 3, 0, &pinned));
+        trace.push(snap(&cache, true, 1, 3, 1, &pinned));
+        trace.push(snap(&cache, true, 1, 3, 2, &pinned));
         if cache.len() >= cap {
             cache.pop_front();
         }
         cache.push_back(3);
         pinned.push(3);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
+        trace.push(snap(&cache, false, 0, 0, 0, &pinned));
         // Release pin on evicted img 2
         pinned.retain(|&x| x != 2);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
+        trace.push(snap(&cache, false, 0, 0, 0, &pinned));
 
         let tmp = std::env::temp_dir().join("ds_vision_cache_conform.jsonl");
         let mut f = std::fs::File::create(&tmp).expect("create trace file");
@@ -1781,5 +1796,154 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Sliced encode on the real weights (`$KOPT_OUT/img`, as `kopt_vis_encode_real`): the budgeted
+    /// steps the scheduler takes, an encode parked and dropped, and a second image taking the arena
+    /// from a parked one. Every result must equal the one-layer-per-step `encode_image` of the same
+    /// image byte for byte, and the stream must be idle whenever a step has returned. Prints
+    /// `KOPT_VIS_SLICED` lines. Skips without a checkpoint.
+    #[test]
+    fn kopt_vis_encode_sliced() {
+        use super::{EncodeStep, VISION_SLICE_BUDGET, image_content_hash};
+        use std::time::{Duration, Instant};
+
+        let Ok(out) = std::env::var("KOPT_OUT") else {
+            eprintln!("KOPT_VIS_SLICED skip: KOPT_OUT is not set");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
+        if !dir.join("model.safetensors.index.json").exists() {
+            eprintln!("KOPT_VIS_SLICED skip: no checkpoint at {}", dir.display());
+            return;
+        }
+        let pick_a = std::env::var("KOPT_VIS_A").unwrap_or_else(|_| "f_small".to_owned());
+        let pick_b = std::env::var("KOPT_VIS_B").unwrap_or_else(|_| "a_text".to_owned());
+        let load = |needle: &str| {
+            let path = std::fs::read_dir(format!("{out}/img"))
+                .expect("image folder")
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .find(|p| p.file_stem().and_then(|s| s.to_str()).is_some_and(|s| s.contains(needle)))
+                .expect("test image");
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("img").to_owned();
+            let img = ds_frontend::preprocess_image_bytes(&std::fs::read(&path).expect("read image"))
+                .expect("preprocess");
+            let base: Option<Vec<u16>> = std::fs::read(format!("{out}/{stem}.emb.base.bin"))
+                .ok()
+                .map(|raw| raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
+            (stem, img, base)
+        };
+        let (name_a, img_a, base_a) = load(&pick_a);
+        let (name_b, img_b, base_b) = load(&pick_b);
+        let key_a = image_content_hash(&img_a);
+        let key_b = image_content_hash(&img_b);
+        assert_ne!(key_a, key_b, "the test needs two different images");
+
+        let store = super::SafetensorsStore::open(&dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
+            .expect("open checkpoint");
+        let dev = ds_cuda::Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let vis = super::VisionState::load(&store, &stream)
+            .expect("load vision weights")
+            .expect("checkpoint has a vision tower");
+        let emb = |enc: &super::EncodedImage, img: &ds_frontend::PreparedImage| -> Vec<u16> {
+            enc.data.staging.aligner_slice()[..img.n_llm_h * img.n_llm_w * super::ds41::HIDDEN_SIZE].to_vec()
+        };
+        let layers = super::ds41::VISION_NUM_LAYERS;
+
+        // Reference: the blocking wrapper (one layer per step), also against the stored baseline.
+        let ref_a = emb(&vis.encode_image(&img_a, &stream).expect("encode a"), &img_a);
+        let ref_b = emb(&vis.encode_image(&img_b, &stream).expect("encode b"), &img_b);
+        println!(
+            "KOPT_VIS_SLICED reference a={name_a} same_as_base={:?} b={name_b} same_as_base={:?}",
+            base_a.as_ref().map(|b| b[..] == ref_a[..]),
+            base_b.as_ref().map(|b| b[..] == ref_b[..]),
+        );
+
+        // 1. The scheduler's steps: `VISION_SLICE_BUDGET` each, parked in between.
+        for (name, img, key, reference) in
+            [(&name_a, &img_a, key_a, &ref_a), (&name_b, &img_b, key_b, &ref_b)]
+        {
+            vis.evict_cache_to_bytes(0);
+            assert!(vis.encode_cached(img, key).expect("cache probe").is_none());
+            let mut steps = 0usize;
+            let mut worst = Duration::ZERO;
+            let mut last_layers = 0usize;
+            let (enc, stats) = loop {
+                let t = Instant::now();
+                let step = vis.encode_image_step(img, key, &stream, VISION_SLICE_BUDGET).expect("step");
+                worst = worst.max(t.elapsed());
+                steps += 1;
+                assert!(stream.is_idle().expect("stream query"), "a step returned with work still queued");
+                match step {
+                    EncodeStep::Ready { image, stats } => break (image, stats.expect("a real encode has stats")),
+                    EncodeStep::Pending { layers_done } => {
+                        assert!(layers_done > last_layers && layers_done < layers, "a slice runs at least one layer");
+                        last_layers = layers_done;
+                        assert_eq!(vis.encode_in_flight(), Some((key, layers_done)));
+                    }
+                }
+            };
+            assert_eq!(vis.encode_in_flight(), None, "a finished encode leaves the arena free");
+            assert_eq!(usize::try_from(stats.slices).expect("slices"), steps);
+            let same = emb(&enc, img)[..] == reference[..];
+            println!(
+                "KOPT_VIS_SLICED budgeted img={name} patches={} steps={steps} gpu_ms={:.1} wall_ms={:.1} worst_step_ms={:.2} budget_ms={} identical={same}",
+                stats.patches,
+                stats.gpu.as_secs_f64() * 1e3,
+                stats.wall.as_secs_f64() * 1e3,
+                worst.as_secs_f64() * 1e3,
+                VISION_SLICE_BUDGET.as_millis(),
+            );
+            assert!(same, "budgeted slices changed the encoder output of {name}");
+            assert!(vis.encode_cached(img, key).expect("cache probe").is_some(), "the finished encode is cached");
+        }
+
+        // 2. Park image A after two layers, then drop it (its request went away).
+        vis.evict_cache_to_bytes(0);
+        for want in 1..=2usize {
+            let step = vis.encode_image_step(&img_a, key_a, &stream, Duration::ZERO).expect("step a");
+            assert!(matches!(step, EncodeStep::Pending { layers_done } if layers_done == want));
+        }
+        assert_eq!(vis.encode_in_flight(), Some((key_a, 2)));
+        assert!(vis.abort_encode(), "a parked encode is dropped");
+        assert!(!vis.abort_encode(), "nothing left to drop");
+        assert_eq!(vis.encode_in_flight(), None);
+        assert!(vis.encode_cached(&img_a, key_a).expect("cache probe").is_none(), "an aborted encode is not cached");
+        let after_abort = emb(&vis.encode_image(&img_a, &stream).expect("encode a after abort"), &img_a);
+        let abort_same = after_abort[..] == ref_a[..];
+        println!("KOPT_VIS_SLICED park_abort img={name_a} parked_layers=2 identical_after_restart={abort_same}");
+        assert!(abort_same, "an encode restarted after an abort differs");
+
+        // 3. Image A parked after three layers, then image B asks for the one arena: A is dropped,
+        //    B starts at its first layer; both must still come out identical.
+        vis.evict_cache_to_bytes(0);
+        for _ in 0..3 {
+            let _ = vis.encode_image_step(&img_a, key_a, &stream, Duration::ZERO).expect("step a");
+        }
+        assert_eq!(vis.encode_in_flight(), Some((key_a, 3)));
+        let step = vis.encode_image_step(&img_b, key_b, &stream, Duration::ZERO).expect("step b");
+        assert!(matches!(step, EncodeStep::Pending { layers_done: 1 }));
+        assert_eq!(vis.encode_in_flight(), Some((key_b, 1)), "the arena now holds image B at layer 1");
+        let b_after = emb(&vis.encode_image(&img_b, &stream).expect("finish b"), &img_b);
+        assert!(vis.encode_cached(&img_a, key_a).expect("cache probe").is_none(), "the dropped encode of A is not cached");
+        let a_after = emb(&vis.encode_image(&img_a, &stream).expect("encode a again"), &img_a);
+        let (b_same, a_same) = (b_after[..] == ref_b[..], a_after[..] == ref_a[..]);
+        println!("KOPT_VIS_SLICED arena_takeover dropped={name_a} at_layer=3 then={name_b} identical_b={b_same} identical_a_restarted={a_same}");
+        assert!(b_same && a_same, "an encode after an arena takeover differs");
+
+        // 4. A cached image costs no step and leaves a parked encode of another image alone.
+        vis.evict_cache_to_bytes(0);
+        let _ = vis.encode_image(&img_b, &stream).expect("cache b");
+        let _ = vis.encode_image_step(&img_a, key_a, &stream, Duration::ZERO).expect("park a");
+        let hit = vis.encode_image_step(&img_b, key_b, &stream, Duration::ZERO).expect("hit b");
+        let hit_ok = matches!(hit, EncodeStep::Ready { stats: None, .. });
+        let parked_kept = vis.encode_in_flight() == Some((key_a, 1));
+        println!("KOPT_VIS_SLICED cache_hit_beside_parked hit_without_kernels={hit_ok} parked_encode_kept={parked_kept}");
+        assert!(hit_ok && parked_kept);
+        assert!(vis.abort_encode());
     }
 }

@@ -90,6 +90,9 @@ Admit(s) ==
 
 \* Lane selects Prefill (`lane::step` when has_prefill /\ (~has_decode \/ laneTurn = "prefill")).
 \* Advances an intermediate prefill chunk (stays in "prefill").
+\* One slice of an image encode (`scheduler.rs`: `needs_image_encode` + `encode_images_step`) is
+\* this same action: the slot stays in "prefill", no KV moves, and the turn passes to decode, so a
+\* multi-slice encode is bounded by `NoDecodeStarvation` exactly like a multi-chunk prompt.
 PrefillChunk(s) ==
   /\ slotPhase[s] = "prefill"
   /\ (DecodeSlots = {} \/ laneTurn = "prefill")

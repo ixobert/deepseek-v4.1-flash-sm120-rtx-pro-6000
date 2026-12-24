@@ -4894,4 +4894,160 @@ mod tests {
             "sequence slot must be returned to free_slots"
         );
     }
+
+    /// One active request for the prefill-turn selection tests: `prefill_idx` of an 8-token prompt
+    /// (8 = prompt fully in KV, decoding), optionally carrying one image with content hash
+    /// `image_hash` that is or is not encoded yet.
+    fn seq_for_pick(
+        prefill_idx: usize,
+        image_hash: Option<[u64; 2]>,
+        images_encoded_done: bool,
+    ) -> (ActiveSeq, flume::Receiver<StreamEvent>) {
+        let (tx, rx) = flume::unbounded();
+        let images: Vec<ds_frontend::PreparedImage> = image_hash
+            .iter()
+            .map(|_| ds_frontend::PreparedImage {
+                start: 1,
+                patches_bf16: Vec::new(),
+                n_vit_h: 0,
+                n_vit_w: 0,
+                n_llm_h: 0,
+                n_llm_w: 0,
+                types: vec![0; 4],
+                img_idxs: vec![-1; 4],
+            })
+            .collect();
+        let image_keys: Vec<crate::vision::ImageSpanKey> = image_hash
+            .iter()
+            .map(|&hash| crate::vision::ImageSpanKey { start: 1, end: 5, hash })
+            .collect();
+        let seq = ActiveSeq {
+            req: GenerationRequest {
+                request_id: "pick".into(),
+                prompt_tokens: vec![1; 8],
+                max_output_tokens: 4,
+                temperature: 0.0,
+                top_p: 1.0,
+                seed: None,
+                ignore_eos: false,
+                has_tools: false,
+                thinking_enabled: false,
+                images,
+
+                structured_output: None,
+            },
+            tx,
+            readout_spec: None,
+            readout_tx: None,
+            stop_token_ids: Vec::new(),
+            kv_blocks: Vec::new(),
+            reserved_decode_blocks: 0,
+            cached_tokens: 0,
+            seq_slot: 0,
+            prefill_idx,
+            engram_hist: [2; 3],
+            pos: prefill_idx,
+            generated: 0,
+            last_token: 1,
+            rng_state: 0,
+            queued_at: Instant::now(),
+            started_at: Instant::now(),
+            first_token_at: None,
+            last_token_at: None,
+            prompt_stats_sent: false,
+            scripted_chunks: None,
+            encoded_images: Vec::new(),
+            images_encoded_done,
+            prefix_checked: true,
+            image_keys,
+
+            constraint: None,
+        };
+        (seq, rx)
+    }
+
+    #[test]
+    fn encode_turn_pick_is_furthest_first_without_images() {
+        let (a, _ra) = seq_for_pick(0, None, false);
+        let (b, _rb) = seq_for_pick(5, None, false);
+        let (c, _rc) = seq_for_pick(3, None, false);
+        let (d, _rd) = seq_for_pick(8, None, false); // decoding: never picked
+        let active = vec![a, b, c, d];
+        assert_eq!(pick_prefill_seq(&active, false, None), 1);
+        assert_eq!(
+            pick_prefill_seq(&active, true, None),
+            1,
+            "with no image request the turn after a slice is still furthest-first"
+        );
+        // Nothing prefilling: row 0, the same neutral answer the loop used before.
+        let (e, _re) = seq_for_pick(8, None, false);
+        assert_eq!(pick_prefill_seq(&[e], false, None), 0);
+    }
+
+    #[test]
+    fn encode_turn_is_followed_by_a_turn_for_a_request_that_needs_no_encoder() {
+        let (img, _ri) = seq_for_pick(6, Some([7, 7]), false); // furthest, still encoding
+        let (text, _rt) = seq_for_pick(2, None, false);
+        let (cached_img, _rc) = seq_for_pick(1, Some([9, 9]), true); // images already encoded
+        let active = vec![img, text, cached_img];
+        assert!(needs_image_encode(&active[0]));
+        assert!(!needs_image_encode(&active[1]));
+        assert!(!needs_image_encode(&active[2]), "an encoded request prefills like text");
+        assert_eq!(pick_prefill_seq(&active, false, Some([7, 7])), 0, "encoder turn");
+        assert_eq!(
+            pick_prefill_seq(&active, true, Some([7, 7])),
+            1,
+            "the turn after a slice goes to the furthest request that needs no encoder"
+        );
+        // Only image requests are prefilling: the encode keeps its turns, nothing idles.
+        let (img_only, _r2) = seq_for_pick(6, Some([7, 7]), false);
+        let (decoding, _r3) = seq_for_pick(8, None, false);
+        let active = vec![decoding, img_only];
+        assert_eq!(pick_prefill_seq(&active, true, Some([7, 7])), 1);
+    }
+
+    #[test]
+    fn encode_turn_stays_with_the_parked_owner_until_its_request_is_gone() {
+        let mut kv = PagedKvAllocator::new(8);
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut reserved_decode_blocks = 0usize;
+        let (owner, owner_rx) = seq_for_pick(0, Some([1, 1]), false);
+        let (newer, _newer_rx) = seq_for_pick(4, Some([2, 2]), false); // furthest, other image
+        let (text, _text_rx) = seq_for_pick(7, None, false); // furthest of all, no image
+        let mut active = vec![owner, newer];
+
+        // Nothing parked: furthest-first picks the newer request.
+        assert_eq!(parked_encode_owner(&active, None), None);
+        assert_eq!(pick_prefill_seq(&active, false, None), 1);
+        // The owner's image is parked in the arena: it keeps the encoder turn although the newer
+        // request is further into its prompt.
+        assert_eq!(parked_encode_owner(&active, Some([1, 1])), Some(0));
+        assert_eq!(pick_prefill_seq(&active, false, Some([1, 1])), 0);
+        // A request that needs no encoder is not redirected to the owner.
+        active.push(text);
+        assert_eq!(pick_prefill_seq(&active, false, Some([1, 1])), 2);
+        active.pop();
+
+        // The owner's client disconnects: the prune removes it, the parked encode has no owner
+        // (the loop then drops it), and the newer request gets the encoder.
+        drop(owner_rx);
+        prune_cancelled_active(
+            &mut active,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            None,
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
+        );
+        assert_eq!(active.len(), 1);
+        assert_eq!(parked_encode_owner(&active, Some([1, 1])), None, "orphaned encode");
+        assert_eq!(pick_prefill_seq(&active, false, Some([1, 1])), 0);
+
+        // An owner that finished its images, or its prompt, no longer owns a parked encode.
+        let (done, _rd) = seq_for_pick(0, Some([3, 3]), true);
+        let (decoding, _rdd) = seq_for_pick(8, Some([3, 3]), false);
+        assert_eq!(parked_encode_owner(&[done, decoding], Some([3, 3])), None);
+    }
 }

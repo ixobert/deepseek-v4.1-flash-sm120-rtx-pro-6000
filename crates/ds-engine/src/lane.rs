@@ -303,6 +303,22 @@ mod tests {
             turn_str(s.turn),
             lane_str(s.chosen),
         ));
+        // An image-encoder slice for slot 2 is the same `PrefillChunk` transition: the slot stays
+        // in prefill and the very next tick is decode again.
+        s = step(s, both_lanes());
+        assert_eq!(s.chosen, Lane::Prefill);
+        lines.push(format!(
+            r#"{{"action":"PrefillChunk","params":[2],"state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":1}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
+        s = step(s, both_lanes());
+        assert_eq!(s.chosen, Lane::Decode);
+        lines.push(format!(
+            r#"{{"action":"DecodeBatched","state":{{"laneTurn":"{}","lastLane":"{}","prefillStreak":0}}}}"#,
+            turn_str(s.turn),
+            lane_str(s.chosen),
+        ));
         // Abort slot 2 mid-prefill, then complete slot 1
         lines.push(r#"{"action":"AbortSlot","params":[2],"state":{"prefillStreak":0}}"#.into());
         lines.push(r#"{"action":"CompleteDecode","params":[1],"state":{"kvFree":6,"totalReserved":0}}"#.into());
