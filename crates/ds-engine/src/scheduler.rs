@@ -664,6 +664,14 @@ impl EngineHandle {
                 let mut reserved_decode_blocks: usize = 0;
                 let mut step_arena = BumpArena::new(4 * 1024 * 1024);
                 let mut slot_dspark_synced = [false; MAX_RUNNER_TOKENS];
+                // Consecutive plain decode steps taken by a slot while it is out of sync with the
+                // draft model (a prefix restore that brought no draft-model state, followed by
+                // fewer than a sliding window of freshly prefilled tokens). Every plain step also
+                // writes the draft model's KV for its position (`overlap_dspark_seed` in
+                // `model/layers.rs`), so after a full sliding window of them the draft window is
+                // valid again and the slot may draft. Without this a slot that starts out of sync
+                // never drafts, and keeps every stream batched with it from drafting too.
+                let mut slot_plain_steps_unsynced = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_steps = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_drafts = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
@@ -839,6 +847,7 @@ impl EngineHandle {
                                     let seq = &mut active[i];
                                     seq.prefix_checked = true;
                                     slot_dspark_synced[seq.seq_slot] = false;
+                                    slot_plain_steps_unsynced[seq.seq_slot] = 0;
                                     slot_dspark_steps[seq.seq_slot] = 0;
                                     slot_dspark_drafts[seq.seq_slot] = 0;
                                     slot_dspark_accepted[seq.seq_slot] = 0;
@@ -1826,6 +1835,7 @@ impl EngineHandle {
 
                                 // Batched decode step for all ready decoding sequences
                                 let nb = decode_indices.len();
+                                let plain_step_writes_draft_kv = r.has_dspark() && nb <= runner_max_batch;
                                 let trace_on = crate::trace_dump::is_trace_active();
                                 let trace_t0 = if trace_on { Some(Instant::now()) } else { None };
                                 let trace_dspark_synced = decode_indices
@@ -1866,6 +1876,7 @@ impl EngineHandle {
                                     // overlap_dspark_seed runs for all b in 1..=runner_max_batch behind Layer 39 LM head!
                                     if !r.has_dspark() || nb > runner_max_batch {
                                         slot_dspark_synced[seq.seq_slot] = false;
+                                        slot_plain_steps_unsynced[seq.seq_slot] = 0;
                                     }
                                 }
                                 // Stage per-row llguidance allowed-token bitmasks when any sequence is constrained.
@@ -1932,6 +1943,14 @@ impl EngineHandle {
                                             seq.engram_hist[2] = cid;
                                             seq.pos += 1;
                                             seq.rng_state = batch_rngs[bi];
+                                            let sl = seq.seq_slot;
+                                            if plain_step_writes_draft_kv && !slot_dspark_synced[sl] {
+                                                slot_plain_steps_unsynced[sl] += 1;
+                                                if slot_plain_steps_unsynced[sl] >= ds41::SLIDING_WINDOW {
+                                                    slot_dspark_synced[sl] = true;
+                                                    slot_plain_steps_unsynced[sl] = 0;
+                                                }
+                                            }
                                         }
                                         drop(batch_tids);
                                         drop(batch_pos);
