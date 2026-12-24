@@ -1100,7 +1100,7 @@ impl EngineHandle {
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
                                 if needs_image_encode(&active[p_idx]) {
                                     // One encoder slice (whole `ViT` layers within
-                                    // `VISION_SLICE_BUDGET`, at least one) is a prefill-lane turn of
+                                    // `vision_slice_budget()`, at least one) is a prefill-lane turn of
                                     // its own: `prefill_idx` does not move, the lane machine has
                                     // already handed the next turn to decode, and the turn ends
                                     // here. Images the cache has cost no turn.

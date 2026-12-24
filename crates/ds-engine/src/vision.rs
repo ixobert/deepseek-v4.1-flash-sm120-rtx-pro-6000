@@ -478,6 +478,21 @@ pub struct EncodeStats {
 /// longer than this is a slice of its own.
 pub const VISION_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// The slice budget in force: `DS_VISION_SLICE_MS` (whole milliseconds, read once at the first
+/// encode) or `VISION_SLICE_BUDGET`. `0` gives one layer per slice; a value above the encode
+/// time gives the fewest slices (the first slice is always one layer).
+pub fn vision_slice_budget() -> std::time::Duration {
+    static BUDGET: std::sync::OnceLock<std::time::Duration> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let budget = std::env::var("DS_VISION_SLICE_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .map_or(VISION_SLICE_BUDGET, std::time::Duration::from_millis);
+        tracing::info!(slice_budget_ms = budget.as_millis(), "vision encode slice budget");
+        budget
+    })
+}
+
 /// Outcome of one `Gb300ModelRunner::encode_images_step` over the images of one request.
 #[derive(Debug, Clone, Copy)]
 pub struct ImagesStep {
@@ -1825,7 +1840,7 @@ mod tests {
     /// a stored dump to compare the reference with). Skips without a checkpoint.
     #[test]
     fn kopt_vis_encode_sliced() {
-        use super::{EncodeStep, VISION_SLICE_BUDGET, image_content_hash};
+        use super::{EncodeStep, image_content_hash, vision_slice_budget};
         use std::time::{Duration, Instant};
 
         let Ok(out) = std::env::var("KOPT_OUT") else {
@@ -1886,9 +1901,9 @@ mod tests {
         );
 
         // 1. Budgeted steps, parked in between: zero (one layer per step), the scheduler's
-        //    `VISION_SLICE_BUDGET`, and whatever `KOPT_VIS_BUDGETS_MS` lists (`max` = unbounded).
+        //    `vision_slice_budget()`, and whatever `KOPT_VIS_BUDGETS_MS` lists (`max` = unbounded).
         let budgets: Vec<(String, Duration)> = std::env::var("KOPT_VIS_BUDGETS_MS")
-            .unwrap_or_else(|_| format!("0,4,{},max", VISION_SLICE_BUDGET.as_millis()))
+            .unwrap_or_else(|_| format!("0,4,{},max", vision_slice_budget().as_millis()))
             .split(',')
             .filter_map(|t| {
                 let t = t.trim();

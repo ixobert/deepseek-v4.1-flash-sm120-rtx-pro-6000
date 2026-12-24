@@ -186,7 +186,7 @@ impl Gb300ModelRunner {
     ///
     /// `out` holds the images encoded so far, in prompt order, and is appended to. Images the
     /// cache already has are resolved without the card. For the first image it does not have,
-    /// one slice of `VISION_SLICE_BUDGET` runs on the step stream and is waited for, so the
+    /// one slice of `vision_slice_budget()` runs on the step stream and is waited for, so the
     /// scheduling thread is held for one slice and never for a whole encode; the caller ends its
     /// turn after a slice so another lane or another request runs before the next one.
     ///
@@ -205,7 +205,7 @@ impl Gb300ModelRunner {
         min_pos: usize,
         out: &mut Vec<crate::vision::EncodedImage>,
     ) -> Result<crate::vision::ImagesStep> {
-        use crate::vision::{EncodeStep, ImagesStep, VISION_SLICE_BUDGET, image_content_hash};
+        use crate::vision::{EncodeStep, ImagesStep, image_content_hash, vision_slice_budget};
         let needed: Vec<&ds_frontend::PreparedImage> = images
             .iter()
             .filter(|img| img.start.saturating_add(img.types.len()) > min_pos)
@@ -255,7 +255,7 @@ impl Gb300ModelRunner {
         {
             flight.set_layer(u8::try_from(layers_done).ok());
         }
-        let step = vis.encode_image_step(img, key, &self.stream, VISION_SLICE_BUDGET);
+        let step = vis.encode_image_step(img, key, &self.stream, vision_slice_budget());
         drop(flight);
         let slice = t0.elapsed();
         let step = match step {
