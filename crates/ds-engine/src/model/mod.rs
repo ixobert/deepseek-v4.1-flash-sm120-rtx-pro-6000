@@ -5101,6 +5101,18 @@ impl Gb300ModelRunner {
         if !self.prefill_async_in_flight {
             return Ok(());
         }
+        // `DS_PROFILE_STEP=1`: split this flush into the wait for the cards to finish the chunk that
+        // was launched without waiting, the drain of the window blocks to host memory, and the whole
+        // call including the follower ranks. A prefix save starts with this flush, and the save's own
+        // `PROFILE_PREFIX_SAVE` timer starts only after it.
+        let prof_t0 = {
+            static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let on = self.tp.rank == 0
+                && *PROF_STEP.get_or_init(|| std::env::var_os("DS_PROFILE_STEP").is_some());
+            on.then(std::time::Instant::now)
+        };
+        let mut sync_us = 0u128;
+        let mut drain_us = 0u128;
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::FlushAsyncPrefill)?;
         }
@@ -5108,6 +5120,9 @@ impl Gb300ModelRunner {
             let fg = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::FlushAsyncPrefill, 0);
             fg.set_subop(FlightSubop::StreamSync);
             self.stream.sync()?;
+            if let Some(t0) = prof_t0 {
+                sync_us = t0.elapsed().as_micros();
+            }
             if let Some(ref mut ps) = self.prefill_scratch {
                 for bank in &mut ps.input_banks {
                     bank.in_flight = false;
@@ -5116,6 +5131,9 @@ impl Gb300ModelRunner {
             }
             fg.set_subop(FlightSubop::WinBounceDrain);
             self.flush_pending_win_blocks()?;
+            if let Some(t0) = prof_t0 {
+                drain_us = t0.elapsed().as_micros().saturating_sub(sync_us);
+            }
             self.prefill_async_in_flight = false;
             Ok(())
         })();
@@ -5124,6 +5142,14 @@ impl Gb300ModelRunner {
         } else {
             Ok(())
         };
+        if let Some(t0) = prof_t0 {
+            info!(
+                sync_us,
+                drain_us,
+                total_us = t0.elapsed().as_micros(),
+                "PROFILE_FLUSH_ASYNC_PREFILL"
+            );
+        }
         local_res.and(f_res)
     }
 
