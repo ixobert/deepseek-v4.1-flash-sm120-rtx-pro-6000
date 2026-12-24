@@ -926,3 +926,40 @@
                 .is_err()
         );
     }
+
+    #[test]
+    fn prefix_thp_policy_follows_env_override_then_kernel_defrag_mode() {
+        // Pure prefix-cache hugepage policy checks (deterministic, zero env mutation, zero sysfs read).
+        // Each string is the sysfs `defrag` file as the kernel prints it, selected mode in brackets.
+        let always = Some("[always] defer defer+madvise madvise never\n");
+        let defer = Some("always [defer] defer+madvise madvise never\n");
+        let defer_madvise = Some("always defer [defer+madvise] madvise never\n");
+        let madvise = Some("always defer defer+madvise [madvise] never\n");
+        let never = Some("always defer defer+madvise madvise [never]\n");
+        let unbracketed = Some("always defer defer+madvise madvise never\n");
+        let unknown = Some("always [deferred] never\n");
+
+        // Blocking modes (direct reclaim + compaction on first touch) never request hugepages.
+        assert!(!should_request_prefix_thp(None, always));
+        assert!(!should_request_prefix_thp(None, defer_madvise));
+        assert!(!should_request_prefix_thp(None, madvise));
+
+        // Non-blocking modes keep the request.
+        assert!(should_request_prefix_thp(None, defer));
+        assert!(should_request_prefix_thp(None, never));
+
+        // An unreadable, empty, unbracketed, or unknown mode is treated as blocking.
+        assert!(!should_request_prefix_thp(None, None));
+        assert!(!should_request_prefix_thp(None, Some("")));
+        assert!(!should_request_prefix_thp(None, unbracketed));
+        assert!(!should_request_prefix_thp(None, unknown));
+
+        // `DS_PREFIX_THP=1` / `=0` override the kernel mode; any other value falls through to it.
+        assert!(should_request_prefix_thp(Some("1"), madvise));
+        assert!(should_request_prefix_thp(Some(" 1\n"), None));
+        assert!(!should_request_prefix_thp(Some("0"), defer));
+        assert!(!should_request_prefix_thp(Some("0"), never));
+        assert!(!should_request_prefix_thp(Some("auto"), madvise));
+        assert!(should_request_prefix_thp(Some("auto"), defer));
+        assert!(should_request_prefix_thp(Some(""), defer));
+    }

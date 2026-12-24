@@ -1942,9 +1942,56 @@ impl WinBlockBouncePool {
     }
 }
 
-/// Allocates a `u16` buffer whose `len` slots are *uninitialised* capacity, backed by 2 MiB
-/// transparent hugepages (`MADV_HUGEPAGE`) for buffers >= 2 MiB, eliminating the single-threaded
-/// zero-fill and 4 KiB page-fault churn before a full-buffer parallel memcpy.
+/// Pure policy deciding whether prefix-cache snapshot buffers (`WindowBlock`s and the tail ring)
+/// request transparent hugepages with `MADV_HUGEPAGE`.
+///
+/// `DS_PREFIX_THP=1` forces the request and `DS_PREFIX_THP=0` forbids it. Any other value leaves
+/// the decision to the selected (bracketed) mode of `/sys/kernel/mm/transparent_hugepage/defrag`:
+/// only `defer` and `never` let the first touch of an advised buffer fall back to 4 KiB pages
+/// at once. Under `always`, `defer+madvise`, and `madvise` that first touch enters direct reclaim
+/// and compaction on the faulting thread, so those modes, an unreadable file, and an unknown mode
+/// all answer `false`.
+#[inline]
+#[must_use]
+pub(crate) fn should_request_prefix_thp(env_thp: Option<&str>, defrag_modes: Option<&str>) -> bool {
+    match env_thp.map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => defrag_modes
+            .and_then(|modes| {
+                modes
+                    .split_whitespace()
+                    .find_map(|mode| mode.strip_prefix('[')?.strip_suffix(']'))
+            })
+            .is_some_and(|selected| matches!(selected, "defer" | "never")),
+    }
+}
+
+/// Resolves [`should_request_prefix_thp`] once per process from `DS_PREFIX_THP` and the kernel's
+/// defrag mode at that moment, and logs the outcome so the host shows which path was taken.
+#[must_use]
+fn prefix_thp_requested() -> bool {
+    static REQUESTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REQUESTED.get_or_init(|| {
+        let env_thp = std::env::var("DS_PREFIX_THP").ok();
+        let defrag_modes =
+            std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag").ok();
+        let requested = should_request_prefix_thp(env_thp.as_deref(), defrag_modes.as_deref());
+        info!(
+            requested,
+            ds_prefix_thp = env_thp.as_deref().unwrap_or("unset"),
+            defrag = defrag_modes.as_deref().map_or("unreadable", str::trim),
+            "prefix-cache snapshot buffers: MADV_HUGEPAGE policy resolved"
+        );
+        requested
+    })
+}
+
+/// Allocates a `u16` buffer whose `len` slots are *uninitialised* capacity, eliminating the
+/// single-threaded zero-fill before a full-buffer parallel memcpy. Buffers >= 2 MiB are backed by
+/// 2 MiB transparent hugepages (`MADV_HUGEPAGE`) only when [`prefix_thp_requested`] allows it:
+/// under a blocking defrag mode the first touch of an advised buffer stalls the scheduler thread
+/// in direct compaction, which costs far more than the 4 KiB page faults it was meant to save.
 ///
 /// The vector comes back with `len` of capacity and **no** element: [`fill_u16_vec`] initialises
 /// the range before `Vec::set_len` promotes the length, so no uninitialised element is ever
@@ -1953,7 +2000,7 @@ impl WinBlockBouncePool {
 fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
     let v = Vec::with_capacity(len);
     let bytes = len * std::mem::size_of::<u16>();
-    if bytes >= 2 * 1024 * 1024 {
+    if bytes >= 2 * 1024 * 1024 && prefix_thp_requested() {
         unsafe extern "C" {
             fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
         }
@@ -4215,6 +4262,8 @@ impl Gb300ModelRunner {
     ) -> Result<Self> {
         let active_slots = max_active_slots.clamp(1, max_batch.max(1));
         tune_glibc_allocator_once();
+        // Resolve and log the prefix-cache hugepage policy at load instead of inside the first save.
+        let _ = prefix_thp_requested();
         let mut dev_count = 0i32;
         // SAFETY: stack out-pointer written by `cudaGetDeviceCount`.
         let count_ok = unsafe { ffi::ds_cuda_get_device_count(&raw mut dev_count) } == 0;
