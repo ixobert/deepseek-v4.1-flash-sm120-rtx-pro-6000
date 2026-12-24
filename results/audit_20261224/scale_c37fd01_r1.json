@@ -1,0 +1,85 @@
+{
+  "url": "http://172.21.0.4:8000",
+  "greedy": false,
+  "suites": {
+    "c1_6k": {
+      "name": "c1_6k",
+      "concurrency": 1,
+      "agg_output_tps": 271.4,
+      "per_stream_decode_tps": 283.2,
+      "ttft_p50_ms": 42.7,
+      "trials": [
+        {
+          "wall_s": 0.929,
+          "total_out_tokens": 256,
+          "agg_output_tps": 275.7,
+          "per_stream_decode_tps_p50": 288.6,
+          "ttft_p50_ms": 44.8,
+          "ttft_p95_ms": 44.8,
+          "tpot_p50_ms": 3.46,
+          "avg_prompt_tokens": 6226,
+          "avg_cached_tokens": 6152
+        },
+        {
+          "wall_s": 0.959,
+          "total_out_tokens": 256,
+          "agg_output_tps": 267.1,
+          "per_stream_decode_tps_p50": 277.9,
+          "ttft_p50_ms": 40.6,
+          "ttft_p95_ms": 40.6,
+          "tpot_p50_ms": 3.6,
+          "avg_prompt_tokens": 6226,
+          "avg_cached_tokens": 6152
+        }
+      ]
+    },
+    "c8_6k": {
+      "name": "c8_6k",
+      "concurrency": 8,
+      "agg_output_tps": 733.1,
+      "per_stream_decode_tps": 102.9,
+      "ttft_p50_ms": 180.0,
+      "trials": [
+        {
+          "wall_s": 2.794,
+          "total_out_tokens": 2048,
+          "agg_output_tps": 733.1,
+          "per_stream_decode_tps_p50": 102.9,
+          "ttft_p50_ms": 180.0,
+          "ttft_p95_ms": 180.3,
+          "tpot_p50_ms": 9.72,
+          "avg_prompt_tokens": 6226,
+          "avg_cached_tokens": 6152
+        }
+      ]
+    },
+    "c16_6k": {
+      "name": "c16_6k",
+      "concurrency": 16,
+      "agg_output_tps": 963.2,
+      "per_stream_decode_tps": 63.9,
+      "ttft_p50_ms": 208.2,
+      "trials": [
+        {
+          "wall_s": 4.252,
+          "total_out_tokens": 4096,
+          "agg_output_tps": 963.2,
+          "per_stream_decode_tps_p50": 63.9,
+          "ttft_p50_ms": 208.2,
+          "ttft_p95_ms": 209.2,
+          "tpot_p50_ms": 15.64,
+          "avg_prompt_tokens": 6226,
+          "avg_cached_tokens": 6152
+        }
+      ]
+    }
+  },
+  "gates": {
+    "greedy_factual": true,
+    "python_exec": true,
+    "prefix_cache": true,
+    "p1_ttft_ms": 553.4,
+    "p2_ttft_ms": 47.3,
+    "p2_cached_tokens": 6152
+  }
+}
