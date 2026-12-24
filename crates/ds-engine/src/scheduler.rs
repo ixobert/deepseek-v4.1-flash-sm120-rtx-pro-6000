@@ -1173,15 +1173,11 @@ impl EngineHandle {
                                         stop_at = next_128;
                                     }
                                 }
-                                // Split a long prompt into turns only while another sequence is decoding
-                                // (`DS_PREFILL_TURN_MAX_TOKENS`, off by default): an idle engine keeps whole chunks.
-                                let turn_max = if active.iter().any(|s| {
-                                    seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Decoding
-                                }) {
-                                    prefill_turn_max_tokens()
-                                } else {
-                                    0
-                                };
+                                // Split a long prompt into turns (`DS_PREFILL_TURN_MAX_TOKENS`, off by default).
+                                // The plan depends only on what is left of the prompt, never on what else is
+                                // running: a split prompt and a whole one differ in the low bits, so a plan
+                                // that followed the decode lane would make results depend on other traffic.
+                                let turn_max = prefill_turn_max_tokens();
                                 let k = choose_prefill_chunk_split(stop_at - cur, max_prefill_chunk, turn_max);
                                 let is_final = cur + k >= seq_plen;
                                 // Only compute & stage llguidance logit mask on the final prefill chunk (M4).
@@ -3147,9 +3143,9 @@ fn choose_prefill_chunk(rem: usize, max_prefill_chunk: usize) -> usize {
 /// (`forward_real_prefill_large`, `k >= 2048`), which costs less per token than a smaller chunk.
 const PREFILL_SPLIT_MIN_CHUNK: usize = 2048;
 
-/// `DS_PREFILL_TURN_MAX_TOKENS` (read once; unset or 0 = off): while at least one sequence is decoding, a
-/// prompt is processed in turns of about this many tokens, so that a decode step runs between them
-/// instead of every stream waiting for the whole prompt. See [`choose_prefill_chunk_split`].
+/// `DS_PREFILL_TURN_MAX_TOKENS` (read once; unset or 0 = off): a prompt is processed in turns of about
+/// this many tokens, so that a decode step can run between them instead of every stream waiting for the
+/// whole prompt. It applies whether or not anything is decoding. See [`choose_prefill_chunk_split`].
 fn prefill_turn_max_tokens() -> usize {
     static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
@@ -3161,7 +3157,7 @@ fn prefill_turn_max_tokens() -> usize {
             tracing::info!(
                 turn_max_tokens = v.max(PREFILL_SPLIT_MIN_CHUNK),
                 min_chunk = PREFILL_SPLIT_MIN_CHUNK,
-                "prefill turn split while decoding"
+                "prefill turn split"
             );
         }
         v
@@ -3172,8 +3168,7 @@ fn prefill_turn_max_tokens() -> usize {
 /// exactly [`choose_prefill_chunk`]. Otherwise the remainder is cut into `n` near-equal chunks, with
 /// `n = min(ceil(rem / turn_max), floor(rem / PREFILL_SPLIT_MIN_CHUNK))`: no chunk is shorter than
 /// [`PREFILL_SPLIT_MIN_CHUNK`], so every chunk stays on the two-stream path, and a remainder under twice
-/// that size is never split. The plan is recomputed every turn from what is left, so it stays valid when
-/// decoding starts or stops in between.
+/// that size is never split. The plan is recomputed every turn from what is left and from nothing else.
 fn choose_prefill_chunk_split(rem: usize, max_prefill_chunk: usize, turn_max: usize) -> usize {
     let base = choose_prefill_chunk(rem, max_prefill_chunk);
     if turn_max == 0 || max_prefill_chunk < 2 * PREFILL_SPLIT_MIN_CHUNK || rem < 2 * PREFILL_SPLIT_MIN_CHUNK {
