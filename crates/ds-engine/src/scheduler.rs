@@ -1195,7 +1195,12 @@ impl EngineHandle {
                                         stop_at = next_128;
                                     }
                                 }
-                                let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
+                                // Split a long prompt into turns (`DS_PREFILL_TURN_MAX_TOKENS`, off by default).
+                                // The plan depends only on what is left of the prompt, never on what else is
+                                // running: a split prompt and a whole one differ in the low bits, so a plan
+                                // that followed the decode lane would make results depend on other traffic.
+                                let turn_max = prefill_turn_max_tokens();
+                                let k = choose_prefill_chunk_split(stop_at - cur, max_prefill_chunk, turn_max);
                                 let is_final = cur + k >= seq_plen;
                                 // Only compute & stage llguidance logit mask on the final prefill chunk (M4).
                                 let prefill_mask: Option<Vec<u32>> = if is_final {
@@ -1215,7 +1220,8 @@ impl EngineHandle {
                                 } else {
                                     let rem_after = stop_at.saturating_sub(cur + k);
                                     if rem_after >= 64 && max_prefill_chunk >= 64 {
-                                        let next_k = choose_prefill_chunk(rem_after, max_prefill_chunk);
+                                        let next_k =
+                                            choose_prefill_chunk_split(rem_after, max_prefill_chunk, turn_max);
                                         Some(&seq.req.prompt_tokens[cur + k..cur + k + next_k])
                                     } else {
                                         None
@@ -1321,6 +1327,34 @@ impl EngineHandle {
                                                 || snap_len.saturating_sub(active[p_idx].cached_tokens) >= 64;
                                             if should_save_cpu {
                                                 let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
+                                                    // The save starts by waiting for the cards to finish the chunk that
+                                                    // was launched without waiting. Record that wait as its own step:
+                                                    // it is prompt computation, not saving. (The save's own flush is then
+                                                    // a no-op; without a trace nothing changes.)
+                                                    let t_flush = Instant::now();
+                                                    let _ = r.flush_async_prefill();
+                                                    crate::trace_dump::record_engine_step(&
+                                                        crate::trace_dump::StepTraceEvent {
+                                                            dur_us: total_u64(t_flush.elapsed().as_micros()),
+                                                            kind: "prefill_flush",
+                                                            active: active.len(),
+                                                            waiting: waiting.len(),
+                                                            decode_ready: 0,
+                                                            prefill_ready: 1,
+                                                            batch: snap_len,
+                                                            pos_max: snap_len,
+                                                            prompt_tokens: plen,
+                                                            cached_tokens: active[p_idx].cached_tokens,
+                                                            temps: Vec::new(),
+                                                            dspark_synced: usize::from(save_mtp),
+                                                            dspark_emitted: 0,
+                                                            dspark_accepted: 0,
+                                                            dspark_skip_reason: None,
+                                                            draft_us: 0,
+                                                            verify_us: 0,
+                                                            node1_hbm_free_mib: None,
+                                                        },
+                                                    );
                                                     Some(Instant::now())
                                                 } else {
                                                     None
@@ -3250,6 +3284,49 @@ fn choose_prefill_chunk(rem: usize, max_prefill_chunk: usize) -> usize {
     }
 }
 
+/// A large prefill chunk at or above this size runs as two halves on two streams
+/// (`forward_real_prefill_large`, `k >= 2048`), which costs less per token than a smaller chunk.
+const PREFILL_SPLIT_MIN_CHUNK: usize = 2048;
+
+/// `DS_PREFILL_TURN_MAX_TOKENS` (read once; unset or 0 = off): a prompt is processed in turns of about
+/// this many tokens, so that a decode step can run between them instead of every stream waiting for the
+/// whole prompt. It applies whether or not anything is decoding. See [`choose_prefill_chunk_split`].
+fn prefill_turn_max_tokens() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("DS_PREFILL_TURN_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0);
+        if v > 0 {
+            tracing::info!(
+                turn_max_tokens = v.max(PREFILL_SPLIT_MIN_CHUNK),
+                min_chunk = PREFILL_SPLIT_MIN_CHUNK,
+                "prefill turn split"
+            );
+        }
+        v
+    })
+}
+
+/// [`choose_prefill_chunk`] with a turn cap. `turn_max == 0` (or a remainder that fits one turn) gives
+/// exactly [`choose_prefill_chunk`]. Otherwise the remainder is cut into `n` near-equal chunks, with
+/// `n = min(ceil(rem / turn_max), floor(rem / PREFILL_SPLIT_MIN_CHUNK))`: no chunk is shorter than
+/// [`PREFILL_SPLIT_MIN_CHUNK`], so every chunk stays on the two-stream path, and a remainder under twice
+/// that size is never split. The plan is recomputed every turn from what is left and from nothing else.
+fn choose_prefill_chunk_split(rem: usize, max_prefill_chunk: usize, turn_max: usize) -> usize {
+    let base = choose_prefill_chunk(rem, max_prefill_chunk);
+    if turn_max == 0 || max_prefill_chunk < 2 * PREFILL_SPLIT_MIN_CHUNK || rem < 2 * PREFILL_SPLIT_MIN_CHUNK {
+        return base;
+    }
+    let cap = turn_max.max(PREFILL_SPLIT_MIN_CHUNK);
+    let n = rem.div_ceil(cap).min(rem / PREFILL_SPLIT_MIN_CHUNK);
+    if n <= 1 {
+        return base;
+    }
+    rem.div_ceil(n).min(max_prefill_chunk)
+}
+
 fn compute_shared_prefix_target(
     seq_idx: usize,
     active: &[ActiveSeq],
@@ -4625,6 +4702,41 @@ mod tests {
         assert_eq!(choose_prefill_chunk(63200, 8192), 8192);
         assert_eq!(choose_prefill_chunk(15667, 8192), 8192);
         assert_eq!(choose_prefill_chunk(3799, 16), 16);
+    }
+
+    #[test]
+    fn prefill_turn_split_keeps_whole_chunks_unless_asked_and_never_goes_under_the_two_stream_size() {
+        // Off, or a remainder that cannot be cut into two chunks of 2,048: exactly today's chunk.
+        for rem in [1usize, 15, 63, 64, 1751, 2048, 4095, 4096, 8192, 12_254, 63_200] {
+            assert_eq!(choose_prefill_chunk_split(rem, 8192, 0), choose_prefill_chunk(rem, 8192));
+        }
+        for turn_max in [1usize, 1024, 2048, 3072, 4096] {
+            for rem in [1usize, 63, 64, 1751, 2048, 4095] {
+                assert_eq!(choose_prefill_chunk_split(rem, 8192, turn_max), choose_prefill_chunk(rem, 8192));
+            }
+            // A scratch too small for two such chunks is left alone.
+            assert_eq!(choose_prefill_chunk_split(63_200, 2048, turn_max), 2048);
+        }
+        assert_eq!(choose_prefill_chunk_split(4096, 8192, 2048), 2048);
+        assert_eq!(choose_prefill_chunk_split(12_254, 8192, 2048), 2451); // 5 chunks
+        assert_eq!(choose_prefill_chunk_split(12_254, 8192, 4096), 4085); // 3 chunks
+        assert_eq!(choose_prefill_chunk_split(6000, 8192, 4096), 3000);
+        assert_eq!(choose_prefill_chunk_split(6000, 8192, 1024), 3000); // a cap under 2,048 acts as 2,048
+        // Following the plan turn by turn consumes the whole remainder in chunks of 2,048..=turn_max
+        // (or under 4,096 when the cap is 2,048), and never more turns than ceil(rem / 2048).
+        for turn_max in [2048usize, 3072, 4096, 6000] {
+            for rem0 in (4096usize..40_000).step_by(487) {
+                let (mut rem, mut turns) = (rem0, 0);
+                while rem > 0 {
+                    let k = choose_prefill_chunk_split(rem, 8192, turn_max);
+                    assert!(k >= 2048 && k <= rem, "rem0={rem0} turn_max={turn_max} rem={rem} k={k}");
+                    assert!(k <= turn_max.max(4095), "rem0={rem0} turn_max={turn_max} rem={rem} k={k}");
+                    rem -= k;
+                    turns += 1;
+                }
+                assert!(turns <= rem0.div_ceil(2048));
+            }
+        }
     }
 
     #[test]

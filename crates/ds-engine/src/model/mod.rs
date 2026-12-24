@@ -1187,6 +1187,13 @@ pub struct PrefillScratch {
     pub input_bank_idx: usize,
     /// Engram gathers prefetched ahead of the strip.
     pub prefetched_engram: Option<PrefetchedEngram>,
+    /// Sum the six routed-expert rows of a token in slot order (repeatable) instead of with FP32 atomics.
+    /// `DS_PREFILL_MOE_ATOMIC=1` at load selects the atomic path.
+    pub moe_w2_ordered: bool,
+    /// `DS_PREFILL_MOE_WS=own`: a dedicated workspace for the ordered W2 rows (two halves of
+    /// [`Self::MOE_W2_OWN_HALF_BYTES`]) instead of the dead `h_hc` slab. Same arithmetic, so the two settings
+    /// must give identical bits; that comparison is how the slab reuse is checked on a loaded engine.
+    pub moe_w2_own: Option<DeviceBuf<f32>>,
     /// `HBM3e` bytys the prefill scratch occupies.
     pub approx_hbm_bytes: usize,
 }
@@ -1382,6 +1389,20 @@ impl PrefillScratch {
             ev_stage_comp_done.push(CudaEvent::new()?);
         }
 
+        let moe_w2_ordered = !std::env::var("DS_PREFILL_MOE_ATOMIC").is_ok_and(|v| v.starts_with('1'));
+        let moe_w2_own = if moe_w2_ordered && std::env::var("DS_PREFILL_MOE_WS").is_ok_and(|v| v == "own") {
+            Some(DeviceBuf::<f32>::alloc(2 * Self::MOE_W2_OWN_HALF_BYTES / 4)?)
+        } else {
+            None
+        };
+        info!(
+            moe_w2_ordered,
+            own_workspace = moe_w2_own.is_some(),
+            reused_h_hc_mib = (max_m * d * (hc - 1) * 2) >> 20,
+            extra_bytes = if moe_w2_own.is_some() { 2 * Self::MOE_W2_OWN_HALF_BYTES } else { 0 },
+            "Prefill MoE W2 reduction (ordered = fixed slot order; rows live in the dead h_hc slab unless own_workspace)"
+        );
+
         let approx_hbm_bytes = est_act_bytes + cold_stage_banks * cold_stage_per_bank * EXP_STRIDE;
 
         Ok(Self {
@@ -1436,6 +1457,8 @@ impl PrefillScratch {
             },
             input_bank_idx: 0,
             prefetched_engram: None,
+            moe_w2_ordered,
+            moe_w2_own,
             approx_hbm_bytes,
         })
     }
@@ -1451,6 +1474,41 @@ impl PrefillScratch {
     pub fn moe_act_f16_ptr(&self) -> *mut u16 {
         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
         unsafe { self.h_hc.as_ptr().cast_mut().add(self.max_m * ds41::HIDDEN_SIZE) }
+    }
+
+    /// Bytes of one half of the optional dedicated W2 workspace (the launcher uses at most 48 MiB per window).
+    pub const MOE_W2_OWN_HALF_BYTES: usize = 48 << 20;
+
+    /// Workspace `(ptr, bytes)` for the ordered W2 reduction of an `m`-token routed `MoE` call: whatever the
+    /// activations at `moe_act` leave unused up to the end of the dead `h_hc` region that ends at `region_end`.
+    /// Null (atomic path) when `DS_PREFILL_MOE_ATOMIC=1`.
+    pub fn moe_w2_part_ws(
+        &self,
+        moe_act: *mut u16,
+        region_end: *mut u16,
+        m: usize,
+        inter_local: usize,
+        half: usize,
+    ) -> (*mut f32, usize) {
+        if !self.moe_w2_ordered {
+            return (std::ptr::null_mut(), 0);
+        }
+        if let Some(own) = self.moe_w2_own.as_ref() {
+            // Two disjoint halves: the micro-batch path runs both halves' MoE on different streams.
+            let p = own.as_ptr().cast_mut().wrapping_byte_add((half & 1) * Self::MOE_W2_OWN_HALF_BYTES);
+            return (p, Self::MOE_W2_OWN_HALF_BYTES);
+        }
+        // MXFP8 activations: one byte per element plus one scale byte per 32.
+        let act_bytes = m * ds41::NUM_EXPERTS_PER_TOK * (inter_local + inter_local / ds41::FP8_BLOCK_SIZE);
+        let start = moe_act.wrapping_byte_add(act_bytes.next_multiple_of(256));
+        let bytes = region_end.addr().saturating_sub(start.addr());
+        (start.cast(), bytes)
+    }
+
+    /// [`Self::moe_w2_part_ws`] for a whole-chunk call that uses the full `h_hc` slab.
+    pub fn moe_w2_part_full(&self, m: usize, inter_local: usize) -> (*mut f32, usize) {
+        let end = self.h_hc.as_ptr().cast_mut().wrapping_add(self.max_m * ds41::HC_MULT * ds41::HIDDEN_SIZE);
+        self.moe_w2_part_ws(self.moe_act_f16_ptr(), end, m, inter_local, 0)
     }
 
     #[inline]
