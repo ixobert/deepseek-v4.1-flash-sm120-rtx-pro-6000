@@ -1304,13 +1304,19 @@ impl EngineHandle {
                                             let should_save_cpu = active[p_idx].cached_tokens == 0
                                                 || snap_len.saturating_sub(active[p_idx].cached_tokens) >= 64;
                                             if should_save_cpu {
+                                                // False only when the traced wait below failed: the save is then
+                                                // skipped, exactly as its own failing flush would have skipped it.
+                                                let mut flush_ok = true;
                                                 let trace_ps_t0 = if crate::trace_dump::is_trace_active() {
                                                     // The save starts by waiting for the cards to finish the chunk that
                                                     // was launched without waiting. Record that wait as its own step:
                                                     // it is prompt computation, not saving. (The save's own flush is then
                                                     // a no-op; without a trace nothing changes.)
                                                     let t_flush = Instant::now();
-                                                    let _ = r.flush_async_prefill();
+                                                    if let Err(e) = r.flush_async_prefill() {
+                                                        tracing::warn!(error = %e, "async prefill flush failed before a prefix save; save skipped");
+                                                        flush_ok = false;
+                                                    }
                                                     crate::trace_dump::record_engine_step(&
                                                         crate::trace_dump::StepTraceEvent {
                                                             dur_us: total_u64(t_flush.elapsed().as_micros()),
@@ -1337,13 +1343,15 @@ impl EngineHandle {
                                                 } else {
                                                     None
                                                 };
-                                                let _ = r.save_prefix_snapshot(
-                                                    slot_u,
-                                                    &active[p_idx].req.prompt_tokens[..snap_len],
-                                                    &active[p_idx].image_keys,
-                                                    new_hist,
-                                                    save_mtp,
-                                                );
+                                                if flush_ok {
+                                                    let _ = r.save_prefix_snapshot(
+                                                        slot_u,
+                                                        &active[p_idx].req.prompt_tokens[..snap_len],
+                                                        &active[p_idx].image_keys,
+                                                        new_hist,
+                                                        save_mtp,
+                                                    );
+                                                }
                                                 if let Some(t0) = trace_ps_t0 {
                                                     crate::trace_dump::record_engine_step(&
                                                         crate::trace_dump::StepTraceEvent {
