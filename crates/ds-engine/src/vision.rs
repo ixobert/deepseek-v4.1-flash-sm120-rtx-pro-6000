@@ -1299,4 +1299,161 @@ mod tests {
         assert_eq!(clamp_outside_image_spans(150, &[img_a, img_c]), 150);
         assert_eq!(clamp_outside_image_spans(319, &[img_a, img_c]), 250);
     }
+
+    /// Signed integer whose difference between two BF16 bit patterns is their distance in ulps.
+    fn kopt_bf16_rank(bits: u16) -> i32 {
+        let mag = i32::from(bits & 0x7fff);
+        if bits & 0x8000 == 0 { mag } else { -mag }
+    }
+
+    fn kopt_bf16_f64(bits: u16) -> f64 {
+        f64::from(f32::from_bits(u32::from(bits) << 16))
+    }
+
+    /// One line comparing two BF16 embedding dumps `[rows, row_len]`: how many elements differ, by
+    /// how many ulps, and how far apart the vectors are.
+    fn kopt_cmp_line(name: &str, base_tag: &str, cur: &[u16], base: &[u16], row_len: usize) -> String {
+        if cur.len() != base.len() {
+            return format!(
+                "KOPT_VIS_CMP img={name} base={base_tag} LENGTH_MISMATCH cur={} base={}",
+                cur.len(),
+                base.len()
+            );
+        }
+        let (mut differ, mut ulp1, mut ulp2, mut ulp_gt2, mut max_ulp) = (0usize, 0usize, 0usize, 0usize, 0u32);
+        let (mut max_abs, mut dot, mut na, mut nb, mut dd) = (0f64, 0f64, 0f64, 0f64, 0f64);
+        let mut min_row_cos = 1f64;
+        for (rc, rb) in cur.chunks(row_len).zip(base.chunks(row_len)) {
+            let (mut rdot, mut rna, mut rnb) = (0f64, 0f64, 0f64);
+            for (&c, &b) in rc.iter().zip(rb) {
+                if c != b {
+                    differ += 1;
+                    let ulp = (kopt_bf16_rank(c) - kopt_bf16_rank(b)).unsigned_abs();
+                    match ulp {
+                        1 => ulp1 += 1,
+                        2 => ulp2 += 1,
+                        _ => ulp_gt2 += 1,
+                    }
+                    max_ulp = max_ulp.max(ulp);
+                }
+                let (x, y) = (kopt_bf16_f64(c), kopt_bf16_f64(b));
+                max_abs = max_abs.max((x - y).abs());
+                rdot += x * y;
+                rna += x * x;
+                rnb += y * y;
+                dd += (x - y) * (x - y);
+            }
+            dot += rdot;
+            na += rna;
+            nb += rnb;
+            if rna > 0.0 && rnb > 0.0 {
+                min_row_cos = min_row_cos.min(rdot / (rna.sqrt() * rnb.sqrt()));
+            }
+        }
+        let total = cur.len().max(1);
+        let pct = 100.0 * f64::from(u32::try_from(differ).unwrap_or(u32::MAX))
+            / f64::from(u32::try_from(total).unwrap_or(u32::MAX));
+        format!(
+            "KOPT_VIS_CMP img={name} base={base_tag} elems={total} identical={} differ={differ} ({pct:.3}%) ulp1={ulp1} ulp2={ulp2} ulp_gt2={ulp_gt2} max_ulp={max_ulp} max_abs={max_abs:.6} rel_l2={:.3e} cos={:.9} min_row_cos={:.9}",
+            differ == 0,
+            (dd / nb.max(f64::MIN_POSITIVE)).sqrt(),
+            dot / (na.sqrt() * nb.sqrt()).max(f64::MIN_POSITIVE),
+            min_row_cos,
+        )
+    }
+
+    /// Whole image encoder on the real weights: every `*.png` / `*.jpg` under `$KOPT_OUT/img` goes
+    /// through the production preprocessing and `VisionState::encode_image`. Writes the patches and
+    /// the aligner output (`<stem>.emb.<KOPT_TAG>.bin`, raw BF16 `[rows, 5120]`), prints the encode
+    /// time, and with `KOPT_CMP=<tag>` compares against an earlier dump. Skips without a checkpoint.
+    #[test]
+    fn kopt_vis_encode_real() {
+        use std::time::Instant;
+
+        let Ok(out) = std::env::var("KOPT_OUT") else {
+            eprintln!("KOPT_VIS skip: KOPT_OUT is not set");
+            return;
+        };
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(ds_config::DEFAULT_MODEL_DIR);
+        if !dir.join("model.safetensors.index.json").exists() {
+            eprintln!("KOPT_VIS skip: no checkpoint at {}", dir.display());
+            return;
+        }
+        let tag = std::env::var("KOPT_TAG").unwrap_or_else(|_| "cur".to_owned());
+        let cmp = std::env::var("KOPT_CMP").ok();
+        let only = std::env::var("KOPT_VIS_ONLY").ok();
+        let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(format!("{out}/img"))
+            .expect("image folder")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| matches!(p.extension().and_then(|e| e.to_str()), Some("png" | "jpg")))
+            .collect();
+        files.sort();
+
+        let store = super::SafetensorsStore::open(&dir, ds_config::hw::DEFAULT_HOT_EXPERTS_PER_LAYER)
+            .expect("open checkpoint");
+        let dev = ds_cuda::Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let t_load = Instant::now();
+        let vis = super::VisionState::load(&store, &stream)
+            .expect("load vision weights")
+            .expect("checkpoint has a vision tower");
+        println!(
+            "KOPT_VIS load_ms={:.0} files={} tag={tag} cmp={cmp:?}",
+            t_load.elapsed().as_secs_f64() * 1e3,
+            files.len()
+        );
+        let row_len = super::ds41::HIDDEN_SIZE;
+        for path in files {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("img").to_owned();
+            if only.as_deref().is_some_and(|f| !stem.contains(f)) {
+                continue;
+            }
+            let bytes = std::fs::read(&path).expect("read image");
+            let img = ds_frontend::preprocess_image_bytes(&bytes).expect("preprocess");
+            let rows = img.n_llm_h * img.n_llm_w;
+            let t0 = Instant::now();
+            let enc = vis.encode_image(&img, &stream).expect("encode");
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let emb: Vec<u16> = enc.data.staging.aligner_slice()[..rows * row_len].to_vec();
+            let t1 = Instant::now();
+            let again = vis.encode_image(&img, &stream).expect("encode again");
+            let hit_ms = t1.elapsed().as_secs_f64() * 1e3;
+            let cached_same = again.data.staging.aligner_slice()[..rows * row_len] == emb[..];
+            let mut fnv = 0xcbf2_9ce4_8422_2325_u64;
+            for &b in bytemuck::cast_slice::<u16, u8>(&emb) {
+                fnv = (fnv ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            println!(
+                "KOPT_VIS img={stem} grid={}x{} patches={} rows={rows} encode_ms={ms:.1} cached_ms={hit_ms:.2} cached_same={cached_same} fnv={fnv:016x}",
+                img.n_vit_h,
+                img.n_vit_w,
+                img.n_vit_h * img.n_vit_w,
+            );
+            let patches_path = format!("{out}/{stem}.patches.bin");
+            if !std::path::Path::new(&patches_path).exists() {
+                std::fs::write(&patches_path, bytemuck::cast_slice::<u16, u8>(&img.patches_bf16))
+                    .expect("write patches");
+                std::fs::write(
+                    format!("{out}/{stem}.meta"),
+                    format!("{} {} {} {}\n", img.n_vit_h, img.n_vit_w, img.n_llm_h, img.n_llm_w),
+                )
+                .expect("write meta");
+            }
+            std::fs::write(format!("{out}/{stem}.emb.{tag}.bin"), bytemuck::cast_slice::<u16, u8>(&emb))
+                .expect("write embedding");
+            if let Some(base_tag) = &cmp {
+                match std::fs::read(format!("{out}/{stem}.emb.{base_tag}.bin")) {
+                    Ok(raw) => {
+                        let base: Vec<u16> =
+                            raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+                        println!("{}", kopt_cmp_line(&stem, base_tag, &emb, &base, row_len));
+                    }
+                    Err(e) => println!("KOPT_VIS_CMP img={stem} base={base_tag} NO_BASELINE ({e})"),
+                }
+            }
+        }
+    }
 }
