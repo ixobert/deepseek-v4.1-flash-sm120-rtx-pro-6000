@@ -1606,7 +1606,7 @@ pub mod ffi {
             theta: f32,
             stream: DsStream,
         ) -> i32;
-        /// `ViT`: bidirectionion online-softmax self-attention over `[H, N, 64]` BF16 tiles.
+        /// `ViT`: bidirectional online-softmax self-attention (Tensor Core) over `[H, N, 64]` BF16 tiles.
         pub fn ds_vision_sdpa_bidirectional_bf16(
             q: *const u16,
             k: *const u16,
@@ -1615,6 +1615,31 @@ pub mod ffi {
             n: i32,
             n_heads: i32,
             scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Reference arm for tests: the scalar kernel `ds_vision_sdpa_bidirectional_bf16` replaced.
+        pub fn ds_vision_sdpa_bidirectional_bf16_ref(
+            q: *const u16,
+            k: *const u16,
+            v: *const u16,
+            out: *mut u16,
+            n: i32,
+            n_heads: i32,
+            scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Tests only: registers per thread and static shared memory of the `ViT` attention kernel.
+        pub fn ds_vision_sdpa_tc_regs(regs: *mut i32, smem: *mut i32) -> i32;
+        /// Tests only: precision and shape variants of `ds_vision_sdpa_bidirectional_bf16`.
+        pub fn ds_vision_sdpa_bidirectional_bf16_variant(
+            q: *const u16,
+            k: *const u16,
+            v: *const u16,
+            out: *mut u16,
+            n: i32,
+            n_heads: i32,
+            scale: f32,
+            variant: i32,
             stream: DsStream,
         ) -> i32;
         /// `ViT`: clamped `SwiGLU` over the `[n, 2*inter]` FFN expansion.
@@ -3839,78 +3864,291 @@ mod tests {
         run_and_verify_indexer("all_zero_600", &zero_k, 599);
     }
 
+    const VIS_HEADS: usize = 16;
+    const VIS_HD: usize = 64;
+
+    fn vis_env_list(name: &str, default: &str) -> Vec<i32> {
+        std::env::var(name)
+            .unwrap_or_else(|_| default.to_owned())
+            .split(',')
+            .filter_map(|t| t.trim().parse().ok())
+            .collect()
+    }
+
+    /// Deterministic `[16, n, 64]` BF16 noise in `[-amp, amp]`.
+    fn vis_noise(n: usize, salt: u64, amp: f32) -> Vec<u16> {
+        let mut st = salt.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..VIS_HEADS * n * VIS_HD)
+            .map(|_| {
+                st ^= st << 13;
+                st ^= st >> 7;
+                st ^= st << 17;
+                let u = u16::try_from(st >> 48).unwrap();
+                bf16::from_f32((f32::from(u) / 32768.0 - 1.0) * amp).to_bits()
+            })
+            .collect()
+    }
+
+    /// Arm -1 is the scalar reference kernel, -2 the production launcher, >= 0 a variant of the new kernel.
+    fn vis_sdpa_launch(
+        arm: i32,
+        qkv: &[DeviceBuf<u16>; 3],
+        out: &mut DeviceBuf<u16>,
+        n: usize,
+        stream: &CudaStream,
+    ) {
+        let (q, k, v) = (qkv[0].as_ptr(), qkv[1].as_ptr(), qkv[2].as_ptr());
+        let (o, n, h, s) = (out.as_mut_ptr(), d32(n), d32(VIS_HEADS), stream.raw());
+        // SAFETY: the four buffers hold `16 * n * 64` BF16 values each and outlive the caller's sync.
+        let rc = unsafe {
+            match arm {
+                -1 => ffi::ds_vision_sdpa_bidirectional_bf16_ref(q, k, v, o, n, h, 0.125, s),
+                -2 => ffi::ds_vision_sdpa_bidirectional_bf16(q, k, v, o, n, h, 0.125, s),
+                _ => ffi::ds_vision_sdpa_bidirectional_bf16_variant(q, k, v, o, n, h, 0.125, arm, s),
+            }
+        };
+        check_cuda(rc, "vision sdpa").unwrap();
+    }
+
+    /// Exact attention in f64 for the query rows `rows`; result `[head][row][64]`.
+    fn vis_sdpa_f64(q: &[u16], k: &[u16], v: &[u16], n: usize, rows: &[usize]) -> Vec<Vec<f64>> {
+        let head_ref = |h: usize| -> Vec<f64> {
+            let conv = |src: &[u16]| -> Vec<f64> {
+                src[h * n * VIS_HD..(h + 1) * n * VIS_HD]
+                    .iter()
+                    .map(|b| bf16::from_bits(*b).to_f64())
+                    .collect()
+            };
+            let (qf, kf, vf) = (conv(q), conv(k), conv(v));
+            let mut res = Vec::with_capacity(rows.len() * VIS_HD);
+            let mut score = vec![0.0f64; n];
+            for &r in rows {
+                let qr: &[f64; VIS_HD] = qf[r * VIS_HD..][..VIS_HD].try_into().unwrap();
+                for (s, kr) in score.iter_mut().zip(kf.chunks_exact(VIS_HD)) {
+                    let kr: &[f64; VIS_HD] = kr.try_into().unwrap();
+                    let mut part = [0.0f64; 8];
+                    for i in 0..VIS_HD {
+                        part[i & 7] += qr[i] * kr[i];
+                    }
+                    *s = part.iter().sum::<f64>() * 0.125;
+                }
+                let mx = score.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let mut acc = [0.0f64; VIS_HD];
+                let mut l = 0.0f64;
+                for (s, vr) in score.iter().zip(vf.chunks_exact(VIS_HD)) {
+                    let p = (s - mx).exp();
+                    l += p;
+                    let vr: &[f64; VIS_HD] = vr.try_into().unwrap();
+                    for i in 0..VIS_HD {
+                        acc[i] += p * vr[i];
+                    }
+                }
+                res.extend(acc.iter().map(|a| a / l));
+            }
+            res
+        };
+        let mut out: Vec<Vec<f64>> = Vec::new();
+        for lo in (0..VIS_HEADS).step_by(8) {
+            std::thread::scope(|sc| {
+                let hs: Vec<_> = (lo..lo + 8).map(|h| sc.spawn(move || head_ref(h))).collect();
+                out.extend(hs.into_iter().map(|h| h.join().unwrap()));
+            });
+        }
+        out
+    }
+
+    /// Prints one `VIS_ACC` line per arm: misrounded elements against the correctly rounded f64 result.
+    fn vis_accuracy(label: &str, host: &[Vec<u16>; 3], n: usize, arms: &[i32], stream: &CudaStream) {
+        let n_rows = usize::try_from(vis_env_list("KOPT_VIS_ROWS", "256")[0]).unwrap().min(n);
+        // Evenly spaced rows that always include the first and the last one.
+        let rows: Vec<usize> = (0..n_rows)
+            .map(|i| if n_rows == 1 { 0 } else { i * (n - 1) / (n_rows - 1) })
+            .collect();
+        let want = vis_sdpa_f64(&host[0], &host[1], &host[2], n, &rows);
+        let dev = [
+            DeviceBuf::from_slice(&host[0], stream).unwrap(),
+            DeviceBuf::from_slice(&host[1], stream).unwrap(),
+            DeviceBuf::from_slice(&host[2], stream).unwrap(),
+        ];
+        let mut o_dev = DeviceBuf::<u16>::alloc(host[0].len()).unwrap();
+        stream.sync().unwrap();
+        // Sign-magnitude BF16 bits as a monotone integer, so a difference counts representable steps.
+        let ord = |b: u16| -> i32 {
+            let m = i32::from(b & 0x7FFF);
+            if b & 0x8000 != 0 { -m } else { m }
+        };
+        for &arm in arms {
+            vis_sdpa_launch(arm, &dev, &mut o_dev, n, stream);
+            stream.sync().unwrap();
+            let mut got = vec![0u16; host[0].len()];
+            o_dev.copy_to_host(&mut got, stream).unwrap();
+            stream.sync().unwrap();
+            let (mut bad, mut total, mut max_steps, mut max_ulp) = (0usize, 0usize, 0i32, 0.0f64);
+            let (mut se, mut sr, mut over1) = (0.0f64, 0.0f64, 0usize);
+            // Largest excess over the unavoidable half ulp, in units of the RMS of its own 64-element row:
+            // ulp counts explode on elements that cancel to nearly zero, this does not.
+            let mut max_excess = 0.0f64;
+            for (h, hw) in want.iter().enumerate() {
+                for (ri, &r) in rows.iter().enumerate() {
+                    let row = &hw[ri * VIS_HD..(ri + 1) * VIS_HD];
+                    let rms = (row.iter().map(|x| x * x).sum::<f64>() / 64.0).sqrt();
+                    for d in 0..VIS_HD {
+                        let w = hw[ri * VIS_HD + d];
+                        let g = got[(r * VIS_HEADS + h) * VIS_HD + d];
+                        let wb = bf16::from_f64(w).to_bits();
+                        let steps = (ord(g) - ord(wb)).abs();
+                        total += 1;
+                        bad += usize::from(steps != 0);
+                        over1 += usize::from(steps > 1);
+                        max_steps = max_steps.max(steps);
+                        let gf = bf16::from_bits(g).to_f64();
+                        assert!(gf.is_finite(), "{label} arm {arm}: non-finite output");
+                        let ulp = 2.0f64.powi(i32::from((wb >> 7) & 0xFF).max(1) - 127 - 7);
+                        max_ulp = max_ulp.max((gf - w).abs() / ulp);
+                        max_excess = max_excess.max(((gf - w).abs() - 0.5 * ulp) / rms);
+                        se += (gf - w) * (gf - w);
+                        sr += w * w;
+                    }
+                }
+            }
+            #[allow(clippy::cast_precision_loss)]
+            let frac = bad as f64 / total as f64;
+            println!(
+                "VIS_ACC {label} n={n} rows={n_rows} arm={arm} misrounded={bad}/{total} frac={frac:.3e} max_steps={max_steps} over1={over1} max_err_ulp={max_ulp:.4} max_excess_per_rms={max_excess:.3e} rel_rms={:.4e}",
+                (se / sr).sqrt()
+            );
+        }
+    }
+
+    /// Synthetic Q/K/V. `gain` scales Q; `gain > 1` also ties half of each query to one key, which gives the
+    /// peaked attention a trained encoder has.
+    fn vis_synth(n: usize, gain: f32) -> [Vec<u16>; 3] {
+        let mut q = vis_noise(n, 1, gain);
+        let k = vis_noise(n, 2, 1.0);
+        let v = vis_noise(n, 3, 1.0);
+        if gain > 1.0 {
+            for h in 0..VIS_HEADS {
+                for r in (0..n).step_by(2) {
+                    let src = (h * n + (r * 7 + 3) % n) * VIS_HD;
+                    let dst = (h * n + r) * VIS_HD;
+                    for i in 0..VIS_HD {
+                        let x = bf16::from_bits(q[dst + i]).to_f32() * 0.5
+                            + bf16::from_bits(k[src + i]).to_f32() * gain * 0.5;
+                        q[dst + i] = bf16::from_f32(x).to_bits();
+                    }
+                }
+            }
+        }
+        [q, k, v]
+    }
+
+    /// Accuracy of the image encoder's attention, old kernel (arm -1) and new (arm -2), against f64.
+    #[test]
+    fn vis_sdpa_accuracy_synthetic() {
+        let dev = Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let arms = vis_env_list("KOPT_VIS_ARMS", "-1,-2");
+        for n in vis_env_list("KOPT_VIS_SDPA_N", "1,16,17,33,65,1600,4096,8748") {
+            let n = usize::try_from(n).unwrap();
+            for gain in [1.0f32, 4.0, 16.0] {
+                vis_accuracy(&format!("synth_gain{gain}"), &vis_synth(n, gain), n, &arms, &stream);
+            }
+        }
+    }
+
+    /// The same check on every captured `/out/qkv_<nh>x<nw>_L<layer>.bin` (Q, K, V: `[16, N, 64]` LE u16).
+    #[test]
+    fn vis_sdpa_accuracy_real() {
+        let mut files: Vec<_> = std::fs::read_dir("/out")
+            .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+            .unwrap_or_default();
+        files.retain(|p| {
+            p.file_name()
+                .and_then(|f| f.to_str())
+                .is_some_and(|f| f.starts_with("qkv_") && f.ends_with(".bin"))
+        });
+        files.sort();
+        if files.is_empty() {
+            println!("VIS_ACC no /out/qkv_*.bin files, skipped");
+            return;
+        }
+        let dev = Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let arms = vis_env_list("KOPT_VIS_ARMS", "-1,-2");
+        let filter = std::env::var("KOPT_VIS_FILE").unwrap_or_default();
+        for p in files {
+            let name = p.file_stem().unwrap().to_str().unwrap().to_owned();
+            if !name.contains(&filter) {
+                continue;
+            }
+            let raw: Vec<u16> = std::fs::read(&p)
+                .unwrap()
+                .chunks_exact(2)
+                .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                .collect();
+            let len = raw.len() / 3;
+            let n = len / (VIS_HEADS * VIS_HD);
+            assert_eq!(raw.len(), 3 * n * VIS_HEADS * VIS_HD, "{name}: size");
+            let host = [raw[..len].to_vec(), raw[len..2 * len].to_vec(), raw[2 * len..].to_vec()];
+            vis_accuracy(&name, &host, n, &arms, &stream);
+        }
+    }
+
     /// Timing only: the image encoder's attention kernel alone, at the patch counts the live engine was
     /// measured at (2026-12-24, `ds-sm120-parity-audit/vision/RESULTS.md`). One call is one layer; an image
-    /// runs 32 of them. Prints `VIS_SDPA` lines; asserts nothing about speed.
+    /// runs 32 of them. Arms run interleaved; each arm is timed twice per round (`a`, `b`), so the
+    /// difference between its two medians is the A-against-A spread. Asserts nothing about speed.
     #[test]
     fn vis_sdpa_kernel_timing() {
         let dev = Gb300Device::init().expect("init device");
         let stream = dev.create_stream().expect("stream");
-        let heads = 16usize;
-        let hd = 64usize;
-        let sizes: Vec<usize> = std::env::var("VIS_SDPA_N")
-            .unwrap_or_else(|_| "1600,4096,8296,8649,8748".to_owned())
-            .split(',')
-            .filter_map(|t| t.trim().parse().ok())
-            .collect();
-        for &n in &sizes {
-            let len = heads * n * hd;
-            let mk = |salt: usize| -> Vec<u16> {
-                (0..len)
-                    .map(|i| {
-                        let h = (i.wrapping_mul(2_654_435_761).wrapping_add(salt.wrapping_mul(40_503))) >> 7;
-                        bf16::from_f32((sh(h % 201) - 100.0) * 0.01).to_bits()
-                    })
-                    .collect()
-            };
-            let q_dev = DeviceBuf::from_slice(&mk(1), &stream).unwrap();
-            let k_dev = DeviceBuf::from_slice(&mk(2), &stream).unwrap();
-            let v_dev = DeviceBuf::from_slice(&mk(3), &stream).unwrap();
-            let mut o_dev = DeviceBuf::<u16>::alloc(len).unwrap();
+        let arms = vis_env_list("KOPT_VIS_ARMS", "-1,-2");
+        let rounds = vis_env_list("KOPT_VIS_ROUNDS", "7")[0];
+        let (mut regs, mut smem) = (0i32, 0i32);
+        // SAFETY: both pointers are live stack slots.
+        check_cuda(unsafe { ffi::ds_vision_sdpa_tc_regs(&raw mut regs, &raw mut smem) }, "attr").unwrap();
+        println!("VIS_SDPA kernel regs_per_thread={regs} static_smem_bytes={smem}");
+        for n in vis_env_list("KOPT_VIS_SDPA_N", "1600,4096,8296,8649,8748") {
+            let n = usize::try_from(n).unwrap();
+            let host = vis_synth(n, 4.0);
+            let qkv = [
+                DeviceBuf::from_slice(&host[0], &stream).unwrap(),
+                DeviceBuf::from_slice(&host[1], &stream).unwrap(),
+                DeviceBuf::from_slice(&host[2], &stream).unwrap(),
+            ];
+            let mut o_dev = DeviceBuf::<u16>::alloc(host[0].len()).unwrap();
             stream.sync().unwrap();
-            let call = |o: &mut DeviceBuf<u16>| {
-                check_cuda(
-                    // SAFETY: the four buffers hold `heads * n * 64` BF16 values each, are owned by this
-                    // test body and stay live until the sync below.
-                    unsafe {
-                        ffi::ds_vision_sdpa_bidirectional_bf16(
-                            q_dev.as_ptr(),
-                            k_dev.as_ptr(),
-                            v_dev.as_ptr(),
-                            o.as_mut_ptr(),
-                            d32(n),
-                            d32(heads),
-                            0.125,
-                            stream.raw(),
-                        )
-                    },
-                    "vision sdpa",
-                )
-                .unwrap();
-            };
-            call(&mut o_dev);
-            stream.sync().unwrap();
-            let reps = if n >= 6000 { 4 } else { 8 };
-            let mut ms: Vec<f64> = Vec::new();
-            for _ in 0..reps {
-                let t = std::time::Instant::now();
-                call(&mut o_dev);
-                stream.sync().unwrap();
-                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            for &arm in &arms {
+                vis_sdpa_launch(arm, &qkv, &mut o_dev, n, &stream);
             }
-            ms.sort_by(f64::total_cmp);
-            let med = ms[ms.len() / 2];
-            let mut out = vec![0u16; len];
-            o_dev.copy_to_host(&mut out, &stream).unwrap();
             stream.sync().unwrap();
-            let finite = out.iter().all(|b| bf16::from_bits(*b).to_f32().is_finite());
-            println!(
-                "VIS_SDPA n={n} per_layer_ms median={med:.3} min={:.3} max={:.3} x32_layers_ms={:.1} ms_per_million_pairs_x32={:.2} out_finite={finite}",
-                ms[0],
-                ms[ms.len() - 1],
-                med * 32.0,
-                med * 32.0 / (f64::from(d32(n)) * f64::from(d32(n)) / 1e6)
-            );
+            let mut ms = vec![[Vec::new(), Vec::new()]; arms.len()];
+            for _ in 0..rounds {
+                for half in 0..2 {
+                    for (slot, &arm) in ms.iter_mut().zip(&arms) {
+                        let t = std::time::Instant::now();
+                        vis_sdpa_launch(arm, &qkv, &mut o_dev, n, &stream);
+                        stream.sync().unwrap();
+                        slot[half].push(t.elapsed().as_secs_f64() * 1e3);
+                    }
+                }
+            }
+            for (slot, &arm) in ms.iter_mut().zip(&arms) {
+                let med = |v: &mut Vec<f64>| -> f64 {
+                    v.sort_by(f64::total_cmp);
+                    v[v.len() / 2]
+                };
+                let (a, b) = (med(&mut slot[0]), med(&mut slot[1]));
+                let mut all = [slot[0].as_slice(), slot[1].as_slice()].concat();
+                let m = med(&mut all);
+                println!(
+                    "VIS_SDPA n={n} arm={arm} per_layer_ms median={m:.3} min={:.3} max={:.3} a_vs_a={:.3} x32_layers_ms={:.1}",
+                    all[0],
+                    all[all.len() - 1],
+                    (a - b).abs(),
+                    m * 32.0
+                );
+            }
         }
     }
 
