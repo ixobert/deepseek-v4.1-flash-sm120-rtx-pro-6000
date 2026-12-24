@@ -3116,12 +3116,16 @@ fn needs_image_encode(s: &ActiveSeq) -> bool {
 ///
 /// `None` when nothing is parked or when that request is gone, in which case the parked encode is
 /// an orphan and the scheduler drops it.
+///
+/// A request with images but no precomputed keys (never built by `submit_inner`, which always
+/// derives `image_keys` from the images) counts as the owner of whatever is parked: wrongly
+/// keeping a parked encode costs nothing, wrongly dropping one every iteration would never end.
 fn parked_encode_owner(active: &[ActiveSeq], parked: Option<[u64; 2]>) -> Option<usize> {
     let key = parked?;
     active.iter().position(|s| {
         seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Prefilling
             && needs_image_encode(s)
-            && s.image_keys.iter().any(|k| k.hash == key)
+            && (s.image_keys.is_empty() || s.image_keys.iter().any(|k| k.hash == key))
     })
 }
 
