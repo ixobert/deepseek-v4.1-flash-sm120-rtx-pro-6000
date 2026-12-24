@@ -10912,6 +10912,43 @@ mod tests {
         }
     }
 
+    /// A token's row must not depend on what shares its chunk: `KOPT_LEN` tokens alone, then the same tokens
+    /// at offsets 0 and `m - len` of an `m`-token chunk filled with other tokens.
+    #[test]
+    fn kopt_prefill_moe_composition() {
+        let dev = Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        for (len, m) in [(58usize, 118usize), (60, 118), (64, 2048), (700, 5000)] {
+            let mut t = KoptPrefillMoe::new(m, 32, &stream);
+            let (idx, wts) = make_routes(m, RouteSkew::Skewed);
+            let h = TP4_MOE_HIDDEN;
+            let mut a = vec![0u16; m * h];
+            let mut seed = vec![0.0f32; m * h];
+            t.a.copy_prefix_to_host(&mut a, &stream).unwrap();
+            t.seed.copy_prefix_to_host(&mut seed, &stream).unwrap();
+            let part = kopt_part_bytes(m, false);
+            let run = |t: &mut KoptPrefillMoe, lo: usize, n: usize, part: usize| {
+                t.set_routes(&idx[lo * 6..(lo + n) * 6], &wts[lo * 6..(lo + n) * 6], &stream);
+                t.a = DeviceBuf::from_slice(&a[lo * h..(lo + n) * h], &stream).unwrap();
+                t.seed = DeviceBuf::from_slice(&seed[lo * h..(lo + n) * h], &stream).unwrap();
+                t.reseed(n, &stream);
+                t.stage(n, 6, false, part, &stream);
+                let mut out = vec![0.0f32; n * h];
+                t.sub.copy_prefix_to_host(&mut out, &stream).unwrap();
+                out
+            };
+            let bad = |x: &[f32], y: &[f32]| x.iter().zip(y).filter(|(p, q)| p.to_bits() != q.to_bits()).count();
+            for (arm, part) in [("atomic", 0), ("ordered", part)] {
+                let whole = run(&mut t, 0, m, part);
+                let head = run(&mut t, 0, len, part);
+                let tail = run(&mut t, m - len, len, part);
+                let (b0, b1) = (bad(&head, &whole[..len * h]), bad(&tail, &whole[(m - len) * h..]));
+                println!("KOPT_COMPOSE len={len} m={m} arm={arm} differ_at_start={b0}/{} differ_at_end={b1}", len * h);
+                assert!(part == 0 || (b0, b1) == (0, 0));
+            }
+        }
+    }
+
     /// Cold experts (only the single-card and EP placements have them): HBM tiles first, then one cold tile
     /// range, both ordered. Repeatable, and equal to `(seed + HBM slots in order) + cold slots in order`.
     #[test]
@@ -11003,7 +11040,7 @@ mod tests {
         let rounds = vis_env_list("KOPT_ROUNDS", "7")[0];
         for m in vis_env_list("KOPT_M", "64,512,1024,2048,8192") {
             let m = usize::try_from(m).unwrap();
-            let mut t = KoptPrefillMoe::new(m, 192, &stream);
+            let mut t = KoptPrefillMoe::new(m, 128, &stream);
             let (idx, wts) = make_routes(m, RouteSkew::Skewed);
             t.set_routes(&idx, &wts, &stream);
             t.reseed(m, &stream);
