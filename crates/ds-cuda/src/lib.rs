@@ -10636,7 +10636,8 @@ mod tests {
     /// Premise test for moving the image encoder to its own stream (`vision/encode-async`): one host
     /// thread, a decode-shaped captured graph on stream A (40 x [`RMSNorm` 8x5120, BF16 product 8x384x5120,
     /// BF16 product 8x512x5120], High priority like the engine's step stream), and the encoder's attention
-    /// kernel queued back to back on stream B with no host sync, at B = lowest and B = same priority.
+    /// kernel queued back to back on stream B with no host sync. Four arms in one run: B = the current
+    /// kernel and B = the scalar kernel it replaced (`_ref`), each at lowest and at equal priority.
     /// Prints `VIS_CONT` lines: A's pass rate alone and while B runs, B's stretch, the host cost of
     /// queueing a whole encode's worth of launches behind a busy stream, and of one event poll.
     /// Asserts only that A keeps completing passes while B is busy.
@@ -10658,7 +10659,9 @@ mod tests {
         }
         let dev = Gb300Device::init().expect("init device");
         let n = env_usize("KOPT_VIS_N", 8649);
-        let calls = env_usize("KOPT_VIS_CALLS", 8);
+        // Back-to-back attention calls per arm: enough for a few hundred ms of stream B either way.
+        let calls_ref = env_usize("KOPT_VIS_CALLS", 8);
+        let calls_new = env_usize("KOPT_VIS_CALLS_NEW", 200);
         let reps = env_usize("KOPT_REPS", 5);
         let a_layers = env_usize("KOPT_A_LAYERS", 40);
         let heads = 16usize;
@@ -10735,11 +10738,22 @@ mod tests {
             stream_a.sync().unwrap();
         };
         let o_ptr = o_dev.as_mut_ptr();
-        let sdpa = |s: &CudaStream| {
-            check_cuda(
-                // SAFETY: the four planes hold `heads * n * 64` BF16 values each and outlive the sync
-                // that ends every arm below.
-                unsafe {
+        let sdpa_kernel = |s: &CudaStream, reference: bool| {
+            // SAFETY: the four planes hold `heads * n * 64` BF16 values each and outlive the sync
+            // that ends every arm below.
+            let rc = unsafe {
+                if reference {
+                    ffi::ds_vision_sdpa_bidirectional_bf16_ref(
+                        q_dev.as_ptr(),
+                        k_dev.as_ptr(),
+                        v_dev.as_ptr(),
+                        o_ptr,
+                        d32(n),
+                        d32(heads),
+                        0.125,
+                        s.raw(),
+                    )
+                } else {
                     ffi::ds_vision_sdpa_bidirectional_bf16(
                         q_dev.as_ptr(),
                         k_dev.as_ptr(),
@@ -10750,11 +10764,11 @@ mod tests {
                         0.125,
                         s.raw(),
                     )
-                },
-                "vision sdpa",
-            )
-            .unwrap();
+                }
+            };
+            check_cuda(rc, "vision sdpa").unwrap();
         };
+        let sdpa = |s: &CudaStream| sdpa_kernel(s, false);
         let sx_ptr = small_x.as_mut_ptr();
         let small = |s: &CudaStream| {
             check_cuda(
@@ -10769,24 +10783,32 @@ mod tests {
             a_pass();
         }
         for sb in [&stream_b_low, &stream_b_same] {
-            sdpa(sb);
+            sdpa_kernel(sb, false);
+            sdpa_kernel(sb, true);
             small(sb);
             sb.sync().unwrap();
         }
+        // (name, stream B, old reference kernel?, back-to-back calls)
+        let arms: [(&str, &CudaStream, bool, usize); 4] = [
+            ("B_new_kernel_lowest_priority", &stream_b_low, false, calls_new),
+            ("B_new_kernel_same_priority", &stream_b_same, false, calls_new),
+            ("B_ref_kernel_lowest_priority", &stream_b_low, true, calls_ref),
+            ("B_ref_kernel_same_priority", &stream_b_same, true, calls_ref),
+        ];
         let ev = CudaEvent::new().expect("event");
 
         let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
         let mut a_solo_ms: Vec<f64> = Vec::new();
         let mut a_solo_max: Vec<f64> = Vec::new();
-        let mut b_solo: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut b_cont: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut a_cont_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut a_cont_max: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut a_cont_passes: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut enq_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut a_cont_mean_rate: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut a_cont_slow: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
-        let mut a_cont_slow_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut b_solo: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut b_cont: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut a_cont_ms: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut a_cont_max: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut a_cont_passes: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut enq_ms: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut a_cont_mean_rate: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut a_cont_slow: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        let mut a_cont_slow_ms: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for _ in 0..reps {
             // A alone.
             let mut per: Vec<f64> = Vec::new();
@@ -10797,11 +10819,11 @@ mod tests {
             }
             a_solo_ms.push(median(&per));
             a_solo_max.push(maximum(&per));
-            for (pi, sb) in [&stream_b_low, &stream_b_same].into_iter().enumerate() {
+            for (pi, &(_, sb, reference, calls)) in arms.iter().enumerate() {
                 // B alone: queue, record, wait on the event.
                 let t = std::time::Instant::now();
                 for _ in 0..calls {
-                    sdpa(sb);
+                    sdpa_kernel(sb, reference);
                 }
                 ev.record(sb).unwrap();
                 ev.sync().unwrap();
@@ -10809,7 +10831,7 @@ mod tests {
                 // Contended: queue B with no sync, then run A passes until B's event fires.
                 let t = std::time::Instant::now();
                 for _ in 0..calls {
-                    sdpa(sb);
+                    sdpa_kernel(sb, reference);
                 }
                 ev.record(sb).unwrap();
                 enq_ms[pi].push(ms(t));
@@ -10837,12 +10859,13 @@ mod tests {
             maximum(&a_solo_max),
             1e3 / a_solo
         );
-        for (pi, name) in ["B_lowest_priority", "B_same_priority"].into_iter().enumerate() {
+        for (pi, &(name, _, _, calls)) in arms.iter().enumerate() {
             let bs = median(&b_solo[pi]);
             let bc = median(&b_cont[pi]);
             let ac = median(&a_cont_ms[pi]);
             println!(
-                "VIS_CONT {name} n={n} calls={calls}: B_alone_ms median={bs:.1} min={:.1} | B_contended_ms median={bc:.1} min={:.1} stretch={:.2}x | A_contended pass_ms median={ac:.3} min={:.3} worst_pass_ms={:.3} passes_per_s={:.1} share_of_alone={:.3} passes_during_B median={:.0} | A_mean_passes_per_s median={:.1} min={:.1} mean_share_of_alone={:.3} | passes_over_5ms median={:.0} their_total_ms median={:.1} | enqueue_B_host_ms median={:.3} max={:.3}",
+                "VIS_CONT {name} n={n} calls={calls}: B_ms_per_call_alone={:.3} B_alone_ms median={bs:.1} min={:.1} | B_contended_ms median={bc:.1} min={:.1} stretch={:.2}x | A_contended pass_ms median={ac:.3} min={:.3} worst_pass_ms={:.3} passes_per_s={:.1} share_of_alone={:.3} passes_during_B median={:.0} | A_mean_passes_per_s median={:.1} min={:.1} mean_share_of_alone={:.3} | passes_over_5ms median={:.0} their_total_ms median={:.1} | enqueue_B_host_ms median={:.3} max={:.3}",
+                bs / f64_of(calls),
                 minimum(&b_solo[pi]),
                 minimum(&b_cont[pi]),
                 bc / bs,

@@ -5063,4 +5063,32 @@ mod tests {
         let (decoding, _rdd) = seq_for_pick(8, Some([3, 3]), false);
         assert_eq!(parked_encode_owner(&[done, decoding], Some([3, 3])), None);
     }
+
+    #[test]
+    fn encode_turn_parked_encode_passes_to_a_second_request_with_the_same_image() {
+        let mut kv = PagedKvAllocator::new(8);
+        let mut free_slots: BTreeSet<usize> = BTreeSet::new();
+        let mut reserved_decode_blocks = 0usize;
+        let (first, first_rx) = seq_for_pick(0, Some([5, 5]), false);
+        let (second, _second_rx) = seq_for_pick(0, Some([5, 5]), false); // same image content
+        let mut active = vec![first, second];
+        // Either request may drive the parked encode: it is keyed by the image, not the request.
+        assert_eq!(parked_encode_owner(&active, Some([5, 5])), Some(0));
+        // The first client disconnects between two slices: the parked encode still has an owner,
+        // so the loop keeps it and the second request continues it where it stopped.
+        drop(first_rx);
+        prune_cancelled_active(
+            &mut active,
+            &mut kv,
+            &mut free_slots,
+            &mut reserved_decode_blocks,
+            None,
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
+            &[0; MAX_RUNNER_TOKENS],
+        );
+        assert_eq!(active.len(), 1);
+        assert_eq!(parked_encode_owner(&active, Some([5, 5])), Some(0), "not an orphan");
+        assert_eq!(pick_prefill_seq(&active, false, Some([5, 5])), 0);
+    }
 }

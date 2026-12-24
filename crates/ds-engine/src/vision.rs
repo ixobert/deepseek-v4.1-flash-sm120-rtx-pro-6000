@@ -441,6 +441,8 @@ struct EncodeJob {
     next_layer: usize,
     /// Whether the patch copy-in and the patch embedding ran.
     embedded: bool,
+    /// Host time per layer of the last slice, which sizes the next one.
+    per_layer: Option<std::time::Duration>,
     /// Steps taken so far.
     slices: u32,
     /// Host time spent inside steps (each one ends with a stream sync).
@@ -470,10 +472,10 @@ pub struct EncodeStats {
     pub wall: std::time::Duration,
 }
 
-/// Host time one scheduler turn lets the encoder run before it must yield: a slice always runs one
-/// whole `ViT` layer and stops at the first layer boundary at or past this. About one decode pass,
-/// so an encode costs the other requests one pass-length wait per turn when layers are short; a
-/// layer longer than this (48.8 ms of attention at 8,649 patches today) is a slice of its own.
+/// Host time one scheduler turn lets the encoder run before it must yield: a slice is as many
+/// whole `ViT` layers as fit into this at the measured time per layer, and at least one. About
+/// one decode pass, so an encode costs the other requests one pass-length wait per turn; a layer
+/// longer than this is a slice of its own.
 pub const VISION_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// Outcome of one `Gb300ModelRunner::encode_images_step` over the images of one request.
@@ -695,9 +697,9 @@ impl VisionState {
     /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner, blocking until it is done
     /// (returns an `Arc`-shared cached entry in 0ms if the same image was already encoded).
     ///
-    /// This is `encode_image_step` driven to completion one layer per step, so it runs exactly the
-    /// kernels, order and values of the sliced path the scheduler uses, with a stream sync after
-    /// every layer.
+    /// This is `encode_image_step` driven to completion with no budget (the first layer, then all
+    /// the rest in one slice), so it runs exactly the kernels, order and values of the sliced path
+    /// the scheduler uses.
     ///
     /// # Errors
     ///
@@ -706,7 +708,7 @@ impl VisionState {
         let key = image_content_hash(img);
         loop {
             if let EncodeStep::Ready { image, .. } =
-                self.encode_image_step(img, key, stream, std::time::Duration::ZERO)?
+                self.encode_image_step(img, key, stream, std::time::Duration::MAX)?
             {
                 return Ok(image);
             }
@@ -760,19 +762,20 @@ impl VisionState {
 
     /// Advances the encode of `img` (content hash `key`) by one slice on `stream` and waits for it.
     ///
-    /// A slice is whole `ViT` layers: it always runs one, then keeps going while the host time
-    /// spent in this call is below `budget`. The first slice also copies the patches in and runs
-    /// the patch embedding; the slice that runs layer 32 also runs the aligner and the copy out.
-    /// The stream is synced after every layer, so when this returns nothing of the encode is
-    /// running on the card: the caller may run any other work, drop the request, or call
-    /// `abort_encode`. `img.patches_bf16` is only read during the first slice.
+    /// A slice is whole `ViT` layers queued back to back and one stream sync: one layer, or as
+    /// many as fit into `budget` at the time per layer the previous slice took (so a zero budget
+    /// is one layer per step and an unbounded one is the first layer, then all the rest). The first
+    /// slice also copies the patches in and runs the patch embedding; the slice that runs layer
+    /// 32 also runs the aligner and the copy out. Every slice ends synced, so when this returns
+    /// nothing of the encode is running on the card: the caller may run any other work, drop the
+    /// request, or call `abort_encode`. `img.patches_bf16` is only read during the first slice.
     ///
     /// There is one arena, so one encode at a time. A parked encode of a different image is dropped
     /// and this one starts from its first layer; the scheduler therefore gives the encode turn to
     /// the request whose image is parked for as long as that request is alive.
     ///
     /// Same kernels, same order and same values as one uninterrupted encode: only stream syncs
-    /// are added between layers.
+    /// are added between slices.
     ///
     /// # Errors
     ///
@@ -842,6 +845,7 @@ impl VisionState {
                 mlp_act_off,
                 next_layer: 0,
                 embedded: false,
+                per_layer: None,
                 slices: 0,
                 gpu: std::time::Duration::ZERO,
                 begun: t0,
@@ -854,25 +858,34 @@ impl VisionState {
         let mut sync_guard = StreamSyncGuard::new(stream);
         let s = stream.raw();
         let num_layers = self.blocks.len();
+        // Layers this slice queues back to back before its one sync: as many as fit into `budget`
+        // at the time per layer the previous slice measured, and one while nothing is measured.
+        // (The first slice also pays the patch embedding and any first-of-a-shape product plan, so
+        // its figure is high and the second slice is again short; from the third on it is exact.)
+        let want = job
+            .per_layer
+            .map_or(1, |pl| {
+                usize::try_from(budget.as_nanos() / pl.as_nanos().max(1)).unwrap_or(usize::MAX)
+            })
+            .max(1);
+        let first_layer = job.next_layer;
         let run = (|| -> Result<bool> {
-            loop {
-                if !job.embedded {
-                    self.enqueue_patch_embed(arena, job, img, s)?;
-                    job.embedded = true;
-                }
-                if let Some(blk) = self.blocks.get(job.next_layer) {
-                    self.enqueue_layer(arena, job, img, blk, s)?;
-                    job.next_layer += 1;
-                }
-                let done = job.next_layer >= num_layers;
-                if done {
-                    self.enqueue_final_norm_and_aligner(arena, job, img, s)?;
-                }
-                stream.sync()?;
-                if done || t0.elapsed() >= budget {
-                    return Ok(done);
-                }
+            if !job.embedded {
+                self.enqueue_patch_embed(arena, job, img, s)?;
+                job.embedded = true;
             }
+            while job.next_layer - first_layer < want
+                && let Some(blk) = self.blocks.get(job.next_layer)
+            {
+                self.enqueue_layer(arena, job, img, blk, s)?;
+                job.next_layer += 1;
+            }
+            let done = job.next_layer >= num_layers;
+            if done {
+                self.enqueue_final_norm_and_aligner(arena, job, img, s)?;
+            }
+            stream.sync()?;
+            Ok(done)
         })();
         let done = match run {
             Ok(done) => done,
@@ -884,8 +897,14 @@ impl VisionState {
             }
         };
         sync_guard.disarm();
+        let took = t0.elapsed();
         job.slices += 1;
-        job.gpu += t0.elapsed();
+        job.gpu += took;
+        if let Ok(ran) = u32::try_from(job.next_layer - first_layer)
+            && ran > 0
+        {
+            job.per_layer = Some(took / ran);
+        }
         if !done {
             return Ok(EncodeStep::Pending {
                 layers_done: job.next_layer,
@@ -1798,11 +1817,12 @@ mod tests {
         }
     }
 
-    /// Sliced encode on the real weights (`$KOPT_OUT/img`, as `kopt_vis_encode_real`): the budgeted
-    /// steps the scheduler takes, an encode parked and dropped, and a second image taking the arena
-    /// from a parked one. Every result must equal the one-layer-per-step `encode_image` of the same
-    /// image byte for byte, and the stream must be idle whenever a step has returned. Prints
-    /// `KOPT_VIS_SLICED` lines. Skips without a checkpoint.
+    /// Sliced encode on the real weights (`$KOPT_OUT/img`, as `kopt_vis_encode_real`): budgeted
+    /// steps from one layer per step to unbounded, an encode parked and dropped, and a second image
+    /// taking the arena from a parked one. Every result must equal the blocking `encode_image` of
+    /// the same image byte for byte, and the stream must be idle whenever a step has returned.
+    /// Prints `KOPT_VIS_SLICED` lines (`KOPT_VIS_A` / `KOPT_VIS_B` pick the two images, `KOPT_CMP`
+    /// a stored dump to compare the reference with). Skips without a checkpoint.
     #[test]
     fn kopt_vis_encode_sliced() {
         use super::{EncodeStep, VISION_SLICE_BUDGET, image_content_hash};
@@ -1821,6 +1841,7 @@ mod tests {
         }
         let pick_a = std::env::var("KOPT_VIS_A").unwrap_or_else(|_| "f_small".to_owned());
         let pick_b = std::env::var("KOPT_VIS_B").unwrap_or_else(|_| "a_text".to_owned());
+        let cmp_tag = std::env::var("KOPT_CMP").ok();
         let load = |needle: &str| {
             let path = std::fs::read_dir(format!("{out}/img"))
                 .expect("image folder")
@@ -1831,8 +1852,9 @@ mod tests {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("img").to_owned();
             let img = ds_frontend::preprocess_image_bytes(&std::fs::read(&path).expect("read image"))
                 .expect("preprocess");
-            let base: Option<Vec<u16>> = std::fs::read(format!("{out}/{stem}.emb.base.bin"))
-                .ok()
+            let base: Option<Vec<u16>> = cmp_tag
+                .as_ref()
+                .and_then(|tag| std::fs::read(format!("{out}/{stem}.emb.{tag}.bin")).ok())
                 .map(|raw| raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect());
             (stem, img, base)
         };
@@ -1854,52 +1876,79 @@ mod tests {
         };
         let layers = super::ds41::VISION_NUM_LAYERS;
 
-        // Reference: the blocking wrapper (one layer per step), also against the stored baseline.
+        // Reference: the blocking wrapper (unbounded budget), also against a stored dump.
         let ref_a = emb(&vis.encode_image(&img_a, &stream).expect("encode a"), &img_a);
         let ref_b = emb(&vis.encode_image(&img_b, &stream).expect("encode b"), &img_b);
         println!(
-            "KOPT_VIS_SLICED reference a={name_a} same_as_base={:?} b={name_b} same_as_base={:?}",
+            "KOPT_VIS_SLICED reference a={name_a} b={name_b} cmp={cmp_tag:?} a_same={:?} b_same={:?}",
             base_a.as_ref().map(|b| b[..] == ref_a[..]),
             base_b.as_ref().map(|b| b[..] == ref_b[..]),
         );
 
-        // 1. The scheduler's steps: `VISION_SLICE_BUDGET` each, parked in between.
+        // 1. Budgeted steps, parked in between: zero (one layer per step), the scheduler's
+        //    `VISION_SLICE_BUDGET`, and whatever `KOPT_VIS_BUDGETS_MS` lists (`max` = unbounded).
+        let budgets: Vec<(String, Duration)> = std::env::var("KOPT_VIS_BUDGETS_MS")
+            .unwrap_or_else(|_| format!("0,4,{},max", VISION_SLICE_BUDGET.as_millis()))
+            .split(',')
+            .filter_map(|t| {
+                let t = t.trim();
+                if t == "max" {
+                    Some((t.to_owned(), Duration::MAX))
+                } else {
+                    t.parse::<u64>().ok().map(|ms| (t.to_owned(), Duration::from_millis(ms)))
+                }
+            })
+            .collect();
+        let reps: usize = std::env::var("KOPT_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
         for (name, img, key, reference) in
             [(&name_a, &img_a, key_a, &ref_a), (&name_b, &img_b, key_b, &ref_b)]
         {
-            vis.evict_cache_to_bytes(0);
-            assert!(vis.encode_cached(img, key).expect("cache probe").is_none());
-            let mut steps = 0usize;
-            let mut worst = Duration::ZERO;
-            let mut last_layers = 0usize;
-            let (enc, stats) = loop {
-                let t = Instant::now();
-                let step = vis.encode_image_step(img, key, &stream, VISION_SLICE_BUDGET).expect("step");
-                worst = worst.max(t.elapsed());
-                steps += 1;
-                assert!(stream.is_idle().expect("stream query"), "a step returned with work still queued");
-                match step {
-                    EncodeStep::Ready { image, stats } => break (image, stats.expect("a real encode has stats")),
-                    EncodeStep::Pending { layers_done } => {
-                        assert!(layers_done > last_layers && layers_done < layers, "a slice runs at least one layer");
-                        last_layers = layers_done;
-                        assert_eq!(vis.encode_in_flight(), Some((key, layers_done)));
-                    }
+            for (label, budget) in &budgets {
+                let mut totals: Vec<f64> = Vec::new();
+                let mut steps = 0usize;
+                let mut worst = Duration::ZERO;
+                let mut most_layers = 0usize;
+                let mut same = true;
+                for _ in 0..reps {
+                    vis.evict_cache_to_bytes(0);
+                    assert!(vis.encode_cached(img, key).expect("cache probe").is_none());
+                    steps = 0;
+                    let mut last_layers = 0usize;
+                    let (enc, stats) = loop {
+                        let t = Instant::now();
+                        let step = vis.encode_image_step(img, key, &stream, *budget).expect("step");
+                        worst = worst.max(t.elapsed());
+                        steps += 1;
+                        assert!(stream.is_idle().expect("stream query"), "a step returned with work still queued");
+                        match step {
+                            EncodeStep::Ready { image, stats } => {
+                                most_layers = most_layers.max(layers - last_layers);
+                                break (image, stats.expect("a real encode has stats"));
+                            }
+                            EncodeStep::Pending { layers_done } => {
+                                assert!(layers_done > last_layers && layers_done < layers, "a slice runs at least one layer");
+                                most_layers = most_layers.max(layers_done - last_layers);
+                                last_layers = layers_done;
+                                assert_eq!(vis.encode_in_flight(), Some((key, layers_done)));
+                            }
+                        }
+                    };
+                    assert_eq!(vis.encode_in_flight(), None, "a finished encode leaves the arena free");
+                    assert_eq!(usize::try_from(stats.slices).expect("slices"), steps);
+                    totals.push(stats.wall.as_secs_f64() * 1e3);
+                    same &= emb(&enc, img)[..] == reference[..];
+                    assert!(vis.encode_cached(img, key).expect("cache probe").is_some(), "the finished encode is cached");
                 }
-            };
-            assert_eq!(vis.encode_in_flight(), None, "a finished encode leaves the arena free");
-            assert_eq!(usize::try_from(stats.slices).expect("slices"), steps);
-            let same = emb(&enc, img)[..] == reference[..];
-            println!(
-                "KOPT_VIS_SLICED budgeted img={name} patches={} steps={steps} gpu_ms={:.1} wall_ms={:.1} worst_step_ms={:.2} budget_ms={} identical={same}",
-                stats.patches,
-                stats.gpu.as_secs_f64() * 1e3,
-                stats.wall.as_secs_f64() * 1e3,
-                worst.as_secs_f64() * 1e3,
-                VISION_SLICE_BUDGET.as_millis(),
-            );
-            assert!(same, "budgeted slices changed the encoder output of {name}");
-            assert!(vis.encode_cached(img, key).expect("cache probe").is_some(), "the finished encode is cached");
+                totals.sort_by(f64::total_cmp);
+                println!(
+                    "KOPT_VIS_SLICED budget_ms={label} img={name} patches={} steps={steps} most_layers_per_step={most_layers} total_ms median={:.2} min={:.2} worst_step_ms={:.2} reps={reps} identical={same}",
+                    img.n_vit_h * img.n_vit_w,
+                    totals[totals.len() / 2],
+                    totals[0],
+                    worst.as_secs_f64() * 1e3,
+                );
+                assert!(same, "budget {label} ms changed the encoder output of {name}");
+            }
         }
 
         // 2. Park image A after two layers, then drop it (its request went away).
