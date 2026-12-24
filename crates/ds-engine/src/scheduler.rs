@@ -677,6 +677,9 @@ impl EngineHandle {
                 let mut slot_dspark_accepted = [0usize; MAX_RUNNER_TOKENS];
                 let mut slot_dspark_us = [[0u64; 3]; MAX_RUNNER_TOKENS];
                 let mut lane_state = lane::State::new();
+                // Whether the last prefill-lane turn was an image-encoder slice: the next prefill
+                // turn then goes to a request that needs no encoder, if one is prefilling.
+                let mut last_prefill_turn_was_encode_slice = false;
                 let mut cgroup_check_tick: u64 = 0;
                 let dspark_batch_max_streams =
                     super::model::configured_dspark_batch_max_streams();
@@ -811,6 +814,13 @@ impl EngineHandle {
                     );
                     if let Some(ref mut r) = runner {
                         r.clear_idle_slot_prefix_blocks(&free_slots);
+                        // An image encode parked between two slices whose request is gone
+                        // (cancelled, failed, finished another way): drop it so the arena and its
+                        // staging slot are free. Nothing of it runs on the card between slices.
+                        let parked = r.vision_encode_in_flight().map(|(key, _)| key);
+                        if parked.is_some() && parked_encode_owner(&active, parked).is_none() {
+                            r.abort_vision_encode();
+                        }
                     }
 
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
@@ -949,6 +959,8 @@ impl EngineHandle {
                             lane_state = lane::step(lane_state, lane::Event { has_prefill, has_decode });
 
                             if lane_state.chosen == Lane::Prefill {
+                                let after_encode_slice =
+                                    std::mem::take(&mut last_prefill_turn_was_encode_slice);
                                 // Fast path: pack >= 2 concurrent short-suffix final prefills (1..=128 remaining
                                 // tokens each -> zero 256-slot window_kv ring wraparound!) into ONE single batched
                                 // 40-layer pass + batched LM head + batched DSpark KV seed!
@@ -1079,28 +1091,39 @@ impl EngineHandle {
                                     }
                                 }
                                 // Prefer advancing a sequence already mid-prefill so shared prefix
-                                // snapshots become available to waiting peers as quickly as possible.
-                                let p_idx = active
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(_, s)| {
-                                        seq_phase(s.prefill_idx, s.req.prompt_tokens.len())
-                                            == SeqPhase::Prefilling
-                                    })
-                                    .max_by_key(|(_, s)| s.prefill_idx)
-                                    // `Lane::Prefill` can only be chosen off a Prefilling sequence,
-                                    // so the filter is never empty; row 0 is the neutural answer if
-                                    // the lane state ever disagrees with the active list.
-                                    .map_or(0, |(i, _)| i);
+                                // snapshots become available to waiting peers as quickly as possible
+                                // (`pick_prefill_seq` adds the two rules for sliced image encodes).
+                                let p_idx = pick_prefill_seq(
+                                    &active,
+                                    after_encode_slice,
+                                    r.vision_encode_in_flight().map(|(key, _)| key),
+                                );
                                 let target = compute_shared_prefix_target(p_idx, &active, &waiting);
-                                if !active[p_idx].images_encoded_done
-                                    && !active[p_idx].req.images.is_empty()
-                                {
+                                if needs_image_encode(&active[p_idx]) {
+                                    // One encoder slice (whole `ViT` layers within
+                                    // `VISION_SLICE_BUDGET`, at least one) is a prefill-lane turn of
+                                    // its own: `prefill_idx` does not move, the lane machine has
+                                    // already handed the next turn to decode, and the turn ends
+                                    // here. Images the cache has cost no turn.
                                     let min_pos = active[p_idx].prefill_idx;
-                                    match r.encode_images(&active[p_idx].req.images, min_pos) {
-                                        Ok(enc) => {
-                                            active[p_idx].encoded_images = enc;
-                                            active[p_idx].images_encoded_done = true;
+                                    let seq = &mut active[p_idx];
+                                    match r.encode_images_step(
+                                        &seq.req.images,
+                                        &seq.image_keys,
+                                        min_pos,
+                                        &mut seq.encoded_images,
+                                    ) {
+                                        Ok(step) => {
+                                            if step.done {
+                                                seq.images_encoded_done = true;
+                                            }
+                                            if let Some(slice) = step.slice {
+                                                last_prefill_turn_was_encode_slice = true;
+                                                if crate::trace_dump::is_trace_active() {
+                                                    record_vision_trace(&active, waiting.len(), p_idx, &step, slice);
+                                                }
+                                                continue;
+                                            }
                                         }
                                         Err(e) => {
                                             let msg = format!("{e:#}");
@@ -3080,6 +3103,115 @@ fn deliver_step_and_retire(
                 output_tokens: done.generated,
             });
         }
+    }
+}
+
+/// Whether `s` still has images to push through the encoder before its prompt can prefill.
+fn needs_image_encode(s: &ActiveSeq) -> bool {
+    !s.images_encoded_done && !s.req.images.is_empty()
+}
+
+/// The request the image encode parked in the vision arena belongs to: one that is still
+/// prefilling, has not finished its images, and carries an image with that content hash.
+///
+/// `None` when nothing is parked or when that request is gone, in which case the parked encode is
+/// an orphan and the scheduler drops it.
+fn parked_encode_owner(active: &[ActiveSeq], parked: Option<[u64; 2]>) -> Option<usize> {
+    let key = parked?;
+    active.iter().position(|s| {
+        seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Prefilling
+            && needs_image_encode(s)
+            && s.image_keys.iter().any(|k| k.hash == key)
+    })
+}
+
+/// Which prefilling request gets this prefill-lane turn.
+///
+/// The base rule is unchanged: the request furthest into its prompt, so shared prefix snapshots
+/// reach waiting peers as early as possible (row 0 if nothing is prefilling, which the lane
+/// machine never asks for). Sliced image encodes add two rules:
+///
+/// 1. The prefill turn after an encoder slice goes to the furthest request that needs no
+///    encoder, if one is prefilling, so text prefill keeps moving while an image encodes.
+/// 2. There is one arena. If the furthest request needs the encoder while another live
+///    request's image is parked in it, that owner gets the turn, so a parked encode is finished
+///    and never thrown away while its request is alive.
+fn pick_prefill_seq(
+    active: &[ActiveSeq],
+    after_encode_slice: bool,
+    parked: Option<[u64; 2]>,
+) -> usize {
+    let furthest = |skip_encoders: bool| {
+        active
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Prefilling
+                    && !(skip_encoders && needs_image_encode(s))
+            })
+            .max_by_key(|(_, s)| s.prefill_idx)
+            .map(|(i, _)| i)
+    };
+    if after_encode_slice && let Some(i) = furthest(true) {
+        return i;
+    }
+    let p_idx = furthest(false).unwrap_or(0);
+    if active.get(p_idx).is_some_and(needs_image_encode)
+        && let Some(owner) = parked_encode_owner(active, parked)
+    {
+        return owner;
+    }
+    p_idx
+}
+
+/// Step-trace records of one image-encoder slice: `vision_slice` (host time of the slice, `batch`
+/// = `ViT` layers done so far) and, when the slice finished an image, `vision_encode` (card time:
+/// the summed synced slices; `batch` = slices, `pos_max` = patches) and `vision_encode_wall`
+/// (first slice to last, including the turns other requests took in between).
+fn record_vision_trace(
+    active: &[ActiveSeq],
+    waiting: usize,
+    p_idx: usize,
+    step: &crate::vision::ImagesStep,
+    slice: Duration,
+) {
+    let prefill_cnt = active
+        .iter()
+        .filter(|s| seq_phase(s.prefill_idx, s.req.prompt_tokens.len()) == SeqPhase::Prefilling)
+        .count();
+    let prompt_tokens = active.get(p_idx).map_or(0, |s| s.req.prompt_tokens.len());
+    let event = |kind: &'static str, dur: Duration, batch: usize, pos_max: usize| {
+        crate::trace_dump::StepTraceEvent {
+            dur_us: total_u64(dur.as_micros()),
+            kind,
+            active: active.len(),
+            waiting,
+            decode_ready: active.len().saturating_sub(prefill_cnt),
+            prefill_ready: prefill_cnt,
+            batch,
+            pos_max,
+            prompt_tokens,
+            cached_tokens: 0,
+            temps: Vec::new(),
+            dspark_synced: 0,
+            dspark_emitted: 0,
+            dspark_accepted: 0,
+            dspark_skip_reason: None,
+            draft_us: 0,
+            verify_us: 0,
+            node1_hbm_free_mib: None,
+        }
+    };
+    crate::trace_dump::record_engine_step(&event("vision_slice", slice, step.layers_done, 0));
+    if let Some(st) = step.finished {
+        let slices = usize::try_from(st.slices).unwrap_or(usize::MAX);
+        crate::trace_dump::record_engine_step(&event("vision_encode", st.gpu, slices, st.patches));
+        crate::trace_dump::record_engine_step(&event(
+            "vision_encode_wall",
+            st.wall,
+            slices,
+            st.patches,
+        ));
     }
 }
 

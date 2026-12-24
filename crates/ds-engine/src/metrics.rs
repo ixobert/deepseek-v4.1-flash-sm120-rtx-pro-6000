@@ -456,6 +456,14 @@ pub struct EngineMetrics {
     pub slot_win_blocks_bytes: AtomicUsize,
     /// Resident host RAM bytes held by `VisionLruCache` image embeddings.
     pub vision_cache_bytes: AtomicUsize,
+    /// 1 while an image encode is parked between two slices (the scheduler is not inside it).
+    pub vision_encode_in_flight: AtomicU8,
+    /// Image encodes finished on the card (cache hits are not counted).
+    pub vision_encodes_total: AtomicU64,
+    /// Summed card time of those encodes in microseconds (host time inside the synced slices).
+    pub vision_encode_gpu_us_total: AtomicU64,
+    /// Summed first-slice-to-last-slice wall time of those encodes in microseconds.
+    pub vision_encode_wall_us_total: AtomicU64,
     /// Optional shared counters from the Sharded Hot-Engram Cache in GDDR7.
     engram_gpu_stats: std::sync::OnceLock<Arc<crate::model::engram_gpu::GpuEngramStats>>,
 }
@@ -527,6 +535,10 @@ impl EngineMetrics {
             prefix_cache_bytes: AtomicUsize::new(0),
             slot_win_blocks_bytes: AtomicUsize::new(0),
             vision_cache_bytes: AtomicUsize::new(0),
+            vision_encode_in_flight: AtomicU8::new(0),
+            vision_encodes_total: AtomicU64::new(0),
+            vision_encode_gpu_us_total: AtomicU64::new(0),
+            vision_encode_wall_us_total: AtomicU64::new(0),
             engram_gpu_stats: std::sync::OnceLock::new(),
         }
     }
@@ -609,6 +621,27 @@ impl EngineMetrics {
     /// Attach the Sharded Hot-Engram Cache counters once the runner finishes initializing.
     pub fn attach_engram_gpu_stats(&self, stats: Arc<crate::model::engram_gpu::GpuEngramStats>) {
         let _ = self.engram_gpu_stats.set(stats);
+    }
+
+    /// Marks whether an image encode is parked between two slices.
+    #[inline]
+    pub fn set_vision_encode_in_flight(&self, in_flight: bool) {
+        self.vision_encode_in_flight
+            .store(u8::from(in_flight), Ordering::Relaxed);
+    }
+
+    /// Counts one image encode finished on the card, with its card time and its wall time.
+    #[inline]
+    pub fn record_vision_encode(&self, gpu: std::time::Duration, wall: std::time::Duration) {
+        self.vision_encodes_total.fetch_add(1, Ordering::Relaxed);
+        self.vision_encode_gpu_us_total.fetch_add(
+            u64::try_from(gpu.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+        self.vision_encode_wall_us_total.fetch_add(
+            u64::try_from(wall.as_micros()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     /// Update live host RAM gauges for prefix snapshots, active slot window blocks, and vision LRU cache.
@@ -1290,6 +1323,34 @@ impl EngineMetrics {
         let _ = writeln!(out, "# HELP ds_vision_cache_bytes Host RAM bytes held by VisionLruCache image embeddings.");
         let _ = writeln!(out, "# TYPE ds_vision_cache_bytes gauge");
         let _ = writeln!(out, "ds_vision_cache_bytes {v_bytes}");
+        let _ = writeln!(out, "# HELP ds_vision_encode_in_flight 1 while an image encode is parked between two encoder slices.");
+        let _ = writeln!(out, "# TYPE ds_vision_encode_in_flight gauge");
+        let _ = writeln!(
+            out,
+            "ds_vision_encode_in_flight {}",
+            self.vision_encode_in_flight.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# HELP ds_vision_encodes_total Image encodes finished on the card (cache hits excluded).");
+        let _ = writeln!(out, "# TYPE ds_vision_encodes_total counter");
+        let _ = writeln!(
+            out,
+            "ds_vision_encodes_total {}",
+            self.vision_encodes_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# HELP ds_vision_encode_gpu_seconds_total Card time of finished image encodes (host time inside synced encoder slices).");
+        let _ = writeln!(out, "# TYPE ds_vision_encode_gpu_seconds_total counter");
+        let _ = writeln!(
+            out,
+            "ds_vision_encode_gpu_seconds_total {:.6}",
+            std::time::Duration::from_micros(self.vision_encode_gpu_us_total.load(Ordering::Relaxed)).as_secs_f64()
+        );
+        let _ = writeln!(out, "# HELP ds_vision_encode_wall_seconds_total First-slice-to-last-slice wall time of finished image encodes.");
+        let _ = writeln!(out, "# TYPE ds_vision_encode_wall_seconds_total counter");
+        let _ = writeln!(
+            out,
+            "ds_vision_encode_wall_seconds_total {:.6}",
+            std::time::Duration::from_micros(self.vision_encode_wall_us_total.load(Ordering::Relaxed)).as_secs_f64()
+        );
 
         if let Some(stats) = self.engram_gpu_stats.get() {
             let (hits, misses, bypasses, cap_bytes) = stats.snapshot();

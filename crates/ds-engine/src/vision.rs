@@ -394,8 +394,9 @@ impl VisionScratchArena {
         self.cursor = 0;
     }
 
+    /// Reserves `n_u16` elements (256-byte aligned) and returns their offset from the slab base.
     #[inline]
-    fn bump(&mut self, n_u16: usize) -> Result<*mut u16> {
+    fn bump(&mut self, n_u16: usize) -> Result<usize> {
         let aligned = (n_u16 + 127) & !127; // 256-byte alignment
         let end = self.cursor + aligned;
         anyhow::ensure!(
@@ -403,11 +404,120 @@ impl VisionScratchArena {
             "VisionScratchArena overflow: need {end} u16s > {}",
             self.slab.len()
         );
-        // SAFETY: the block touches only device buffers whose residency this function owns.
-        let ptr = unsafe { self.slab.as_mut_ptr().add(self.cursor) };
+        let off = self.cursor;
         self.cursor = end;
-        Ok(ptr)
+        Ok(off)
     }
+
+    /// Device pointer of an offset `bump` returned since the last `reset`.
+    #[inline]
+    fn ptr(&mut self, off: usize) -> *mut u16 {
+        assert!(off <= self.cursor, "vision arena offset past the cursor");
+        // SAFETY: `off` came from `bump`, so it is inside the slab this arena owns.
+        unsafe { self.slab.as_mut_ptr().add(off) }
+    }
+}
+
+/// One image part-way through the encoder, parked between two `encode_image_step` calls.
+///
+/// It owns the pinned staging slot the result is copied into and the offsets of its activations
+/// in the arena. Between steps nothing of it runs on the card, so dropping it is always safe.
+struct EncodeJob {
+    /// Content hash of the image.
+    key: [u64; 2],
+    /// Pinned staging the aligner output is copied into by the last slice.
+    staging: PooledVisionUva,
+    patches_off: usize,
+    x_off: usize,
+    norm_off: usize,
+    qkv_off: usize,
+    q_off: usize,
+    k_off: usize,
+    v_off: usize,
+    attn_off: usize,
+    mlp_w1_off: usize,
+    mlp_act_off: usize,
+    /// `ViT` layers already run and synced.
+    next_layer: usize,
+    /// Whether the patch copy-in and the patch embedding ran.
+    embedded: bool,
+    /// Steps taken so far.
+    slices: u32,
+    /// Host time spent inside steps (each one ends with a stream sync).
+    gpu: std::time::Duration,
+    /// When the first step started.
+    begun: std::time::Instant,
+}
+
+/// The arena and the one encode that may be using it, under one lock.
+struct VisionEncodeState {
+    arena: VisionScratchArena,
+    /// The encode parked between two steps. `Some` means the arena is in use.
+    job: Option<EncodeJob>,
+}
+
+/// How one finished encode went, for the step trace and the metrics.
+#[derive(Debug, Clone, Copy)]
+pub struct EncodeStats {
+    /// `ViT` patches of the image.
+    pub patches: usize,
+    /// Steps the encode was run in.
+    pub slices: u32,
+    /// Host time spent inside those steps; every step ends with a stream sync, so this is the
+    /// time the card spent on the image.
+    pub gpu: std::time::Duration,
+    /// Time from the first step to the end of the last, including whatever ran in between.
+    pub wall: std::time::Duration,
+}
+
+/// Host time one scheduler turn lets the encoder run before it must yield: a slice always runs one
+/// whole `ViT` layer and stops at the first layer boundary at or past this. About one decode pass,
+/// so an encode costs the other requests one pass-length wait per turn when layers are short; a
+/// layer longer than this (48.8 ms of attention at 8,649 patches today) is a slice of its own.
+pub const VISION_SLICE_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
+/// Outcome of one `Gb300ModelRunner::encode_images_step` over the images of one request.
+#[derive(Debug, Clone, Copy)]
+pub struct ImagesStep {
+    /// Every image the request needs is encoded.
+    pub done: bool,
+    /// Host time of the encoder slice this call ran and waited for, `None` when the cache had
+    /// everything and no kernel ran.
+    pub slice: Option<std::time::Duration>,
+    /// Set when that slice finished an image.
+    pub finished: Option<EncodeStats>,
+    /// `ViT` layers of the current image done after this call.
+    pub layers_done: usize,
+}
+
+impl ImagesStep {
+    /// All needed images are encoded and this call ran no kernel.
+    #[must_use]
+    pub fn done_without_slice() -> Self {
+        Self {
+            done: true,
+            slice: None,
+            finished: None,
+            layers_done: 0,
+        }
+    }
+}
+
+/// Outcome of one `VisionState::encode_image_step`.
+#[derive(Debug)]
+pub enum EncodeStep {
+    /// The image is encoded. `stats` is `None` when the cache had it and no kernel ran.
+    Ready {
+        /// The encoded image, positioned at the request's span.
+        image: EncodedImage,
+        /// Timing of the encode, absent for a cache hit.
+        stats: Option<EncodeStats>,
+    },
+    /// A slice ran and layers remain; nothing is running on the card.
+    Pending {
+        /// `ViT` layers done so far.
+        layers_done: usize,
+    },
 }
 
 /// GDDR7-resident DeepSeek-V4.1 `ViT` (32 layers, D=1024) + 3x3 Aligner (9216->5120->5120).
@@ -434,8 +544,9 @@ pub struct VisionState {
     pub image_end: Arc<UvaPinnedBuf<u16>>,
     /// `[5120]` BF16 embedding written at each image newline row (portable pinned UVA for all TP ranks).
     pub image_newline: Arc<UvaPinnedBuf<u16>>,
-    /// Reusable bump arena for the transient `ViT` and Aligner buffers in GPU 0 GDDR7.
-    arena: parking_lot::Mutex<VisionScratchArena>,
+    /// Reusable bump arena for the transient `ViT` and Aligner buffers in GPU 0 GDDR7, with the
+    /// encode currently parked in it (one image at a time).
+    enc: parking_lot::Mutex<VisionEncodeState>,
     /// Small reusable portable pinned staging pool (<=160.3 MiB) for active in-flight images (H3/HIGH-1).
     staging_pool: Arc<parking_lot::Mutex<Vec<VisionStagingSlot>>>,
     /// Bounded LRU cache of encoded image embeddings in pageable host RAM (default 2048 entries / 20 GiB).
@@ -560,7 +671,10 @@ impl VisionState {
             image_start,
             image_end,
             image_newline,
-            arena: parking_lot::Mutex::new(VisionScratchArena::alloc()?),
+            enc: parking_lot::Mutex::new(VisionEncodeState {
+                arena: VisionScratchArena::alloc()?,
+                job: None,
+            }),
             staging_pool: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(
                 VISION_STAGING_POOL_CAP,
             ))),
@@ -578,17 +692,93 @@ impl VisionState {
         self.cache.lock().evict_to_bytes(target_bytes)
     }
 
-    /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on GB300 SM103
+    /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner, blocking until it is done
     /// (returns an `Arc`-shared cached entry in 0ms if the same image was already encoded).
     ///
-    /// The body is the whole `ViT` + Aligner kernel pipeline: 32 blocks, then two aligner stages,
-    /// then the delimiter embedding build. Every intermediate is a bump of the one
-    /// `VisionScratchArena`, so the only state it carries is the image and the arena cursor; a
-    /// split would trade one readable pipeline for a ~20-borrow parameter list.
+    /// This is `encode_image_step` driven to completion one layer per step, so it runs exactly the
+    /// kernels, order and values of the sliced path the scheduler uses, with a stream sync after
+    /// every layer.
     ///
     /// # Errors
     ///
     /// Returns an arena overflow, a CUDA kernel failure, or a Grace-UVA allocation failure.
+    pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
+        let key = image_content_hash(img);
+        loop {
+            if let EncodeStep::Ready { image, .. } =
+                self.encode_image_step(img, key, stream, std::time::Duration::ZERO)?
+            {
+                return Ok(image);
+            }
+        }
+    }
+
+    /// Content hash and finished layer count of the encode parked between two steps, if any.
+    pub fn encode_in_flight(&self) -> Option<([u64; 2], usize)> {
+        self.enc.lock().job.as_ref().map(|j| (j.key, j.next_layer))
+    }
+
+    /// Drops the encode parked between two steps, if any, and frees the arena and its staging slot.
+    ///
+    /// Every step syncs the stream before it returns, so no kernel or copy of the dropped encode is
+    /// still running. Returns whether there was one.
+    pub fn abort_encode(&self) -> bool {
+        let mut st = self.enc.lock();
+        let had = st.job.take().is_some();
+        if had {
+            st.arena.reset();
+        }
+        had
+    }
+
+    /// The cache-hit path of an encode: copies the cached embeddings into pooled pinned staging
+    /// without touching the GPU or the arena. `None` on a miss.
+    ///
+    /// # Errors
+    ///
+    /// Returns a pinned-staging allocation failure.
+    pub fn encode_cached(&self, img: &PreparedImage, key: [u64; 2]) -> Result<Option<EncodedImage>> {
+        let Some(cached) = self.cache.lock().get(key) else {
+            return Ok(None);
+        };
+        let mut staging =
+            PooledVisionUva::acquire(&self.staging_pool, cached.aligner.len(), cached.span_len)?;
+        staging.aligner_mut_slice()[..cached.aligner.len()].copy_from_slice(&cached.aligner);
+        staging.types_mut_slice()[..cached.span_len].copy_from_slice(&cached.types);
+        staging.img_idxs_mut_slice()[..cached.span_len].copy_from_slice(&cached.img_idxs);
+        Ok(Some(EncodedImage {
+            start: img.start,
+            data: Arc::new(EncodedImageData {
+                span_len: cached.span_len,
+                staging,
+                image_start: Arc::clone(&self.image_start),
+                image_end: Arc::clone(&self.image_end),
+                image_newline: Arc::clone(&self.image_newline),
+            }),
+        }))
+    }
+
+    /// Advances the encode of `img` (content hash `key`) by one slice on `stream` and waits for it.
+    ///
+    /// A slice is whole `ViT` layers: it always runs one, then keeps going while the host time
+    /// spent in this call is below `budget`. The first slice also copies the patches in and runs
+    /// the patch embedding; the slice that runs layer 32 also runs the aligner and the copy out.
+    /// The stream is synced after every layer, so when this returns nothing of the encode is
+    /// running on the card: the caller may run any other work, drop the request, or call
+    /// `abort_encode`. `img.patches_bf16` is only read during the first slice.
+    ///
+    /// There is one arena, so one encode at a time. A parked encode of a different image is dropped
+    /// and this one starts from its first layer; the scheduler therefore gives the encode turn to
+    /// the request whose image is parked for as long as that request is alive.
+    ///
+    /// Same kernels, same order and same values as one uninterrupted encode: only stream syncs
+    /// are added between layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an arena overflow, a CUDA kernel failure, or a Grace-UVA allocation failure. The
+    /// stream is drained first and the parked encode is dropped, so the arena and the staging slot
+    /// are free again.
     ///
     /// # Panics
     ///
@@ -596,56 +786,178 @@ impl VisionState {
     /// count are derived from the checkpoint config), never on image content.
     #[expect(
         clippy::too_many_lines,
-        reason = "one linear SM103 ViT+aligner kernel pipeline whose only state is the image and the arena cursor"
+        reason = "start, slice, error drain and finish of one encode share the arena lock and the sync guard"
     )]
-    pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
-        let key = image_content_hash(img);
-        if let Some(cached) = self.cache.lock().get(key) {
-            let mut staging =
-                PooledVisionUva::acquire(&self.staging_pool, cached.aligner.len(), cached.span_len)?;
-            staging.aligner_mut_slice()[..cached.aligner.len()].copy_from_slice(&cached.aligner);
-            staging.types_mut_slice()[..cached.span_len].copy_from_slice(&cached.types);
-            staging.img_idxs_mut_slice()[..cached.span_len].copy_from_slice(&cached.img_idxs);
-            return Ok(EncodedImage {
-                start: img.start,
-                data: Arc::new(EncodedImageData {
-                    span_len: cached.span_len,
-                    staging,
-                    image_start: Arc::clone(&self.image_start),
-                    image_end: Arc::clone(&self.image_end),
-                    image_newline: Arc::clone(&self.image_newline),
-                }),
+    pub fn encode_image_step(
+        &self,
+        img: &PreparedImage,
+        key: [u64; 2],
+        stream: &CudaStream,
+        budget: std::time::Duration,
+    ) -> Result<EncodeStep> {
+        if let Some(image) = self.encode_cached(img, key)? {
+            return Ok(EncodeStep::Ready { image, stats: None });
+        }
+        let t0 = std::time::Instant::now();
+        let mut guard = self.enc.lock();
+        let st = &mut *guard;
+        if st.job.as_ref().is_some_and(|j| j.key != key) {
+            // Nothing of the parked encode is running (every step ends synced), so dropping it
+            // only returns its staging slot and lets the arena be reset below.
+            st.job = None;
+        }
+        if st.job.is_none() {
+            let n = img.n_vit_h * img.n_vit_w;
+            let d = ds41::VISION_HIDDEN_SIZE;
+            let inter = ds41::VISION_INTERMEDIATE_SIZE;
+            let out_elems = img.n_llm_h * img.n_llm_w * ds41::HIDDEN_SIZE;
+            // Pooled pinned staging first, the arena second: the same order as before slicing.
+            let staging = PooledVisionUva::acquire(&self.staging_pool, out_elems, img.types.len())?;
+            // O(1) bump-allocate all transient ViT buffers from the reusable GPU 0 arena
+            // (0 per-image cudaMalloc/cudaFree, 0 PCIe UVA traffic inside ViT!).
+            let arena = &mut st.arena;
+            arena.reset();
+            let patches_off = arena.bump(img.patches_bf16.len())?;
+            let x_off = arena.bump(n * d)?;
+            let norm_off = arena.bump(n * d)?;
+            let qkv_off = arena.bump(n * 3 * d)?;
+            let q_off = arena.bump(n * d)?;
+            let k_off = arena.bump(n * d)?;
+            let v_off = arena.bump(n * d)?;
+            let attn_off = arena.bump(n * d)?;
+            let mlp_w1_off = arena.bump(n * 2 * inter)?;
+            let mlp_act_off = arena.bump(n * inter)?;
+            st.job = Some(EncodeJob {
+                key,
+                staging,
+                patches_off,
+                x_off,
+                norm_off,
+                qkv_off,
+                q_off,
+                k_off,
+                v_off,
+                attn_off,
+                mlp_w1_off,
+                mlp_act_off,
+                next_layer: 0,
+                embedded: false,
+                slices: 0,
+                gpu: std::time::Duration::ZERO,
+                begun: t0,
             });
         }
-        let n_h = img.n_vit_h;
-        let n_w = img.n_vit_w;
-        let n = n_h * n_w;
-        let d = ds41::VISION_HIDDEN_SIZE;
-        let h = ds41::VISION_NUM_HEADS;
-        let hd = ds41::VISION_HEAD_DIM;
-        let inter = ds41::VISION_INTERMEDIATE_SIZE;
-        let llm_d = ds41::HIDDEN_SIZE;
-        let n_llm = img.n_llm_h * img.n_llm_w;
-        let out_elems = n_llm * llm_d;
-        let span_len = img.types.len();
-        let s = stream.raw();
-
-        // Acquire pooled pinned staging BEFORE locking `arena` and arming `sync_guard` so LIFO
-        // drop on any early `?` return runs: (1) `sync_guard` -> `stream.sync()`, (2) unlock
-        // `arena`, (3) return `staging` to pool, (4) return to caller (`img.patches_bf16`) (H4).
-        let mut staging = PooledVisionUva::acquire(&self.staging_pool, out_elems, span_len)?;
-
-        // O(1) bump-allocate all transient ViT + Aligner buffers from reusable GPU 0 GDDR7
-        // VisionScratchArena (0 per-image cudaMalloc/cudaFree, 0 PCIe UVA traffic inside ViT!).
-        let mut arena = self.arena.lock();
+        let VisionEncodeState { arena, job: job_slot } = st;
+        let job = job_slot.as_mut().context("vision encode job")?;
+        // Drains the stream if a launch below fails, before the job (arena, staging) is dropped
+        // and before the caller can drop `img.patches_bf16` (H4).
         let mut sync_guard = StreamSyncGuard::new(stream);
+        let s = stream.raw();
+        let num_layers = self.blocks.len();
+        let run = (|| -> Result<bool> {
+            loop {
+                if !job.embedded {
+                    self.enqueue_patch_embed(arena, job, img, s)?;
+                    job.embedded = true;
+                }
+                if let Some(blk) = self.blocks.get(job.next_layer) {
+                    self.enqueue_layer(arena, job, img, blk, s)?;
+                    job.next_layer += 1;
+                }
+                let done = job.next_layer >= num_layers;
+                if done {
+                    self.enqueue_final_norm_and_aligner(arena, job, img, s)?;
+                }
+                stream.sync()?;
+                if done || t0.elapsed() >= budget {
+                    return Ok(done);
+                }
+            }
+        })();
+        let done = match run {
+            Ok(done) => done,
+            Err(e) => {
+                drop(sync_guard);
+                *job_slot = None;
+                arena.reset();
+                return Err(e);
+            }
+        };
+        sync_guard.disarm();
+        job.slices += 1;
+        job.gpu += t0.elapsed();
+        if !done {
+            return Ok(EncodeStep::Pending {
+                layers_done: job.next_layer,
+            });
+        }
+        let job = job_slot.take().context("vision encode job")?;
         arena.reset();
-        let patches_ptr = arena.bump(img.patches_bf16.len())?;
+        drop(guard);
+
+        let EncodeJob {
+            mut staging,
+            slices,
+            gpu,
+            begun,
+            ..
+        } = job;
+        let span_len = img.types.len();
+        let out_elems = img.n_llm_h * img.n_llm_w * ds41::HIDDEN_SIZE;
+        let out_bytes = out_elems * std::mem::size_of::<u16>();
+        staging.types_mut_slice()[..span_len].copy_from_slice(&img.types);
+        staging.img_idxs_mut_slice()[..span_len].copy_from_slice(&img.img_idxs);
+
+        let entry_bytes = out_bytes
+            .saturating_add(span_len)
+            .saturating_add(span_len.saturating_mul(std::mem::size_of::<i32>()));
+        let cached = Arc::new(CachedImageData {
+            span_len,
+            aligner: staging.aligner_slice()[..out_elems].to_vec(),
+            types: img.types.clone(),
+            img_idxs: img.img_idxs.clone(),
+        });
+        self.cache.lock().insert(key, cached, entry_bytes);
+
+        let data = Arc::new(EncodedImageData {
+            span_len,
+            staging,
+            image_start: Arc::clone(&self.image_start),
+            image_end: Arc::clone(&self.image_end),
+            image_newline: Arc::clone(&self.image_newline),
+        });
+
+        Ok(EncodeStep::Ready {
+            image: EncodedImage {
+                start: img.start,
+                data,
+            },
+            stats: Some(EncodeStats {
+                patches: img.n_vit_h * img.n_vit_w,
+                slices,
+                gpu,
+                wall: begun.elapsed(),
+            }),
+        })
+    }
+
+    /// Queues the patch copy-in and the patch embedding of a fresh job on `s` (no sync).
+    fn enqueue_patch_embed(
+        &self,
+        arena: &mut VisionScratchArena,
+        job: &EncodeJob,
+        img: &PreparedImage,
+        s: ffi::DsStream,
+    ) -> Result<()> {
+        let n = img.n_vit_h * img.n_vit_w;
+        let d = ds41::VISION_HIDDEN_SIZE;
+        let patches_ptr = arena.ptr(job.patches_off);
+        let x_ptr = arena.ptr(job.x_off);
         let patch_bytes = std::mem::size_of_val(img.patches_bf16.as_slice());
         if patch_bytes > 0 {
             check_cuda(
                 // SAFETY: `patches_ptr` is a valid device slice of `patch_bytes` inside `arena`,
-                // `img.patches_bf16` stays alive past `stream.sync()` below, and the copy is
+                // `img.patches_bf16` is borrowed for the whole step, which syncs `s` before returning, and the copy is
                 // ordered on `s` before `vision_patch_embed`.
                 unsafe {
                     ffi::ds_cuda_memcpy_h2d(
@@ -658,16 +970,6 @@ impl VisionState {
                 "vision_patches_h2d",
             )?;
         }
-        let x_ptr = arena.bump(n * d)?;
-        let norm_ptr = arena.bump(n * d)?;
-        let qkv_ptr = arena.bump(n * 3 * d)?;
-        let q_ptr = arena.bump(n * d)?;
-        let k_ptr = arena.bump(n * d)?;
-        let v_ptr = arena.bump(n * d)?;
-        let attn_ptr = arena.bump(n * d)?;
-        let mlp_w1_ptr = arena.bump(n * 2 * inter)?;
-        let mlp_act_ptr = arena.bump(n * inter)?;
-
         // 1. PatchEmbed: [n, 588] x [1024, 588]^T + bias -> x_ptr [n, 1024]
         check_cuda(
             // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
@@ -701,228 +1003,278 @@ impl VisionState {
             },
             "vision_patch_bias",
         )?;
+        Ok(())
+    }
 
+    /// Queues one `ViT` block (13 launches) of the parked job on `s` (no sync).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear ViT block of 13 launches whose only state is the arena offsets of the job"
+    )]
+    fn enqueue_layer(
+        &self,
+        arena: &mut VisionScratchArena,
+        job: &EncodeJob,
+        img: &PreparedImage,
+        blk: &VisionBlockWeights,
+        s: ffi::DsStream,
+    ) -> Result<()> {
+        let n_h = img.n_vit_h;
+        let n_w = img.n_vit_w;
+        let n = n_h * n_w;
+        let d = ds41::VISION_HIDDEN_SIZE;
+        let h = ds41::VISION_NUM_HEADS;
+        let hd = ds41::VISION_HEAD_DIM;
+        let inter = ds41::VISION_INTERMEDIATE_SIZE;
+        let x_ptr = arena.ptr(job.x_off);
+        let norm_ptr = arena.ptr(job.norm_off);
+        let qkv_ptr = arena.ptr(job.qkv_off);
+        let q_ptr = arena.ptr(job.q_off);
+        let k_ptr = arena.ptr(job.k_off);
+        let v_ptr = arena.ptr(job.v_off);
+        let attn_ptr = arena.ptr(job.attn_off);
+        let mlp_w1_ptr = arena.ptr(job.mlp_w1_off);
+        let mlp_act_ptr = arena.ptr(job.mlp_act_off);
         let attn_scale = size_f32(hd).sqrt().recip();
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_rmsnorm_bf16(
+                    x_ptr,
+                    blk.norm1.as_ptr(),
+                    norm_ptr,
+                    count_i32(n),
+                    count_i32(d),
+                    ds41::VISION_RMS_NORM_EPS,
+                    s,
+                )
+            },
+            "vision_norm1",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_cublaslt_bf16_gemm_bf16(
+                    norm_ptr,
+                    blk.wqkv_w.as_ptr(),
+                    qkv_ptr,
+                    count_i32(n),
+                    count_i32(3 * d),
+                    count_i32(d),
+                    s,
+                )
+            },
+            "vision_wqkv",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_add_bias_bf16(
+                    qkv_ptr,
+                    blk.wqkv_b.as_ptr(),
+                    count_i32(n),
+                    count_i32(3 * d),
+                    s,
+                )
+            },
+            "vision_wqkv_bias",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_rope_2d_split_qkv_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_rope_2d_split_qkv_bf16(
+                    qkv_ptr,
+                    q_ptr,
+                    k_ptr,
+                    v_ptr,
+                    count_i32(n_h),
+                    count_i32(n_w),
+                    count_i32(h),
+                    count_i32(hd),
+                    ds41::VISION_ROPE_THETA,
+                    s,
+                )
+            },
+            "vision_rope_2d",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_sdpa_bidirectional_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_sdpa_bidirectional_bf16(
+                    q_ptr,
+                    k_ptr,
+                    v_ptr,
+                    attn_ptr,
+                    count_i32(n),
+                    count_i32(h),
+                    attn_scale,
+                    s,
+                )
+            },
+            "vision_sdpa",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_cublaslt_bf16_gemm_bf16(
+                    attn_ptr,
+                    blk.wo_w.as_ptr(),
+                    norm_ptr,
+                    count_i32(n),
+                    count_i32(d),
+                    count_i32(d),
+                    s,
+                )
+            },
+            "vision_wo",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_add_bias_bf16(
+                    norm_ptr,
+                    blk.wo_b.as_ptr(),
+                    count_i32(n),
+                    count_i32(d),
+                    s,
+                )
+            },
+            "vision_wo_bias",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_add_residual_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_add_residual_bf16(
+                    x_ptr,
+                    norm_ptr,
+                    count_i32(n * d),
+                    s,
+                )
+            },
+            "vision_res1",
+        )?;
 
-        // 2. 32 ViT blocks
-        for blk in &self.blocks {
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_rmsnorm_bf16(
-                        x_ptr,
-                        blk.norm1.as_ptr(),
-                        norm_ptr,
-                        count_i32(n),
-                        count_i32(d),
-                        ds41::VISION_RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "vision_norm1",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_cublaslt_bf16_gemm_bf16(
-                        norm_ptr,
-                        blk.wqkv_w.as_ptr(),
-                        qkv_ptr,
-                        count_i32(n),
-                        count_i32(3 * d),
-                        count_i32(d),
-                        s,
-                    )
-                },
-                "vision_wqkv",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_add_bias_bf16(
-                        qkv_ptr,
-                        blk.wqkv_b.as_ptr(),
-                        count_i32(n),
-                        count_i32(3 * d),
-                        s,
-                    )
-                },
-                "vision_wqkv_bias",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_rope_2d_split_qkv_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_rope_2d_split_qkv_bf16(
-                        qkv_ptr,
-                        q_ptr,
-                        k_ptr,
-                        v_ptr,
-                        count_i32(n_h),
-                        count_i32(n_w),
-                        count_i32(h),
-                        count_i32(hd),
-                        ds41::VISION_ROPE_THETA,
-                        s,
-                    )
-                },
-                "vision_rope_2d",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_sdpa_bidirectional_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_sdpa_bidirectional_bf16(
-                        q_ptr,
-                        k_ptr,
-                        v_ptr,
-                        attn_ptr,
-                        count_i32(n),
-                        count_i32(h),
-                        attn_scale,
-                        s,
-                    )
-                },
-                "vision_sdpa",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_cublaslt_bf16_gemm_bf16(
-                        attn_ptr,
-                        blk.wo_w.as_ptr(),
-                        norm_ptr,
-                        count_i32(n),
-                        count_i32(d),
-                        count_i32(d),
-                        s,
-                    )
-                },
-                "vision_wo",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_add_bias_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_add_bias_bf16(
-                        norm_ptr,
-                        blk.wo_b.as_ptr(),
-                        count_i32(n),
-                        count_i32(d),
-                        s,
-                    )
-                },
-                "vision_wo_bias",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_add_residual_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_add_residual_bf16(
-                        x_ptr,
-                        norm_ptr,
-                        count_i32(n * d),
-                        s,
-                    )
-                },
-                "vision_res1",
-            )?;
+        // MLP (SwiGLU)
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_rmsnorm_bf16(
+                    x_ptr,
+                    blk.norm2.as_ptr(),
+                    norm_ptr,
+                    count_i32(n),
+                    count_i32(d),
+                    ds41::VISION_RMS_NORM_EPS,
+                    s,
+                )
+            },
+            "vision_norm2",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_cublaslt_bf16_gemm_bf16(
+                    norm_ptr,
+                    blk.mlp_w1.as_ptr(),
+                    mlp_w1_ptr,
+                    count_i32(n),
+                    count_i32(2 * inter),
+                    count_i32(d),
+                    s,
+                )
+            },
+            "vision_mlp_w1",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_swiglu_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_swiglu_bf16(
+                    mlp_w1_ptr,
+                    mlp_act_ptr,
+                    count_i32(n),
+                    count_i32(inter),
+                    s,
+                )
+            },
+            "vision_swiglu",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_cublaslt_bf16_gemm_bf16(
+                    mlp_act_ptr,
+                    blk.mlp_w2.as_ptr(),
+                    norm_ptr,
+                    count_i32(n),
+                    count_i32(d),
+                    count_i32(inter),
+                    s,
+                )
+            },
+            "vision_mlp_w2",
+        )?;
+        check_cuda(
+            // SAFETY: every pointer `ds_vision_add_residual_bf16` takes lives in the vision arena or
+            // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
+            // launch on `s` orders it before the kernel that reads the output.
+            unsafe {
+                ffi::ds_vision_add_residual_bf16(
+                    x_ptr,
+                    norm_ptr,
+                    count_i32(n * d),
+                    s,
+                )
+            },
+            "vision_res2",
+        )?;
+        Ok(())
+    }
 
-            // MLP (SwiGLU)
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_rmsnorm_bf16(
-                        x_ptr,
-                        blk.norm2.as_ptr(),
-                        norm_ptr,
-                        count_i32(n),
-                        count_i32(d),
-                        ds41::VISION_RMS_NORM_EPS,
-                        s,
-                    )
-                },
-                "vision_norm2",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_cublaslt_bf16_gemm_bf16(
-                        norm_ptr,
-                        blk.mlp_w1.as_ptr(),
-                        mlp_w1_ptr,
-                        count_i32(n),
-                        count_i32(2 * inter),
-                        count_i32(d),
-                        s,
-                    )
-                },
-                "vision_mlp_w1",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_swiglu_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_swiglu_bf16(
-                        mlp_w1_ptr,
-                        mlp_act_ptr,
-                        count_i32(n),
-                        count_i32(inter),
-                        s,
-                    )
-                },
-                "vision_swiglu",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_cublaslt_bf16_gemm_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_cublaslt_bf16_gemm_bf16(
-                        mlp_act_ptr,
-                        blk.mlp_w2.as_ptr(),
-                        norm_ptr,
-                        count_i32(n),
-                        count_i32(d),
-                        count_i32(inter),
-                        s,
-                    )
-                },
-                "vision_mlp_w2",
-            )?;
-            check_cuda(
-                // SAFETY: every pointer `ds_vision_add_residual_bf16` takes lives in the vision arena or
-                // a Grace-UVA weight buffer owned by this `VisionState` for the whole image, and the
-                // launch on `s` orders it before the kernel that reads the output.
-                unsafe {
-                    ffi::ds_vision_add_residual_bf16(
-                        x_ptr,
-                        norm_ptr,
-                        count_i32(n * d),
-                        s,
-                    )
-                },
-                "vision_res2",
-            )?;
-        }
-
+    /// Queues the final norm, the 3x3 aligner and the copy into the job's pinned staging on `s`
+    /// (no sync).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one linear aligner pipeline of 8 launches whose only state is the arena offsets of the job"
+    )]
+    fn enqueue_final_norm_and_aligner(
+        &self,
+        arena: &mut VisionScratchArena,
+        job: &mut EncodeJob,
+        img: &PreparedImage,
+        s: ffi::DsStream,
+    ) -> Result<()> {
+        let n_h = img.n_vit_h;
+        let n_w = img.n_vit_w;
+        let n = n_h * n_w;
+        let d = ds41::VISION_HIDDEN_SIZE;
+        let llm_d = ds41::HIDDEN_SIZE;
+        let n_llm = img.n_llm_h * img.n_llm_w;
+        let x_ptr = arena.ptr(job.x_off);
+        let norm_ptr = arena.ptr(job.norm_off);
         // 3. Final ViT RMSNorm
         check_cuda(
             // SAFETY: every pointer `ds_vision_rmsnorm_bf16` takes lives in the vision arena or
@@ -943,9 +1295,12 @@ impl VisionState {
         )?;
 
         // 4. 3x3 Aligner: unfold [n_h, n_w, 1024] -> [n_llm, 9216] -> w1 + bias -> GELU -> w2 + bias -> [n_llm, 5120]
-        let unfold_ptr = arena.bump(n_llm * ds41::VISION_ALIGNER_IN_DIM)?;
-        let align1_ptr = arena.bump(n_llm * llm_d)?;
-        let align2_ptr = arena.bump(n_llm * llm_d)?;
+        let unfold_off = arena.bump(n_llm * ds41::VISION_ALIGNER_IN_DIM)?;
+        let align1_off = arena.bump(n_llm * llm_d)?;
+        let align2_off = arena.bump(n_llm * llm_d)?;
+        let unfold_ptr = arena.ptr(unfold_off);
+        let align1_ptr = arena.ptr(align1_off);
+        let align2_ptr = arena.ptr(align2_off);
 
         check_cuda(
             // SAFETY: every pointer `ds_vision_unfold_3x3_bf16` takes lives in the vision arena or
@@ -1043,11 +1398,11 @@ impl VisionState {
         if out_bytes > 0 {
             check_cuda(
                 // SAFETY: `staging.aligner` is pinned host memory of >= `out_bytes`, `align2_ptr` is
-                // a valid GDDR7 slice of `out_bytes`, and `stream.sync()` completes before dropping
-                // `arena` or exposing `staging`.
+                // a valid GDDR7 slice of `out_bytes`, and the step that queued this syncs the stream before the
+                // job (which owns `staging` and the arena) can be dropped or finished.
                 unsafe {
                     ffi::ds_cuda_memcpy_d2h(
-                        staging.aligner_mut_ptr().cast(),
+                        job.staging.aligner_mut_ptr().cast(),
                         align2_ptr.cast(),
                         out_bytes,
                         s,
@@ -1056,36 +1411,7 @@ impl VisionState {
                 "vision_aligner_d2h",
             )?;
         }
-        stream.sync()?;
-        sync_guard.disarm();
-        drop(arena);
-
-        staging.types_mut_slice()[..span_len].copy_from_slice(&img.types);
-        staging.img_idxs_mut_slice()[..span_len].copy_from_slice(&img.img_idxs);
-
-        let entry_bytes = out_bytes
-            .saturating_add(span_len)
-            .saturating_add(span_len.saturating_mul(std::mem::size_of::<i32>()));
-        let cached = Arc::new(CachedImageData {
-            span_len,
-            aligner: staging.aligner_slice()[..out_elems].to_vec(),
-            types: img.types.clone(),
-            img_idxs: img.img_idxs.clone(),
-        });
-        self.cache.lock().insert(key, cached, entry_bytes);
-
-        let data = Arc::new(EncodedImageData {
-            span_len,
-            staging,
-            image_start: Arc::clone(&self.image_start),
-            image_end: Arc::clone(&self.image_end),
-            image_newline: Arc::clone(&self.image_newline),
-        });
-
-        Ok(EncodedImage {
-            start: img.start,
-            data,
-        })
+        Ok(())
     }
 
     /// Overwrite any overlapping image spans in `h_hc [chunk_len, hc_mult, 5120]` at Layer 0.

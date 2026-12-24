@@ -549,6 +549,7 @@ fn health(state: &AppState) -> HttpResponse {
             "max_num_seqs": state.engine.max_num_seqs,
             "trace_active": ds_engine::is_trace_active(),
             "trace_dir": ds_engine::active_trace_dir(),
+            "vision_encode_in_flight": state.engine.metrics().vision_encode_in_flight.load(std::sync::atomic::Ordering::Relaxed) != 0,
             "flight": {
                 "phase": flight.phase.as_str(),
                 "layer": flight.layer,

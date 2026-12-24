@@ -162,35 +162,139 @@ impl Gb300ModelRunner {
         self.vision.is_some()
     }
 
-    /// Encodes each prepared image into an `Arc`-shared `EncodedImage` span for the Layer-0 `h_hc`
-    /// injection, reusing the LRU cache for a repited image.
+    /// Content hash and finished layer count of the image encode parked between two slices, if any.
+    pub fn vision_encode_in_flight(&self) -> Option<([u64; 2], usize)> {
+        self.vision
+            .as_ref()
+            .and_then(crate::vision::VisionState::encode_in_flight)
+    }
+
+    /// Drops the image encode parked between two slices (its request is gone). Returns whether
+    /// there was one. Nothing of it runs on the card between slices, so this never waits.
+    pub fn abort_vision_encode(&mut self) -> bool {
+        let had = self
+            .vision
+            .as_ref()
+            .is_some_and(crate::vision::VisionState::abort_encode);
+        if had && let Some(ref m) = self.metrics {
+            m.set_vision_encode_in_flight(false);
+        }
+        had
+    }
+
+    /// Moves the image encodes of one request forward by at most one encoder slice.
+    ///
+    /// `out` holds the images encoded so far, in prompt order, and is appended to. Images the
+    /// cache already has are resolved without the card. For the first image it does not have,
+    /// one slice of `VISION_SLICE_BUDGET` runs on the step stream and is waited for, so the
+    /// scheduling thread is held for one slice and never for a whole encode; the caller ends its
+    /// turn after a slice so another lane or another request runs before the next one.
+    ///
+    /// Before a slice any prefill chunk still running is flushed: the encoder's products and the
+    /// text products share one cuBLASLt workspace per card (`lt_ctx().workspace[1]`), so the two
+    /// must never be on the card together.
     ///
     /// # Errors
     ///
-    /// Fails when the vision encoder is not loaded in this engine, and propagates the devic error
-    /// of the `ViT` + Aligner launchers.
-    pub fn encode_images(
-        &self,
+    /// Fails when the vision encoder is not loaded in this engine, and propagates the device error
+    /// of the flush or of the `ViT` + Aligner launchers. The parked encode is dropped on error.
+    pub fn encode_images_step(
+        &mut self,
         images: &[ds_frontend::PreparedImage],
+        image_keys: &[crate::vision::ImageSpanKey],
         min_pos: usize,
-    ) -> Result<Vec<crate::vision::EncodedImage>> {
+        out: &mut Vec<crate::vision::EncodedImage>,
+    ) -> Result<crate::vision::ImagesStep> {
+        use crate::vision::{EncodeStep, ImagesStep, VISION_SLICE_BUDGET, image_content_hash};
         let needed: Vec<&ds_frontend::PreparedImage> = images
             .iter()
             .filter(|img| img.start.saturating_add(img.types.len()) > min_pos)
             .collect();
-        if needed.is_empty() {
-            return Ok(Vec::new());
+        // `out` is a prefix of `needed`: the request's prefill position does not move while its
+        // images encode. If it ever did, start over (the cache makes that cheap).
+        if out.len() > needed.len() || out.iter().zip(&needed).any(|(e, img)| e.start != img.start) {
+            out.clear();
         }
+        if needed.len() == out.len() {
+            return Ok(ImagesStep::done_without_slice());
+        }
+        let key_of = |img: &ds_frontend::PreparedImage| {
+            image_keys
+                .iter()
+                .find(|k| k.start == img.start)
+                .map_or_else(|| image_content_hash(img), |k| k.hash)
+        };
+        let mut miss: Option<(&ds_frontend::PreparedImage, [u64; 2])> = None;
+        {
+            let vis = self
+                .vision
+                .as_ref()
+                .context("vision encoder not loaded in this engine")?;
+            while let Some(&img) = needed.get(out.len()) {
+                let key = key_of(img);
+                if let Some(enc) = vis.encode_cached(img, key)? {
+                    out.push(enc);
+                } else {
+                    miss = Some((img, key));
+                    break;
+                }
+            }
+        }
+        let Some((img, key)) = miss else {
+            return Ok(ImagesStep::done_without_slice());
+        };
+        self.flush_async_prefill()?;
         let vis = self
             .vision
             .as_ref()
             .context("vision encoder not loaded in this engine")?;
-        let _flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::VisionEncode, needed.len());
-        let mut out = Vec::with_capacity(needed.len());
-        for img in needed {
-            out.push(vis.encode_image(img, &self.stream)?);
+        let t0 = Instant::now();
+        let flight = FlightGuard::enter(self.metrics.as_ref(), FlightPhase::VisionEncode, 1);
+        if let Some((k, layers_done)) = vis.encode_in_flight()
+            && k == key
+        {
+            flight.set_layer(u8::try_from(layers_done).ok());
         }
-        Ok(out)
+        let step = vis.encode_image_step(img, key, &self.stream, VISION_SLICE_BUDGET);
+        drop(flight);
+        let slice = t0.elapsed();
+        let step = match step {
+            Ok(step) => step,
+            Err(e) => {
+                if let Some(ref m) = self.metrics {
+                    m.set_vision_encode_in_flight(false);
+                }
+                return Err(e);
+            }
+        };
+        match step {
+            EncodeStep::Ready { image, stats } => {
+                out.push(image);
+                if let Some(ref m) = self.metrics {
+                    m.set_vision_encode_in_flight(false);
+                    if let Some(st) = stats {
+                        m.record_vision_encode(st.gpu, st.wall);
+                    }
+                }
+                Ok(ImagesStep {
+                    done: out.len() >= needed.len(),
+                    slice: Some(slice),
+                    finished: stats,
+                    layers_done: ds41::VISION_NUM_LAYERS,
+                })
+            }
+            EncodeStep::Pending { layers_done } => {
+                if let Some(ref m) = self.metrics {
+                    m.set_vision_encode_in_flight(true);
+                }
+                Ok(ImagesStep {
+                    done: false,
+                    slice: Some(slice),
+                    finished: None,
+                    layers_done,
+                })
+            }
+        }
     }
 
     #[expect(
