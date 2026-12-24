@@ -88,7 +88,8 @@ StartEncodeMiss(k) ==
 EncodeSlice ==
   /\ encodingKey # 0
   /\ layersDone < Layers
-  /\ layersDone' = layersDone + 1
+  \* A slice is one or more whole layers (as many as fit the turn's time budget).
+  /\ \E n \in 1..(Layers - layersDone): layersDone' = layersDone + n
   /\ UNCHANGED <<cache, arenaBusy, arenaCursor, encodingKey, pinned, arenaViolation>>
 
 \* The parked encode is abandoned (`abort_encode`: its request is gone; or a different image's
