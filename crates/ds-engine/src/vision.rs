@@ -1994,5 +1994,71 @@ mod tests {
         println!("KOPT_VIS_SLICED cache_hit_beside_parked hit_without_kernels={hit_ok} parked_encode_kept={parked_kept}");
         assert!(hit_ok && parked_kept);
         assert!(vis.abort_encode());
+
+        // 5. What the scheduler does between two slices: text products (BF16 in, F32 out) on the
+        //    same stream, which use the same cuBLASLt scratch as the encoder's products, at a
+        //    decode-sized row count (its 8 MiB size class) and a prefill-sized one (the encoder's
+        //    16 MiB class). Neither side may change the other's values.
+        let (tk, tn) = (1024usize, 1536usize);
+        let pattern = |len: usize, salt: usize| -> Vec<u16> {
+            (0..len)
+                .map(|i| half::bf16::from_f32(f32::from(u8::try_from((i * 31 + salt) % 97).expect("small")) / 97.0 - 0.5).to_bits())
+                .collect()
+        };
+        let w_dev = ds_cuda::DeviceBuf::from_slice(&pattern(tn * tk, 3), &stream).expect("text weight");
+        let text_rows = [8usize, 384];
+        let mut x_devs = Vec::new();
+        let mut y_devs = Vec::new();
+        for (i, &m) in text_rows.iter().enumerate() {
+            x_devs.push(ds_cuda::DeviceBuf::from_slice(&pattern(m * tk, 7 + i), &stream).expect("text input"));
+            y_devs.push(ds_cuda::DeviceBuf::<f32>::from_slice(&vec![0.0f32; m * tn], &stream).expect("text output"));
+        }
+        let mut text_pass = || -> Vec<Vec<u32>> {
+            let mut out = Vec::new();
+            for (i, &m) in text_rows.iter().enumerate() {
+                let dim = |v: usize| i32::try_from(v).expect("dim");
+                // SAFETY: the three buffers hold `m * tk`, `tn * tk` and `m * tn` elements and are
+                // only read back after the stream sync below.
+                let rc = unsafe {
+                    ds_cuda::ffi::ds_cublaslt_bf16_gemm_f32(
+                        x_devs[i].as_ptr(),
+                        w_dev.as_ptr(),
+                        y_devs[i].as_mut_ptr(),
+                        dim(m),
+                        dim(tn),
+                        dim(tk),
+                        stream.raw(),
+                    )
+                };
+                ds_cuda::check_cuda(rc, "text product").expect("text product");
+                let mut host = vec![0.0f32; m * tn];
+                y_devs[i].copy_to_host(&mut host, &stream).expect("text output to host");
+                stream.sync().expect("sync");
+                out.push(host.iter().map(|v| v.to_bits()).collect());
+            }
+            out
+        };
+        let text_ref = text_pass();
+        let mut text_same = true;
+        let mut vis_same = true;
+        let mut between = 0usize;
+        for (img, key, reference) in [(&img_a, key_a, &ref_a), (&img_b, key_b, &ref_b)] {
+            vis.evict_cache_to_bytes(0);
+            let enc = loop {
+                match vis.encode_image_step(img, key, &stream, Duration::ZERO).expect("step") {
+                    EncodeStep::Ready { image, .. } => break image,
+                    EncodeStep::Pending { .. } => {
+                        text_same &= text_pass() == text_ref;
+                        between += 1;
+                    }
+                }
+            };
+            vis_same &= emb(&enc, img)[..] == reference[..];
+        }
+        println!(
+            "KOPT_VIS_SLICED text_products_between_slices rows={text_rows:?} passes={between} encoder_identical={vis_same} text_identical={text_same}"
+        );
+        assert!(vis_same, "text products between two slices changed the encoder output");
+        assert!(text_same, "encoder slices changed a text product");
     }
 }
