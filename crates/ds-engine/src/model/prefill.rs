@@ -2152,6 +2152,13 @@ impl Gb300ModelRunner {
                         },
                         "prefill_mb_moe_gate_topk",
                     )?;
+                    // Rows of the ordered W2 sum: the rest of this half's dead `h_a` slab, behind `moe_act_s`.
+                    let (w2_part, w2_part_bytes) = prefill.moe_w2_part_ws(
+                        moe_act_s,
+                        h_a_s.wrapping_add(sub_m * hc_u * d_u),
+                        sub_m,
+                        self.moe_inter_local,
+                    );
                     // Routed MXFP4 MoE for this half: quant + hist + scatter + W13 run concurrently with
                     // `aux_stream` shared FFN + `bf16_to_f32`, then `cs` waits `ev_join_ffn` right before W2!
                     check_cuda(
@@ -2169,6 +2176,8 @@ impl Gb300ModelRunner {
                                 moe_a_s,
                                 moe_act_s,
                                 sub_out_f32_s,
+                                w2_part,
+                                w2_part_bytes,
                                 prefill.moe_group_ws.as_ptr().cast_mut(),
                                 prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                                 std::ptr::null_mut(),
@@ -3664,6 +3673,7 @@ impl Gb300ModelRunner {
             // (ONLY when UVA cold experts exist!), and launch ALL HBM-resident experts accumulating
             // directly onto shared-expert sub_out_f32!
             let has_uva_cold = layer.uva_expert_slab.is_some();
+            let (w2_part, w2_part_bytes) = prefill.moe_w2_part_full(k, self.moe_inter_local);
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
@@ -3676,6 +3686,8 @@ impl Gb300ModelRunner {
                         prefill.moe_a_f16_ptr(),
                         prefill.moe_act_f16_ptr(),
                         prefill.sub_out_f32.as_ptr().cast_mut(),
+                        w2_part,
+                        w2_part_bytes,
                         prefill.moe_group_ws.as_ptr().cast_mut(),
                         prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                         if has_uva_cold {
@@ -3781,6 +3793,8 @@ impl Gb300ModelRunner {
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
                                         prefill.sub_out_f32.as_ptr().cast_mut(),
+                                        w2_part,
+                                        w2_part_bytes,
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
@@ -3809,6 +3823,8 @@ impl Gb300ModelRunner {
                                         prefill.moe_weights.as_ptr(),
                                         prefill.moe_act_f16_ptr(),
                                         prefill.sub_out_f32.as_ptr().cast_mut(),
+                                        w2_part,
+                                        w2_part_bytes,
                                         prefill.moe_group_ws.as_ptr(),
                                         t_start,
                                         t_end,
@@ -3840,6 +3856,8 @@ impl Gb300ModelRunner {
                                 prefill.moe_weights.as_ptr(),
                                 prefill.moe_act_f16_ptr(),
                                 prefill.sub_out_f32.as_ptr().cast_mut(),
+                                w2_part,
+                                w2_part_bytes,
                                 prefill.moe_group_ws.as_ptr(),
                                 t_start,
                                 t_end,
@@ -5875,6 +5893,7 @@ impl Gb300ModelRunner {
                 g_so += sub_m;
             }
 
+            let (w2_part, w2_part_bytes) = prefill.moe_w2_part_full(k, self.moe_inter_local);
             check_cuda(
                 // SAFETY: HBM-only MoE forward accumulating directly onto `sub_out_f32`.
                 unsafe {
@@ -5887,6 +5906,8 @@ impl Gb300ModelRunner {
                         prefill.moe_a_f16_ptr(),
                         prefill.moe_act_f16_ptr(),
                         prefill.sub_out_f32.as_ptr().cast_mut(),
+                        w2_part,
+                        w2_part_bytes,
                         prefill.moe_group_ws.as_ptr().cast_mut(),
                         prefill.d_cold_meta_uva.as_ptr().cast_mut(),
                         std::ptr::null_mut(),

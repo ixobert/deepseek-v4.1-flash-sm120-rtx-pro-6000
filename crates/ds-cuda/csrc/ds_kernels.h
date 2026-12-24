@@ -881,6 +881,8 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     uint16_t* a_f16_ws,                  // [M, hidden_dim] FP16 scratch (caller-owned)
     uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch (caller-owned)
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output
+    float* w2_part_ws,                   // per-(token, slot) W2 rows for the fixed-order sum; NULL = atomic adds
+    size_t w2_part_ws_bytes,             // at least m * topk * 64 * 4; more bytes = fewer column windows
     int32_t* group_ws,                   // [65536] i32 workspace on GPU
     int32_t* cold_meta_uva,              // [1 + 3*384] ATS-pinned cold metadata
     ds_event_t routes_ready_ev,          // recorded after routing, before HBM MoE
@@ -908,6 +910,8 @@ int ds_moe_prefill_mxfp4_cold_range(
     const float* moe_weights,            // [M, topk]
     uint16_t* moe_act_f16_ws,            // [M, topk, inter_dim] FP16 scratch
     float* sub_out_f32,                  // [M, hidden_dim] FP32 output (accumulated!)
+    float* w2_part_ws,                   // per-(token, slot) W2 rows for the fixed-order sum; NULL = atomic adds
+    size_t w2_part_ws_bytes,             // at least m * topk * 64 * 4; more bytes = fewer column windows
     const int32_t* group_ws,             // [32768] i32 workspace from Stage 1
     int tile_start,
     int tile_end,

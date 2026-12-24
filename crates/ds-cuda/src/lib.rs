@@ -1134,6 +1134,8 @@ pub mod ffi {
             a_f16_ws: *mut u16,
             moe_act_f16_ws: *mut u16,
             sub_out_f32: *mut f32,
+            w2_part_ws: *mut f32,
+            w2_part_ws_bytes: usize,
             group_ws: *mut i32,
             cold_meta_uva: *mut i32,
             routes_ready_ev: DsEvent,
@@ -1157,6 +1159,8 @@ pub mod ffi {
             moe_weights: *const f32,
             moe_act_f16_ws: *mut u16,
             sub_out_f32: *mut f32,
+            w2_part_ws: *mut f32,
+            w2_part_ws_bytes: usize,
             group_ws: *const i32,
             tile_start: i32,
             tile_end: i32,
@@ -9269,6 +9273,8 @@ mod tests {
                         d_pre_af16[0].as_mut_ptr(),
                         d_pre_act[0].as_mut_ptr(),
                         d_pre_oracle.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        0,
                         d_pre_gws[0].as_mut_ptr(),
                         d_pre_cold[0].as_mut_ptr(),
                         std::ptr::null_mut(),
@@ -9309,6 +9315,8 @@ mod tests {
                                     d_pre_af16[rank].as_mut_ptr(),
                                     d_pre_act[rank].as_mut_ptr(),
                                     d_pre_sub[rank].as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    0,
                                     d_pre_gws[rank].as_mut_ptr(),
                                     d_pre_cold[rank].as_mut_ptr(),
                                     std::ptr::null_mut(),
@@ -9747,6 +9755,8 @@ mod tests {
                                             d_pre_af16[rank].as_ptr().cast_mut(),
                                             d_pre_act[rank].as_ptr().cast_mut(),
                                             d_pre_sub[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            0,
                                             d_pre_gws[rank].as_ptr().cast_mut(),
                                             d_pre_cold[rank].as_ptr().cast_mut(),
                                             std::ptr::null_mut(),
@@ -9780,6 +9790,8 @@ mod tests {
                                             d_pre_af16[rank].as_ptr().cast_mut(),
                                             d_pre_act[rank].as_ptr().cast_mut(),
                                             d_pre_sub[rank].as_ptr().cast_mut(),
+                                            std::ptr::null_mut(),
+                                            0,
                                             d_pre_gws[rank].as_ptr().cast_mut(),
                                             d_pre_cold[rank].as_ptr().cast_mut(),
                                             std::ptr::null_mut(),
@@ -10643,10 +10655,20 @@ mod tests {
         act_ws: DeviceBuf<u16>,
         seed: DeviceBuf<f32>,
         sub: DeviceBuf<f32>,
+        part: DeviceBuf<f32>,
         group_ws: DeviceBuf<i32>,
         idx: DeviceBuf<i32>,
         wts: DeviceBuf<f32>,
         cold: UvaPinnedBuf<i32>,
+    }
+
+    const KOPT_PART_MIN: usize = 64 << 20;
+
+    /// Bytes the engine passes for the ordered W2 rows: what the dead `h_hc` slab has left behind the
+    /// activations, for a whole chunk (slab sized for 8,192 tokens) or for one micro-batch half of `m` tokens.
+    fn kopt_part_bytes(m: usize, half: bool) -> usize {
+        let slab_m = if half { m } else { 8_192 };
+        slab_m * TP4_MOE_HIDDEN * 6 - (m * TP4_MOE_TOPK * (TP4_MOE_INTER_LOCAL + 18)).next_multiple_of(256)
     }
 
     fn kopt_rng(st: &mut u64) -> u64 {
@@ -10704,6 +10726,7 @@ mod tests {
                 act_ws: DeviceBuf::alloc(m * TP4_MOE_TOPK * 304).unwrap(),
                 seed: DeviceBuf::from_slice(&seed, stream).unwrap(),
                 sub: DeviceBuf::alloc(m * TP4_MOE_HIDDEN).unwrap(),
+                part: DeviceBuf::alloc(kopt_part_bytes(m, false).max(KOPT_PART_MIN) / 4).unwrap(),
                 group_ws: DeviceBuf::alloc(65_536).unwrap(),
                 idx: DeviceBuf::alloc(m * TP4_MOE_TOPK).unwrap(),
                 wts: DeviceBuf::alloc(m * TP4_MOE_TOPK).unwrap(),
@@ -10754,7 +10777,9 @@ mod tests {
         }
 
         /// The whole stage as the engine calls it (quantise, group routes, W13, W2).
-        fn stage(&mut self, m: usize, topk: usize, zero: bool, stream: &CudaStream) {
+        /// `part_bytes == 0` selects the atomic path.
+        fn stage(&mut self, m: usize, topk: usize, zero: bool, part_bytes: usize, stream: &CudaStream) {
+            assert!(part_bytes <= self.part.len() * 4);
             // SAFETY: every buffer is live and sized for `m` tokens; all work is queued on `stream`.
             check_cuda(
                 unsafe {
@@ -10767,6 +10792,8 @@ mod tests {
                         self.a_ws.as_mut_ptr(),
                         self.act_ws.as_mut_ptr(),
                         self.sub.as_mut_ptr(),
+                        if part_bytes == 0 { std::ptr::null_mut() } else { self.part.as_mut_ptr() },
+                        part_bytes,
                         self.group_ws.as_mut_ptr(),
                         self.cold.as_mut_ptr(),
                         std::ptr::null_mut(),
@@ -10826,14 +10853,20 @@ mod tests {
                 let only: Vec<i32> =
                     idx.iter().enumerate().map(|(i, &e)| if i % TP4_MOE_TOPK == sk { e } else { -1 }).collect();
                 t.set_routes(&only, &wts, &stream);
-                t.stage(m, TP4_MOE_TOPK, true, &stream);
+                t.stage(m, TP4_MOE_TOPK, true, 0, &stream);
                 t.sub.copy_prefix_to_host(&mut out, &stream).unwrap();
                 for (r, o) in reference.iter_mut().zip(&out) {
                     *r += *o;
                 }
             }
 
-            for topk in [1usize, TP4_MOE_TOPK] {
+            let (full, half) = (kopt_part_bytes(m, false), kopt_part_bytes(m, true));
+            for (topk, arm, part) in [
+                (1usize, "atomic", 0usize),
+                (TP4_MOE_TOPK, "atomic", 0),
+                (TP4_MOE_TOPK, "ordered", full),
+                (TP4_MOE_TOPK, "ordered-half", half),
+            ] {
                 if topk == 1 {
                     let i1: Vec<i32> = idx.iter().step_by(TP4_MOE_TOPK).copied().collect();
                     let w1: Vec<f32> = wts.iter().step_by(TP4_MOE_TOPK).copied().collect();
@@ -10846,7 +10879,7 @@ mod tests {
                 let (mut max_d, mut max_changed) = (0.0f32, 0usize);
                 for run in 0..runs {
                     t.reseed(m, &stream);
-                    t.stage(m, topk, false, &stream);
+                    t.stage(m, topk, false, part, &stream);
                     t.sub.copy_prefix_to_host(&mut out, &stream).unwrap();
                     if run == 0 {
                         first.copy_from_slice(&out);
@@ -10868,8 +10901,80 @@ mod tests {
                 };
                 let mx = first.iter().fold(0.0f32, |a, x| a.max(x.abs()));
                 println!(
-                    "KOPT_REPEAT m={m} topk={topk} runs={runs} distinct={} max_abs_diff={max_d:.3e} max_changed={max_changed}/{n} differs_from_fixed_order={vs_ref} max_abs_value={mx:.3e}",
+                    "KOPT_REPEAT m={m} topk={topk} arm={arm} runs={runs} distinct={} max_abs_diff={max_d:.3e} max_changed={max_changed}/{n} differs_from_fixed_order={vs_ref} max_abs_value={mx:.3e}",
                     seen.len()
+                );
+                if part > 0 {
+                    assert_eq!(seen.len(), 1, "ordered path must repeat");
+                    assert_eq!(vs_ref, format!("0/{n}"), "ordered path must equal the fixed-order sum");
+                }
+            }
+        }
+    }
+
+    /// Time of the whole stage, one card's slice: atomic (0) against the ordered path at several budgets.
+    /// `KOPT_ARMS` holds MiB for the ordered rows; -1 / -2 = what the engine passes (whole chunk / half).
+    #[test]
+    fn kopt_prefill_moe_timing() {
+        let dev = Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let arms = vis_env_list("KOPT_ARMS", "0,-1,-2");
+        let rounds = vis_env_list("KOPT_ROUNDS", "7")[0];
+        for m in vis_env_list("KOPT_M", "64,512,1024,2048,8192") {
+            let m = usize::try_from(m).unwrap();
+            let mut t = KoptPrefillMoe::new(m, 192, &stream);
+            let (idx, wts) = make_routes(m, RouteSkew::Skewed);
+            t.set_routes(&idx, &wts, &stream);
+            t.reseed(m, &stream);
+            let calls = (16_384 / m).clamp(4, 32);
+            let graphs: Vec<CudaGraphExec> = arms
+                .iter()
+                .map(|&a| {
+                    let part = match a {
+                        -1 => kopt_part_bytes(m, false),
+                        -2 => kopt_part_bytes(m, true),
+                        mib => usize::try_from(mib).unwrap() << 20,
+                    };
+                    t.stage(m, TP4_MOE_TOPK, false, part, &stream);
+                    stream.sync().unwrap();
+                    CudaGraphExec::capture(&stream, |st| {
+                        for _ in 0..calls {
+                            t.stage(m, TP4_MOE_TOPK, false, part, st);
+                        }
+                        Ok(())
+                    })
+                    .unwrap()
+                })
+                .collect();
+            for g in &graphs {
+                g.launch(&stream).unwrap();
+            }
+            stream.sync().unwrap();
+            let mut us = vec![[Vec::new(), Vec::new()]; arms.len()];
+            for _ in 0..rounds {
+                for half in 0..2 {
+                    for (slot, g) in us.iter_mut().zip(&graphs) {
+                        let t0 = std::time::Instant::now();
+                        g.launch(&stream).unwrap();
+                        stream.sync().unwrap();
+                        slot[half].push(t0.elapsed().as_secs_f64() * 1e6 / f64::from(u32::try_from(calls).unwrap()));
+                    }
+                }
+            }
+            let med = |v: &[f64]| {
+                let mut v = v.to_vec();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            let base = med(&us[0].concat());
+            for (slot, &arm) in us.iter().zip(&arms) {
+                let all = slot.concat();
+                let min = all.iter().copied().fold(f64::MAX, f64::min);
+                println!(
+                    "KOPT_TIME m={m} arm={arm} us_per_call median={:.1} min={min:.1} a_vs_a={:.1} vs_first={:+.1}%",
+                    med(&all),
+                    (med(&slot[0]) - med(&slot[1])).abs(),
+                    (med(&all) / base - 1.0) * 100.0
                 );
             }
         }

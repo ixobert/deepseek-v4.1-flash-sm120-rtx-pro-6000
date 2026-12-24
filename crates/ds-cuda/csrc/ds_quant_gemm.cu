@@ -3272,6 +3272,10 @@ __global__ void __launch_bounds__(256, 2) moe_prefill_w13_swiglu_sm120_kernel(
     }
 }
 
+// ORDERED=false: every routed row is added into `sub_out_f32[token]` with FP32 atomics (arrival order, so the
+// low bits change from run to run). ORDERED=true: columns [col_base, col_base + win_cols) of every routed row
+// are stored to `part_f32[token * topk + slot][win_cols]`; `moe_prefill_w2_ordered_reduce_kernel` adds them.
+template <bool ORDERED>
 __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
     const uint8_t* __restrict__ act_fp8,
     const uint8_t* __restrict__ act_sf,
@@ -3284,11 +3288,15 @@ __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
     int tile_end_override,
     int topk,
     int hidden_dim,
-    int inter_dim) {
+    int inter_dim,
+    float* __restrict__ part_f32,
+    int col_base,
+    int win_cols) {
     int num_tiles = (tile_end_override > 0) ? tile_end_override : group_ws[0];
     if (tile_start + static_cast<int>(blockIdx.y) >= num_tiles) return;
 
     int block_n = blockIdx.x * 64;
+    if constexpr (ORDERED) block_n += col_base;
     if (block_n >= hidden_dim) return;
 
     int tid = threadIdx.x;
@@ -3485,6 +3493,17 @@ __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
         if (warp_active) {
             auto accum_row = [&](int row_m, int half_sel) {
                 if (row_m >= count) return;
+                if constexpr (ORDERED) {
+                    // `win_cols` is a multiple of 64, so every column of this block is in the window.
+                    size_t ridx = static_cast<size_t>(sm->s_tok[row_m]) * topk + sm->s_slot[row_m];
+                    float* row = part_f32 + ridx * win_cols + (block_n - col_base) + n_base + c_in_r * 2;
+#pragma unroll
+                    for (int ni = 0; ni < 4; ++ni) {
+                        *reinterpret_cast<float2*>(row + ni * 8) =
+                            make_float2(o[ni][half_sel], o[ni][half_sel + 1]);
+                    }
+                    return;
+                }
                 float* dst = sub_out_f32 + static_cast<size_t>(sm->s_tok[row_m]) * hidden_dim;
 #pragma unroll
                 for (int ni = 0; ni < 4; ++ni) {
@@ -3505,6 +3524,126 @@ __global__ void __launch_bounds__(256, 3) moe_prefill_w2_sm120_kernel(
             __syncthreads();
         }
     }
+}
+
+// `sub_out[t][c] = ((sub_out[t][c] + slot0) + slot1) + .. + slot(topk-1)` over one column window, in slot order.
+// A slot counts when `moe_group_routes_hist_tiles_kernel` made it an HBM route; `moe_indices == nullptr` adds
+// every slot (the cold path pre-fills absent rows with -0.0f, the exact additive identity).
+__global__ void __launch_bounds__(256) moe_prefill_w2_ordered_reduce_kernel(
+    const float* __restrict__ part_f32,
+    float* __restrict__ sub_out_f32,
+    const int32_t* __restrict__ moe_indices,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    const uint64_t* __restrict__ hbm_mask,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int col_base,
+    int win_cols) {
+    __shared__ uint32_t s_valid;
+    const size_t tok = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (tid == 0) {
+        uint32_t v = 0u;
+        const bool full_384 = (n_loaded_experts == MAX_PREFILL_EXPERTS);
+        for (int sk = 0; sk < topk; ++sk) {
+            if (moe_indices == nullptr) {
+                v |= 1u << sk;
+                continue;
+            }
+            int raw_e = moe_indices[tok * topk + sk];
+            int e = full_384 ? raw_e : ((raw_e >= 0 ? raw_e : 0) % n_loaded_experts);
+            if (e < 0 || e >= n_loaded_experts || experts[e].w1 == nullptr) continue;
+            bool is_hbm = (hbm_mask != nullptr && full_384)
+                ? (((hbm_mask[e >> 6] >> (e & 63)) & 1ULL) != 0ULL)
+                : (experts[e].is_hbm != 0);
+            if (is_hbm) v |= 1u << sk;
+        }
+        s_valid = v;
+    }
+    __syncthreads();
+    const uint32_t valid = s_valid;
+    const int c = (static_cast<int>(blockIdx.x) * 256 + tid) * 4;
+    if (c >= win_cols) return;
+    float4* dst = reinterpret_cast<float4*>(sub_out_f32 + tok * hidden_dim + col_base + c);
+    float4 acc = *dst;
+    for (int sk = 0; sk < topk; ++sk) {
+        if ((valid >> sk) & 1u) {
+            float4 p = __ldg(reinterpret_cast<const float4*>(part_f32 + (tok * topk + sk) * win_cols + c));
+            acc.x += p.x;
+            acc.y += p.y;
+            acc.z += p.z;
+            acc.w += p.w;
+        }
+    }
+    *dst = acc;
+}
+
+__global__ void fill_neg_zero_f32x4_kernel(uint4* __restrict__ dst, size_t n4) {
+    for (size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n4;
+         i += static_cast<size_t>(gridDim.x) * blockDim.x) {
+        dst[i] = make_uint4(0x80000000u, 0x80000000u, 0x80000000u, 0x80000000u);
+    }
+}
+
+// Launches the SM120 W2 stage for tiles [tile_start, tile_end) (0 = all) and adds it to `sub_out_f32`.
+// `part_ws == nullptr` selects the atomic path. Otherwise the output columns are processed in equal windows:
+// every block reads only its own 64 columns of W2, so windowing over columns re-reads no weights and keeps the
+// tiles whole. A window is kept well under the 128 MB L2 so the reduce mostly reads its rows from cache
+// (`kopt_prefill_moe_timing`: 32 to 64 MiB is the flat minimum). `moe_indices == nullptr` marks a cold range.
+static int launch_prefill_w2_sm120(
+    const uint8_t* act_fp8,
+    const uint8_t* act_sf,
+    const DsMxfp4ExpertPtrs* experts,
+    const uint8_t* stage_bank_base,
+    const DsStageExperts16& se_map,
+    const int32_t* group_ws,
+    float* sub_out_f32,
+    float* part_ws,
+    size_t part_ws_bytes,
+    const int32_t* moe_indices,
+    const uint64_t* hbm_mask,
+    int tile_start,
+    int tile_end,
+    int grid_y,
+    int m,
+    int topk,
+    int n_loaded_experts,
+    int hidden_dim,
+    int inter_dim,
+    cudaStream_t st) {
+    if (part_ws == nullptr) {
+        moe_prefill_w2_sm120_kernel<false><<<dim3((hidden_dim + 63) / 64, grid_y), 256, sizeof(Sm120W2Smem), st>>>(
+            act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, sub_out_f32,
+            tile_start, tile_end, topk, hidden_dim, inter_dim, nullptr, 0, 0);
+        return static_cast<int>(cudaGetLastError());
+    }
+    const size_t rows = static_cast<size_t>(m) * topk;
+    const int blocks = hidden_dim / 64;
+    const size_t win_bytes = min(part_ws_bytes, static_cast<size_t>(m <= 1024 ? 32 : 48) << 20);
+    const int fit = static_cast<int>(min(static_cast<size_t>(blocks), win_bytes / (rows * 64 * sizeof(float))));
+    if (fit < 1 || topk > 32 || (reinterpret_cast<uintptr_t>(part_ws) & 15u) != 0u) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
+    const int n_win = (blocks + fit - 1) / fit;
+    const int win = ((blocks + n_win - 1) / n_win) * 64;
+    if (moe_indices != nullptr && m > 2048) {
+        // Narrow windows leave few blocks per tile row: use more rows so the SMs stay evenly loaded.
+        grid_y = min(768, min(static_cast<int>(rows), n_loaded_experts + static_cast<int>(rows) / SM120_TILE_MAX));
+    }
+    for (int col = 0; col < hidden_dim; col += win) {
+        const int cols = min(win, hidden_dim - col);
+        if (moe_indices == nullptr) {
+            fill_neg_zero_f32x4_kernel<<<1024, 256, 0, st>>>(
+                reinterpret_cast<uint4*>(part_ws), rows * cols / 4);
+        }
+        moe_prefill_w2_sm120_kernel<true><<<dim3(cols / 64, grid_y), 256, sizeof(Sm120W2Smem), st>>>(
+            act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, nullptr,
+            tile_start, tile_end, topk, hidden_dim, inter_dim, part_ws, col, cols);
+        moe_prefill_w2_ordered_reduce_kernel<<<dim3((cols + 1023) / 1024, m), 256, 0, st>>>(
+            part_ws, sub_out_f32, moe_indices, experts, hbm_mask, topk, n_loaded_experts, hidden_dim, col, cols);
+    }
+    return static_cast<int>(cudaGetLastError());
 }
 
 static inline bool use_sm120_mxfp4_prefill() {
@@ -4359,7 +4498,11 @@ static inline void ensure_tc_smem_attr() {
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Sm120W13Smem)));
         cudaFuncSetAttribute(
-            moe_prefill_w2_sm120_kernel,
+            moe_prefill_w2_sm120_kernel<false>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize,
+            static_cast<int>(sizeof(Sm120W2Smem)));
+        cudaFuncSetAttribute(
+            moe_prefill_w2_sm120_kernel<true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize,
             static_cast<int>(sizeof(Sm120W2Smem)));
 #ifdef DS_ENABLE_TCGEN05
@@ -6009,10 +6152,10 @@ int ds_moe_prefill_mxfp4_forward(
             act_fp8, act_sf, 0, 0, topk, inter_dim, hidden_dim, swiglu_limit);
 
         cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
-        dim3 g2((hidden_dim + 63) / 64, max_tiles);
-        moe_prefill_w2_sm120_kernel<<<g2, 256, sizeof(Sm120W2Smem), st>>>(
-            act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
-            0, 0, topk, hidden_dim, inter_dim);
+        int w2_err = launch_prefill_w2_sm120(
+            act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32, nullptr, 0,
+            moe_indices, hbm_mask, 0, 0, max_tiles, m, topk, n_loaded_experts, hidden_dim, inter_dim, st);
+        if (w2_err != 0) return w2_err;
     } else {
         __half* a_f16 = reinterpret_cast<__half*>(a_f16_ws);
         int a_elems = m * hidden_dim;
@@ -6055,6 +6198,8 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
     uint16_t* a_f16_ws,
     uint16_t* moe_act_f16_ws,
     float* sub_out_f32,
+    float* w2_part_ws,
+    size_t w2_part_ws_bytes,
     int32_t* group_ws,
     int32_t* cold_meta_uva,
     ds_event_t routes_ready_ev,
@@ -6171,10 +6316,10 @@ int ds_moe_prefill_mxfp4_prepare_and_hbm(
         if (zero_sub_out != 0) {
             cudaMemsetAsync(sub_out_f32, 0, static_cast<size_t>(m) * hidden_dim * sizeof(float), st);
         }
-        dim3 g2((hidden_dim + 63) / 64, grid_y_w2);
-        moe_prefill_w2_sm120_kernel<<<g2, 256, sizeof(Sm120W2Smem), st>>>(
-            act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32,
-            0, 0, topk, hidden_dim, inter_dim);
+        int w2_err = launch_prefill_w2_sm120(
+            act_fp8, act_sf, experts, nullptr, empty_se, group_ws, sub_out_f32, w2_part_ws, w2_part_ws_bytes,
+            moe_indices, hbm_mask, 0, 0, grid_y_w2, m, topk, n_loaded_experts, hidden_dim, inter_dim, st);
+        if (w2_err != 0) return w2_err;
     } else {
         __half* a_f16 = reinterpret_cast<__half*>(a_f16_ws);
         int a_elems = m * hidden_dim;
@@ -6229,6 +6374,8 @@ int ds_moe_prefill_mxfp4_cold_range(
     const float* moe_weights,
     uint16_t* moe_act_f16_ws,
     float* sub_out_f32,
+    float* w2_part_ws,
+    size_t w2_part_ws_bytes,
     const int32_t* group_ws,
     int tile_start,
     int tile_end,
@@ -6287,10 +6434,10 @@ int ds_moe_prefill_mxfp4_cold_range(
             a_fp8, a_sf, experts, stage_bank_base, se_map, moe_weights, group_ws,
             act_fp8, act_sf, tile_start, tile_end, topk, inter_dim, hidden_dim, swiglu_limit);
 
-        dim3 g2((hidden_dim + 63) / 64, n_tiles);
-        moe_prefill_w2_sm120_kernel<<<g2, 256, sizeof(Sm120W2Smem), st>>>(
-            act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, sub_out_f32,
-            tile_start, tile_end, topk, hidden_dim, inter_dim);
+        int w2_err = launch_prefill_w2_sm120(
+            act_fp8, act_sf, experts, stage_bank_base, se_map, group_ws, sub_out_f32, w2_part_ws, w2_part_ws_bytes,
+            nullptr, nullptr, tile_start, tile_end, n_tiles, m, topk, 0, hidden_dim, inter_dim, st);
+        if (w2_err != 0) return w2_err;
     } else {
         const __half* a_f16 = reinterpret_cast<const __half*>(a_f16_ws);
         __half* act_f16 = reinterpret_cast<__half*>(moe_act_f16_ws);
