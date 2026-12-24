@@ -1284,6 +1284,13 @@ int ds_vision_rope_2d_split_qkv_bf16(
 int ds_vision_sdpa_bidirectional_bf16(
     const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
     int n, int n_heads, float scale, ds_stream_t stream);
+int ds_vision_sdpa_bidirectional_bf16_ref(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int n, int n_heads, float scale, ds_stream_t stream);
+int ds_vision_sdpa_tc_regs(int* regs, int* smem);
+int ds_vision_sdpa_bidirectional_bf16_variant(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int n, int n_heads, float scale, int variant, ds_stream_t stream);
 int ds_vision_swiglu_bf16(const uint16_t* inp, uint16_t* out, int n, int inter, ds_stream_t stream);
 int ds_vision_gelu_bf16(uint16_t* x, int total, ds_stream_t stream);
 int ds_vision_unfold_3x3_bf16(const uint16_t* x, uint16_t* out, int n_h, int n_w, int d, int r, ds_stream_t stream);

@@ -141,10 +141,11 @@ __global__ void vision_rope_2d_split_qkv_bf16_kernel(
     }
 }
 
-// 5. Bidirectional online-softmax SDPA for ViT (H=16, HD=64):
+// 5a. Reference arm (tests only): the scalar kernel that production used until 2026-12-24.
+// Bidirectional online-softmax SDPA for ViT (H=16, HD=64):
 // Q, K, V: [H, N, 64] BF16 -> Out: [N, H*64] BF16.
 // 1 warp (32 threads) per (head, query_tok), 2 elements/lane (64 = 32 * 2), 4 warps/CTA = 128 threads!
-__global__ void vision_sdpa_bidirectional_bf16_kernel(
+__global__ void vision_sdpa_bidirectional_bf16_ref_kernel(
     const uint16_t* __restrict__ q,
     const uint16_t* __restrict__ k,
     const uint16_t* __restrict__ v,
@@ -192,6 +193,322 @@ __global__ void vision_sdpa_bidirectional_bf16_kernel(
     uint16_t* out_row = out + static_cast<size_t>(q_tok) * (n_heads * 64) + head * 64;
     out_row[lane] = f32_to_bf16(o0 * inv_l);
     out_row[lane + 32] = f32_to_bf16(o1 * inv_l);
+}
+
+// 5b. Tensor Core bidirectional SDPA for the ViT (HD=64), Q, K, V: [H, N, 64] BF16 -> [N, H*64] BF16.
+//
+// One block = one head x (NW * 16) queries x all N keys. Each warp owns 16 queries and keeps their Q rows,
+// scores, weights and output accumulators in registers; the only thing warps share is the current 64-key
+// K/V tile, double-buffered in shared memory by cp.async (one barrier per tile).
+//
+// Precision: q.k, the weights, their sum and the output accumulators are FP32. mma takes 16-bit operands, so
+// each FP32 weight p is split into three BF16 values with p == p1 + p2 + p3 exactly (24 mantissa bits, 8 per
+// part) and P.V is three products into the same FP32 accumulator (PARTS = 3).
+// The online-softmax offset is an integer power of two: p = 2^(score * log2e - m), m = ceil(max), so
+// rescaling the accumulators when the running maximum grows is exact.
+constexpr int VSDPA_TILE = 64;      // keys per shared-memory tile
+constexpr int VSDPA_CHUNK = 32;     // keys per softmax step (score registers per lane = CHUNK / 2)
+constexpr int VSDPA_GROUP = 8;       // tiles summed before they are added to the total (blocked summation)
+constexpr int VSDPA_ROW = 64 + 8;   // u16 per tile row; 16 bytes of padding keep ldmatrix free of bank conflicts
+
+__device__ __forceinline__ void vis_mma(
+    float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+}
+
+template <bool TRANS>
+__device__ __forceinline__ void vis_ldmatrix_x4(uint32_t (&r)[4], const uint16_t* smem) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem));
+    if constexpr (TRANS) {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+    } else {
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
+    }
+}
+
+// Splits (x0, x1) into PARTS packed BF16 pairs. The first PARTS - 1 parts are truncations (exact), the
+// remainder is exact too; with PARTS == 3 the last part also fits BF16 exactly.
+template <int PARTS>
+__device__ __forceinline__ void vis_split_pair(float x0, float x1, uint32_t (&out)[PARTS]) {
+#pragma unroll
+    for (int i = 0; i < PARTS; ++i) {
+        if (i == PARTS - 1 && PARTS < 3) {
+            __nv_bfloat162 b = __floats2bfloat162_rn(x0, x1);
+            out[i] = *reinterpret_cast<const uint32_t*>(&b);
+        } else {
+            uint32_t u0 = __float_as_uint(x0);
+            uint32_t u1 = __float_as_uint(x1);
+            out[i] = __byte_perm(u0, u1, 0x7632);
+            if (i < PARTS - 1) {
+                x0 -= __uint_as_float(u0 & 0xFFFF0000u);
+                x1 -= __uint_as_float(u1 & 0xFFFF0000u);
+            }
+        }
+    }
+}
+
+template <int NW, int PARTS, int MAX_BLOCKS>
+__global__ void __launch_bounds__(NW * 32, MAX_BLOCKS) vision_sdpa_tc_bf16_kernel(
+    const uint16_t* __restrict__ q,
+    const uint16_t* __restrict__ k,
+    const uint16_t* __restrict__ v,
+    uint16_t* __restrict__ out,
+    int n,
+    int n_heads,
+    float scale) {
+    alignas(16) __shared__ uint16_t s_k[2][VSDPA_TILE][VSDPA_ROW];
+    alignas(16) __shared__ uint16_t s_v[2][VSDPA_TILE][VSDPA_ROW];
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int g = lane >> 2;
+    const int t = lane & 3;
+    const int head = blockIdx.y;
+    const int row_lo = (static_cast<int>(blockIdx.x) * NW + warp) * 16 + g;
+    const int row_hi = row_lo + 8;
+    const bool warp_live = row_lo - g < n;
+
+    const size_t head_off = static_cast<size_t>(head) * n * 64;
+    const uint16_t* k_head = k + head_off;
+    const uint16_t* v_head = v + head_off;
+
+    uint32_t qa[4][4];
+    {
+        const uint32_t* q_lo = reinterpret_cast<const uint32_t*>(q + head_off + static_cast<size_t>(row_lo) * 64);
+        const uint32_t* q_hi = reinterpret_cast<const uint32_t*>(q + head_off + static_cast<size_t>(row_hi) * 64);
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            qa[ks][0] = row_lo < n ? q_lo[ks * 8 + t] : 0u;
+            qa[ks][1] = row_hi < n ? q_hi[ks * 8 + t] : 0u;
+            qa[ks][2] = row_lo < n ? q_lo[ks * 8 + 4 + t] : 0u;
+            qa[ks][3] = row_hi < n ? q_hi[ks * 8 + 4 + t] : 0u;
+        }
+    }
+
+    // acc sums the current VSDPA_GROUP tiles, tot the finished groups: blocked summation, so an output takes
+    // about 32 + n / 512 FP32 additions instead of n / 16, with less rounding error at no measurable cost.
+    float acc[8][4], tot[8][4];
+#pragma unroll
+    for (int d8 = 0; d8 < 8; ++d8) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) acc[d8][i] = tot[d8][i] = 0.0f;
+    }
+    float m_lo = -1e30f, m_hi = -1e30f; // integer-valued running log2 offsets
+    float l_lo = 0.0f, l_hi = 0.0f;     // this lane's share of the normaliser, split like acc / tot
+    float lt_lo = 0.0f, lt_hi = 0.0f;
+
+    const float to_log2 = scale * 1.4426950408889634f;
+    const int n_tiles = (n + VSDPA_TILE - 1) / VSDPA_TILE;
+
+    auto prefetch = [&](int tile) {
+        const int buf = tile & 1;
+        constexpr int PER_THREAD = VSDPA_TILE * 8 / (NW * 32);
+#pragma unroll
+        for (int i = 0; i < PER_THREAD; ++i) {
+            const int idx = i * (NW * 32) + tid;
+            const int r = idx >> 3;
+            const int c = (idx & 7) * 8;
+            const int key = tile * VSDPA_TILE + r;
+            uint16_t* dk = &s_k[buf][r][c];
+            uint16_t* dv = &s_v[buf][r][c];
+            if (key < n) {
+                const size_t off = static_cast<size_t>(key) * 64 + c;
+                asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16;\n"
+                             :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(dk))), "l"(k_head + off));
+                asm volatile("cp.async.ca.shared.global.L2::128B [%0], [%1], 16;\n"
+                             :: "r"(static_cast<uint32_t>(__cvta_generic_to_shared(dv))), "l"(v_head + off));
+            } else {
+                *reinterpret_cast<uint4*>(dk) = make_uint4(0u, 0u, 0u, 0u);
+                *reinterpret_cast<uint4*>(dv) = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+
+    // 2^-shift for an integer-valued shift >= 0 (exact; 0 once it leaves the normal range).
+    auto pow2_neg = [](float shift) {
+        return shift < 126.0f ? __uint_as_float(static_cast<uint32_t>(127 - static_cast<int>(shift)) << 23) : 0.0f;
+    };
+
+    prefetch(0);
+    for (int tile = 0; tile < n_tiles; ++tile) {
+        if (tile + 1 < n_tiles) {
+            prefetch(tile + 1);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        if (!warp_live) {
+            __syncthreads();
+            continue;
+        }
+        const int buf = tile & 1;
+        const int mrow = lane & 7;
+        const int mat = lane >> 3;
+
+#pragma unroll
+        for (int k0 = 0; k0 < VSDPA_TILE; k0 += VSDPA_CHUNK) {
+            constexpr int N8 = VSDPA_CHUNK / 8;
+            float s[N8][4];
+            // Each 16-dim partial of q.k starts from zero in the Tensor Core; the four are added in scalar FP32.
+            auto qk = [&](int j, int ks, uint32_t b0, uint32_t b1) {
+                float z[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                vis_mma(z, qa[ks][0], qa[ks][1], qa[ks][2], qa[ks][3], b0, b1);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[j][i] = ks == 0 ? z[i] : s[j][i] + z[i];
+            };
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+#pragma unroll
+                for (int j = 0; j < N8; j += 2) {
+                    uint32_t b[4];
+                    vis_ldmatrix_x4<false>(
+                        b, &s_k[buf][k0 + j * 8 + (mat >> 1) * 8 + mrow][ks * 16 + (mat & 1) * 8]);
+                    qk(j, ks, b[0], b[1]);
+                    qk(j + 1, ks, b[2], b[3]);
+                }
+            }
+
+            const int first_key = tile * VSDPA_TILE + k0;
+            if (first_key + VSDPA_CHUNK > n) {
+#pragma unroll
+                for (int j = 0; j < N8; ++j) {
+                    const int key = first_key + j * 8 + 2 * t;
+                    if (key >= n) s[j][0] = s[j][2] = -1e30f;
+                    if (key + 1 >= n) s[j][1] = s[j][3] = -1e30f;
+                }
+            }
+
+            float mx_lo = -1e30f, mx_hi = -1e30f;
+#pragma unroll
+            for (int j = 0; j < N8; ++j) {
+                mx_lo = fmaxf(mx_lo, fmaxf(s[j][0], s[j][1]));
+                mx_hi = fmaxf(mx_hi, fmaxf(s[j][2], s[j][3]));
+            }
+            mx_lo = fmaxf(mx_lo, __shfl_xor_sync(0xFFFFFFFFu, mx_lo, 1));
+            mx_hi = fmaxf(mx_hi, __shfl_xor_sync(0xFFFFFFFFu, mx_hi, 1));
+            mx_lo = fmaxf(mx_lo, __shfl_xor_sync(0xFFFFFFFFu, mx_lo, 2));
+            mx_hi = fmaxf(mx_hi, __shfl_xor_sync(0xFFFFFFFFu, mx_hi, 2));
+            const float c_lo = ceilf(mx_lo * to_log2);
+            const float c_hi = ceilf(mx_hi * to_log2);
+            if (c_lo > m_lo || c_hi > m_hi) {
+                const float nm_lo = fmaxf(m_lo, c_lo);
+                const float nm_hi = fmaxf(m_hi, c_hi);
+                const float a_lo = pow2_neg(nm_lo - m_lo);
+                const float a_hi = pow2_neg(nm_hi - m_hi);
+#pragma unroll
+                for (int d8 = 0; d8 < 8; ++d8) {
+                    acc[d8][0] *= a_lo;
+                    tot[d8][0] *= a_lo;
+                    acc[d8][1] *= a_lo;
+                    tot[d8][1] *= a_lo;
+                    acc[d8][2] *= a_hi;
+                    tot[d8][2] *= a_hi;
+                    acc[d8][3] *= a_hi;
+                    tot[d8][3] *= a_hi;
+                }
+                l_lo *= a_lo;
+                l_hi *= a_hi;
+                lt_lo *= a_lo;
+                lt_hi *= a_hi;
+                m_lo = nm_lo;
+                m_hi = nm_hi;
+            }
+
+            auto weight = [&](float sc, float m) { return exp2f(__fmaf_rn(sc, to_log2, -m)); };
+#pragma unroll
+            for (int j = 0; j < N8; ++j) {
+                s[j][0] = weight(s[j][0], m_lo);
+                s[j][1] = weight(s[j][1], m_lo);
+                s[j][2] = weight(s[j][2], m_hi);
+                s[j][3] = weight(s[j][3], m_hi);
+                l_lo += s[j][0] + s[j][1];
+                l_hi += s[j][2] + s[j][3];
+            }
+
+            // The score fragment (rows g, g+8; keys 2t, 2t+1 of each 8-key block) is already the A fragment
+            // of P for the 16 x 16 product with V: block 2i gives a0/a1, block 2i+1 gives a2/a3.
+            // The parts of one 16-key block are chained from zero, smallest first, and the partial is added to
+            // the accumulator in scalar FP32: chaining the running accumulator itself through the Tensor Core
+            // biases it (its adder truncates) and fails the accuracy gate.
+#pragma unroll
+            for (int j = 0; j < N8; j += 2) {
+                uint32_t a0[PARTS], a1[PARTS], a2[PARTS], a3[PARTS];
+                vis_split_pair<PARTS>(s[j][0], s[j][1], a0);
+                vis_split_pair<PARTS>(s[j][2], s[j][3], a1);
+                vis_split_pair<PARTS>(s[j + 1][0], s[j + 1][1], a2);
+                vis_split_pair<PARTS>(s[j + 1][2], s[j + 1][3], a3);
+#pragma unroll
+                for (int d8 = 0; d8 < 8; d8 += 2) {
+                    uint32_t b[4];
+                    vis_ldmatrix_x4<true>(
+                        b, &s_v[buf][k0 + j * 8 + (mat & 1) * 8 + mrow][(d8 + (mat >> 1)) * 8]);
+                    float z0[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                    float z1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+                    for (int pt = PARTS - 1; pt >= 0; --pt) {
+                        vis_mma(z0, a0[pt], a1[pt], a2[pt], a3[pt], b[0], b[1]);
+                        vis_mma(z1, a0[pt], a1[pt], a2[pt], a3[pt], b[2], b[3]);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        acc[d8][i] += z0[i];
+                        acc[d8 + 1][i] += z1[i];
+                    }
+                }
+            }
+        }
+        if (tile % VSDPA_GROUP == VSDPA_GROUP - 1 || tile + 1 == n_tiles) {
+#pragma unroll
+            for (int d8 = 0; d8 < 8; ++d8) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    tot[d8][i] += acc[d8][i];
+                    acc[d8][i] = 0.0f;
+                }
+            }
+            lt_lo += l_lo;
+            lt_hi += l_hi;
+            l_lo = l_hi = 0.0f;
+        }
+        __syncthreads(); // the next prefetch overwrites this tile's buffer
+    }
+
+    if (!warp_live) return;
+    lt_lo += __shfl_xor_sync(0xFFFFFFFFu, lt_lo, 1);
+    lt_hi += __shfl_xor_sync(0xFFFFFFFFu, lt_hi, 1);
+    lt_lo += __shfl_xor_sync(0xFFFFFFFFu, lt_lo, 2);
+    lt_hi += __shfl_xor_sync(0xFFFFFFFFu, lt_hi, 2);
+    const float inv_lo = lt_lo > 0.0f ? 1.0f / lt_lo : 0.0f;
+    const float inv_hi = lt_hi > 0.0f ? 1.0f / lt_hi : 0.0f;
+    auto emit = [&](int row, float inv, int c) {
+        if (row >= n) return;
+        uint16_t* dst = out + (static_cast<size_t>(row) * n_heads + head) * 64 + 2 * t;
+#pragma unroll
+        for (int d8 = 0; d8 < 8; ++d8) {
+            __nv_bfloat162 o = __floats2bfloat162_rn(tot[d8][c] * inv, tot[d8][c + 1] * inv);
+            *reinterpret_cast<uint32_t*>(dst + d8 * 8) = *reinterpret_cast<const uint32_t*>(&o);
+        }
+    };
+    emit(row_lo, inv_lo, 0);
+    emit(row_hi, inv_hi, 2);
+}
+
+template <int NW, int PARTS, int MAX_BLOCKS>
+int launch_vision_sdpa_tc(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int n, int n_heads, float scale, ds_stream_t stream) {
+    dim3 grid((n + NW * 16 - 1) / (NW * 16), n_heads);
+    vision_sdpa_tc_bf16_kernel<NW, PARTS, MAX_BLOCKS><<<
+        grid, NW * 32, 0, static_cast<cudaStream_t>(stream)>>>(q, k, v, out, n, n_heads, scale);
+    return static_cast<int>(cudaGetLastError());
 }
 
 // 6. SwiGLU: in[N, 2*I] -> out[N, I] where gate = in[:, :I], up = in[:, I:]
@@ -330,14 +647,44 @@ int ds_vision_rope_2d_split_qkv_bf16(
     return static_cast<int>(cudaGetLastError());
 }
 
-int ds_vision_sdpa_bidirectional_bf16(
+int ds_vision_sdpa_bidirectional_bf16_ref(
     const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
     int n, int n_heads, float scale, ds_stream_t stream) {
     if (n <= 0) return 0;
     dim3 grid((n + 3) / 4, n_heads);
-    vision_sdpa_bidirectional_bf16_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
+    vision_sdpa_bidirectional_bf16_ref_kernel<<<grid, 128, 0, static_cast<cudaStream_t>(stream)>>>(
         q, k, v, out, n, n_heads, scale);
     return static_cast<int>(cudaGetLastError());
+}
+
+int ds_vision_sdpa_bidirectional_bf16(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int n, int n_heads, float scale, ds_stream_t stream) {
+    if (n <= 0) return 0;
+    return launch_vision_sdpa_tc<8, 3, 2>(q, k, v, out, n, n_heads, scale, stream);
+}
+
+int ds_vision_sdpa_tc_regs(int* regs, int* smem) {
+    cudaFuncAttributes at{};
+    cudaError_t e = cudaFuncGetAttributes(&at, vision_sdpa_tc_bf16_kernel<8, 3, 2>);
+    *regs = at.numRegs;
+    *smem = static_cast<int>(at.sharedSizeBytes);
+    return static_cast<int>(e);
+}
+
+int ds_vision_sdpa_bidirectional_bf16_variant(
+    const uint16_t* q, const uint16_t* k, const uint16_t* v, uint16_t* out,
+    int n, int n_heads, float scale, int variant, ds_stream_t stream) {
+    if (n <= 0) return 0;
+    switch (variant) {
+#define V(id, ...) case id: return launch_vision_sdpa_tc<__VA_ARGS__>(q, k, v, out, n, n_heads, scale, stream)
+        V(0, 8, 3, 2); // production
+        V(1, 4, 3, 2); // half-size blocks, same values
+        V(2, 8, 2, 2); // weights as 2 x BF16: faster, fails the accuracy gate
+        V(3, 8, 1, 2); // weights rounded to BF16: faster still, fails it badly
+#undef V
+        default: return -1;
+    }
 }
 
 int ds_vision_swiglu_bf16(const uint16_t* inp, uint16_t* out, int n, int inter, ds_stream_t stream) {
