@@ -10912,6 +10912,87 @@ mod tests {
         }
     }
 
+    /// Cold experts (only the single-card and EP placements have them): HBM tiles first, then one cold tile
+    /// range, both ordered. Repeatable, and equal to `(seed + HBM slots in order) + cold slots in order`.
+    #[test]
+    fn kopt_prefill_moe_cold_repeat() {
+        let dev = Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let m = 512usize;
+        let n = m * TP4_MOE_HIDDEN;
+        let mut t = KoptPrefillMoe::new(m, 32, &stream);
+        let (idx, wts) = make_routes(m, RouteSkew::Skewed);
+        let is_cold = |e: i32| e % 5 == 0;
+        let mut out = vec![0.0f32; n];
+        let mut reference = vec![0.0f32; n];
+        t.seed.copy_prefix_to_host(&mut reference, &stream).unwrap();
+        for cold in [false, true] {
+            for sk in 0..TP4_MOE_TOPK {
+                let only: Vec<i32> = idx
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &e)| if i % TP4_MOE_TOPK == sk && is_cold(e) == cold { e } else { -1 })
+                    .collect();
+                t.set_routes(&only, &wts, &stream);
+                t.stage(m, TP4_MOE_TOPK, true, 0, &stream);
+                t.sub.copy_prefix_to_host(&mut out, &stream).unwrap();
+                for (r, o) in reference.iter_mut().zip(&out) {
+                    *r += *o;
+                }
+            }
+        }
+        t.set_routes(&idx, &wts, &stream);
+        let mut mask = [0u64; 6];
+        for e in (0..384usize).filter(|&e| !is_cold(d32(e))) {
+            mask[e / 64] |= 1 << (e % 64);
+        }
+        t.mask = DeviceBuf::from_slice(&mask, &stream).unwrap();
+        let part = 16usize << 20;
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..50 {
+            t.reseed(m, &stream);
+            t.stage(m, TP4_MOE_TOPK, false, part, &stream);
+            stream.sync().unwrap();
+            let meta = t.cold.as_slice();
+            let n_cold = usize::try_from(meta[0]).unwrap();
+            assert!(n_cold > 0);
+            let (lo, hi) = (meta[1 + 384], meta[1 + 2 * 384 + n_cold - 1]);
+            // SAFETY: same live buffers as the HBM stage, same stream.
+            check_cuda(
+                unsafe {
+                    ffi::ds_moe_prefill_mxfp4_cold_range(
+                        t.a_ws.as_ptr(),
+                        t.ptrs.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        t.wts.as_ptr(),
+                        t.act_ws.as_mut_ptr(),
+                        t.sub.as_mut_ptr(),
+                        t.part.as_mut_ptr(),
+                        part,
+                        t.group_ws.as_ptr(),
+                        lo,
+                        hi,
+                        d32(m),
+                        d32(TP4_MOE_TOPK),
+                        d32(TP4_MOE_HIDDEN),
+                        d32(TP4_MOE_INTER_LOCAL),
+                        TP4_MOE_SWIGLU_LIMIT,
+                        stream.raw(),
+                    )
+                },
+                "kopt cold",
+            )
+            .unwrap();
+            t.sub.copy_prefix_to_host(&mut out, &stream).unwrap();
+            seen.insert(kopt_hash(&out));
+        }
+        let bad = out.iter().zip(&reference).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+        println!("KOPT_COLD m={m} runs=50 distinct={} differs_from_reference={bad}/{n}", seen.len());
+        assert_eq!((seen.len(), bad), (1, 0));
+    }
+
     /// Time of the whole stage, one card's slice: atomic (0) against the ordered path at several budgets.
     /// `KOPT_ARMS` holds MiB for the ordered rows; -1 / -2 = what the engine passes (whole chunk / half).
     #[test]
