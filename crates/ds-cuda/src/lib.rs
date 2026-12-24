@@ -3839,6 +3839,81 @@ mod tests {
         run_and_verify_indexer("all_zero_600", &zero_k, 599);
     }
 
+    /// Timing only: the image encoder's attention kernel alone, at the patch counts the live engine was
+    /// measured at (2026-12-24, `ds-sm120-parity-audit/vision/RESULTS.md`). One call is one layer; an image
+    /// runs 32 of them. Prints `VIS_SDPA` lines; asserts nothing about speed.
+    #[test]
+    fn vis_sdpa_kernel_timing() {
+        let dev = Gb300Device::init().expect("init device");
+        let stream = dev.create_stream().expect("stream");
+        let heads = 16usize;
+        let hd = 64usize;
+        let sizes: Vec<usize> = std::env::var("VIS_SDPA_N")
+            .unwrap_or_else(|_| "1600,4096,8296,8649,8748".to_owned())
+            .split(',')
+            .filter_map(|t| t.trim().parse().ok())
+            .collect();
+        for &n in &sizes {
+            let len = heads * n * hd;
+            let mk = |salt: usize| -> Vec<u16> {
+                (0..len)
+                    .map(|i| {
+                        let h = (i.wrapping_mul(2_654_435_761).wrapping_add(salt.wrapping_mul(40_503))) >> 7;
+                        bf16::from_f32((sh(h % 201) - 100.0) * 0.01).to_bits()
+                    })
+                    .collect()
+            };
+            let q_dev = DeviceBuf::from_slice(&mk(1), &stream).unwrap();
+            let k_dev = DeviceBuf::from_slice(&mk(2), &stream).unwrap();
+            let v_dev = DeviceBuf::from_slice(&mk(3), &stream).unwrap();
+            let mut o_dev = DeviceBuf::<u16>::alloc(len).unwrap();
+            stream.sync().unwrap();
+            let call = |o: &mut DeviceBuf<u16>| {
+                check_cuda(
+                    // SAFETY: the four buffers hold `heads * n * 64` BF16 values each, are owned by this
+                    // test body and stay live until the sync below.
+                    unsafe {
+                        ffi::ds_vision_sdpa_bidirectional_bf16(
+                            q_dev.as_ptr(),
+                            k_dev.as_ptr(),
+                            v_dev.as_ptr(),
+                            o.as_mut_ptr(),
+                            d32(n),
+                            d32(heads),
+                            0.125,
+                            stream.raw(),
+                        )
+                    },
+                    "vision sdpa",
+                )
+                .unwrap();
+            };
+            call(&mut o_dev);
+            stream.sync().unwrap();
+            let reps = if n >= 6000 { 4 } else { 8 };
+            let mut ms: Vec<f64> = Vec::new();
+            for _ in 0..reps {
+                let t = std::time::Instant::now();
+                call(&mut o_dev);
+                stream.sync().unwrap();
+                ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            ms.sort_by(f64::total_cmp);
+            let med = ms[ms.len() / 2];
+            let mut out = vec![0u16; len];
+            o_dev.copy_to_host(&mut out, &stream).unwrap();
+            stream.sync().unwrap();
+            let finite = out.iter().all(|b| bf16::from_bits(*b).to_f32().is_finite());
+            println!(
+                "VIS_SDPA n={n} per_layer_ms median={med:.3} min={:.3} max={:.3} x32_layers_ms={:.1} ms_per_million_pairs_x32={:.2} out_finite={finite}",
+                ms[0],
+                ms[ms.len() - 1],
+                med * 32.0,
+                med * 32.0 / (f64::from(d32(n)) * f64::from(d32(n)) / 1e6)
+            );
+        }
+    }
+
     #[test]
     fn test_dspark_markov_pruned_argmax_bit_exact() {
         let dev = Gb300Device::init().expect("GB300 init");
