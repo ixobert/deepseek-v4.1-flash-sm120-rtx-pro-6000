@@ -10394,4 +10394,282 @@ mod tests {
             );
         }
     }
+
+    /// Premise test for moving the image encoder to its own stream (`vision/encode-async`): one host
+    /// thread, a decode-shaped captured graph on stream A (40 x [`RMSNorm` 8x5120, BF16 product 8x384x5120,
+    /// BF16 product 8x512x5120], High priority like the engine's step stream), and the encoder's attention
+    /// kernel queued back to back on stream B with no host sync, at B = lowest and B = same priority.
+    /// Prints `VIS_CONT` lines: A's pass rate alone and while B runs, B's stretch, the host cost of
+    /// queueing a whole encode's worth of launches behind a busy stream, and of one event poll.
+    /// Asserts only that A keeps completing passes while B is busy.
+    #[test]
+    fn kopt_vis_stream_contention() {
+        fn env_usize(name: &str, default: usize) -> usize {
+            std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default)
+        }
+        fn median(v: &[f64]) -> f64 {
+            let mut s = v.to_vec();
+            s.sort_by(f64::total_cmp);
+            s[s.len() / 2]
+        }
+        fn minimum(v: &[f64]) -> f64 {
+            v.iter().copied().fold(f64::INFINITY, f64::min)
+        }
+        fn maximum(v: &[f64]) -> f64 {
+            v.iter().copied().fold(0.0, f64::max)
+        }
+        let dev = Gb300Device::init().expect("init device");
+        let n = env_usize("KOPT_VIS_N", 8649);
+        let calls = env_usize("KOPT_VIS_CALLS", 8);
+        let reps = env_usize("KOPT_REPS", 5);
+        let a_layers = env_usize("KOPT_A_LAYERS", 40);
+        let heads = 16usize;
+        let hd = 64usize;
+        let a_rows = 8usize;
+        let d = 5120usize;
+        let n_gate = 384usize;
+        let n_proj = 512usize;
+
+        let stream_a = dev.create_stream_with_priority(StreamPriority::High).expect("stream a");
+        let stream_b_low = dev.create_stream_with_priority(StreamPriority::Normal).expect("stream b low");
+        let stream_b_same = dev.create_stream_with_priority(StreamPriority::High).expect("stream b same");
+
+        let mk = |len: usize, salt: usize| -> Vec<u16> {
+            (0..len)
+                .map(|i| {
+                    let h = (i.wrapping_mul(2_654_435_761).wrapping_add(salt.wrapping_mul(40_503))) >> 7;
+                    bf16::from_f32((sh(h % 201) - 100.0) * 0.01).to_bits()
+                })
+                .collect()
+        };
+        // Stream B: the attention kernel's four planes, as in `vis_sdpa_kernel_timing`.
+        let len_b = heads * n * hd;
+        let q_dev = DeviceBuf::from_slice(&mk(len_b, 1), &stream_a).unwrap();
+        let k_dev = DeviceBuf::from_slice(&mk(len_b, 2), &stream_a).unwrap();
+        let v_dev = DeviceBuf::from_slice(&mk(len_b, 3), &stream_a).unwrap();
+        let mut o_dev = DeviceBuf::<u16>::alloc(len_b).unwrap();
+        // A small buffer for the "rest of the encoder" launches queued behind the attention kernel.
+        let mut small_x = DeviceBuf::from_slice(&mk(64 * 1024, 9), &stream_a).unwrap();
+        let small_b = DeviceBuf::from_slice(&mk(1024, 10), &stream_a).unwrap();
+        // Stream A: decode-shaped rows and weights.
+        let x_dev = DeviceBuf::from_slice(&mk(a_rows * d, 4), &stream_a).unwrap();
+        let wn_dev = DeviceBuf::from_slice(&vec![bf16::from_f32(1.0).to_bits(); d], &stream_a).unwrap();
+        let mut y_dev = DeviceBuf::<u16>::alloc(a_rows * d).unwrap();
+        let wg_dev = DeviceBuf::from_slice(&mk(n_gate * d, 5), &stream_a).unwrap();
+        let wp_dev = DeviceBuf::from_slice(&mk(n_proj * d, 6), &stream_a).unwrap();
+        let mut og_dev = DeviceBuf::<f32>::alloc(a_rows * n_gate).unwrap();
+        let mut op_dev = DeviceBuf::<f32>::alloc(a_rows * n_proj).unwrap();
+        stream_a.sync().unwrap();
+
+        let y_ptr = y_dev.as_mut_ptr();
+        let og_ptr = og_dev.as_mut_ptr();
+        let op_ptr = op_dev.as_mut_ptr();
+        let a_layer = |s: &CudaStream| -> Result<()> {
+            // SAFETY: every pointer is a live device buffer of this test body sized for the shape given,
+            // and all launches ride `s`, which is synced before the buffers drop.
+            unsafe {
+                check_cuda(
+                    ffi::ds_rmsnorm_bf16(x_dev.as_ptr(), wn_dev.as_ptr(), y_ptr, d32(a_rows), d32(d), 1e-6, s.raw()),
+                    "a rmsnorm",
+                )?;
+                check_cuda(
+                    ffi::ds_cublaslt_bf16_gemm_f32(y_ptr, wg_dev.as_ptr(), og_ptr, d32(a_rows), d32(n_gate), d32(d), s.raw()),
+                    "a gemm gate",
+                )?;
+                check_cuda(
+                    ffi::ds_cublaslt_bf16_gemm_f32(y_ptr, wp_dev.as_ptr(), op_ptr, d32(a_rows), d32(n_proj), d32(d), s.raw()),
+                    "a gemm proj",
+                )
+            }
+        };
+        // First call of a product shape may time candidates and sync: do it before anything is measured.
+        a_layer(&stream_a).unwrap();
+        stream_a.sync().unwrap();
+        let graph_a = CudaGraphExec::capture(&stream_a, |s| {
+            for _ in 0..a_layers {
+                a_layer(s)?;
+            }
+            Ok(())
+        })
+        .expect("capture a");
+        let a_pass = || {
+            graph_a.launch(&stream_a).unwrap();
+            stream_a.sync().unwrap();
+        };
+        let o_ptr = o_dev.as_mut_ptr();
+        let sdpa = |s: &CudaStream| {
+            check_cuda(
+                // SAFETY: the four planes hold `heads * n * 64` BF16 values each and outlive the sync
+                // that ends every arm below.
+                unsafe {
+                    ffi::ds_vision_sdpa_bidirectional_bf16(
+                        q_dev.as_ptr(),
+                        k_dev.as_ptr(),
+                        v_dev.as_ptr(),
+                        o_ptr,
+                        d32(n),
+                        d32(heads),
+                        0.125,
+                        s.raw(),
+                    )
+                },
+                "vision sdpa",
+            )
+            .unwrap();
+        };
+        let sx_ptr = small_x.as_mut_ptr();
+        let small = |s: &CudaStream| {
+            check_cuda(
+                // SAFETY: `small_x` holds 64 x 1024 BF16 values and `small_b` 1024, both live to the end.
+                unsafe { ffi::ds_vision_add_bias_bf16(sx_ptr, small_b.as_ptr(), 64, 1024, s.raw()) },
+                "small launch",
+            )
+            .unwrap();
+        };
+        // Warm everything once.
+        for _ in 0..8 {
+            a_pass();
+        }
+        for sb in [&stream_b_low, &stream_b_same] {
+            sdpa(sb);
+            small(sb);
+            sb.sync().unwrap();
+        }
+        let ev = CudaEvent::new().expect("event");
+
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+        let mut a_solo_ms: Vec<f64> = Vec::new();
+        let mut a_solo_max: Vec<f64> = Vec::new();
+        let mut b_solo: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut b_cont: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut a_cont_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut a_cont_max: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut a_cont_passes: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut enq_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut a_cont_mean_rate: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut a_cont_slow: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        let mut a_cont_slow_ms: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
+        for _ in 0..reps {
+            // A alone.
+            let mut per: Vec<f64> = Vec::new();
+            for _ in 0..50 {
+                let t = std::time::Instant::now();
+                a_pass();
+                per.push(ms(t));
+            }
+            a_solo_ms.push(median(&per));
+            a_solo_max.push(maximum(&per));
+            for (pi, sb) in [&stream_b_low, &stream_b_same].into_iter().enumerate() {
+                // B alone: queue, record, wait on the event.
+                let t = std::time::Instant::now();
+                for _ in 0..calls {
+                    sdpa(sb);
+                }
+                ev.record(sb).unwrap();
+                ev.sync().unwrap();
+                b_solo[pi].push(ms(t));
+                // Contended: queue B with no sync, then run A passes until B's event fires.
+                let t = std::time::Instant::now();
+                for _ in 0..calls {
+                    sdpa(sb);
+                }
+                ev.record(sb).unwrap();
+                enq_ms[pi].push(ms(t));
+                let mut per: Vec<f64> = Vec::new();
+                while !ev.is_complete().unwrap() {
+                    let tp = std::time::Instant::now();
+                    a_pass();
+                    per.push(ms(tp));
+                }
+                b_cont[pi].push(ms(t));
+                assert!(!per.is_empty(), "stream A completed no pass while stream B was busy");
+                a_cont_passes[pi].push(f64_of(per.len()));
+                a_cont_mean_rate[pi].push(f64_of(per.len()) * 1e3 / per.iter().sum::<f64>());
+                a_cont_slow[pi].push(f64_of(per.iter().filter(|&&p| p > 5.0).count()));
+                a_cont_slow_ms[pi].push(per.iter().filter(|&&p| p > 5.0).sum::<f64>());
+                a_cont_ms[pi].push(median(&per));
+                a_cont_max[pi].push(maximum(&per));
+                sb.sync().unwrap();
+            }
+        }
+        let a_solo = median(&a_solo_ms);
+        println!(
+            "VIS_CONT A_alone n_rows={a_rows} layers={a_layers} pass_ms median={a_solo:.3} min={:.3} worst_pass_ms={:.3} passes_per_s={:.1} reps={reps}",
+            minimum(&a_solo_ms),
+            maximum(&a_solo_max),
+            1e3 / a_solo
+        );
+        for (pi, name) in ["B_lowest_priority", "B_same_priority"].into_iter().enumerate() {
+            let bs = median(&b_solo[pi]);
+            let bc = median(&b_cont[pi]);
+            let ac = median(&a_cont_ms[pi]);
+            println!(
+                "VIS_CONT {name} n={n} calls={calls}: B_alone_ms median={bs:.1} min={:.1} | B_contended_ms median={bc:.1} min={:.1} stretch={:.2}x | A_contended pass_ms median={ac:.3} min={:.3} worst_pass_ms={:.3} passes_per_s={:.1} share_of_alone={:.3} passes_during_B median={:.0} | A_mean_passes_per_s median={:.1} min={:.1} mean_share_of_alone={:.3} | passes_over_5ms median={:.0} their_total_ms median={:.1} | enqueue_B_host_ms median={:.3} max={:.3}",
+                minimum(&b_solo[pi]),
+                minimum(&b_cont[pi]),
+                bc / bs,
+                minimum(&a_cont_ms[pi]),
+                maximum(&a_cont_max[pi]),
+                1e3 / ac,
+                a_solo / ac,
+                median(&a_cont_passes[pi]),
+                median(&a_cont_mean_rate[pi]),
+                minimum(&a_cont_mean_rate[pi]),
+                median(&a_cont_mean_rate[pi]) * a_solo / 1e3,
+                median(&a_cont_slow[pi]),
+                median(&a_cont_slow_ms[pi]),
+                median(&enq_ms[pi]),
+                maximum(&enq_ms[pi]),
+            );
+        }
+
+        // Host cost of queueing one whole encode's worth of launches (32 layers x [1 attention + 12 small])
+        // behind a stream that is already busy, with no sync, and of polling its event meanwhile.
+        for (pi, sb) in [&stream_b_low, &stream_b_same].into_iter().enumerate() {
+            let layers = env_usize("KOPT_ENQ_LAYERS", 32);
+            let t = std::time::Instant::now();
+            let mut worst = 0.0f64;
+            for _ in 0..layers {
+                for _ in 0..12 {
+                    let tl = std::time::Instant::now();
+                    small(sb);
+                    worst = worst.max(ms(tl));
+                }
+                let tl = std::time::Instant::now();
+                sdpa(sb);
+                worst = worst.max(ms(tl));
+            }
+            ev.record(sb).unwrap();
+            let enq = ms(t);
+            let tq = std::time::Instant::now();
+            let mut polls = 0usize;
+            for _ in 0..1000 {
+                let _ = ev.is_complete().unwrap();
+                polls += 1;
+            }
+            let poll_us = ms(tq) * 1e3 / f64_of(polls);
+            let mut per: Vec<f64> = Vec::new();
+            while !ev.is_complete().unwrap() {
+                let tp = std::time::Instant::now();
+                a_pass();
+                per.push(ms(tp));
+            }
+            let total = ms(t);
+            sb.sync().unwrap();
+            println!(
+                "VIS_CONT full_encode_queue prio={} layers={layers} launches={}: enqueue_host_ms={enq:.3} worst_single_launch_ms={worst:.3} event_poll_us={poll_us:.2} drain_ms={total:.1} A_passes_meanwhile={} A_pass_ms median={:.3} worst={:.3} A_mean_passes_per_s={:.1} mean_share_of_alone={:.3} passes_over_5ms={} their_total_ms={:.1}",
+                if pi == 0 { "lowest" } else { "same" },
+                layers * 13,
+                per.len(),
+                median(&per),
+                maximum(&per),
+                f64_of(per.len()) * 1e3 / per.iter().sum::<f64>(),
+                f64_of(per.len()) * a_solo / per.iter().sum::<f64>(),
+                per.iter().filter(|&&p| p > 5.0).count(),
+                per.iter().filter(|&&p| p > 5.0).sum::<f64>(),
+            );
+        }
+        stream_a.sync().unwrap();
+        drop(graph_a);
+    }
 }
