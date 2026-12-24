@@ -704,6 +704,10 @@ impl EngineHandle {
 
                 loop {
                     if let Some(ref mut r) = runner {
+                        // The request whose image is mid-encode was removed by the previous
+                        // iteration (error arm, retire): checked here so the loop never goes idle
+                        // with a parked encode.
+                        drop_orphaned_vision_encode(r, &active);
                         // P0 OOM fix: guarantee every idle slot immediately drops orphaned 5 MiB WindowBlocks.
                         let reclaimed = r.clear_idle_slot_prefix_blocks(&free_slots);
                         cgroup_check_tick = cgroup_check_tick.wrapping_add(1);
@@ -814,13 +818,8 @@ impl EngineHandle {
                     );
                     if let Some(ref mut r) = runner {
                         r.clear_idle_slot_prefix_blocks(&free_slots);
-                        // An image encode parked between two slices whose request is gone
-                        // (cancelled, failed, finished another way): drop it so the arena and its
-                        // staging slot are free. Nothing of it runs on the card between slices.
-                        let parked = r.vision_encode_in_flight().map(|(key, _)| key);
-                        if parked.is_some() && parked_encode_owner(&active, parked).is_none() {
-                            r.abort_vision_encode();
-                        }
+                        // The client of the request whose image is mid-encode disconnected.
+                        drop_orphaned_vision_encode(r, &active);
                     }
 
                     let snaps = runner.as_ref().map_or(0, super::model::Gb300ModelRunner::prefix_cache_len);
@@ -3127,6 +3126,16 @@ fn parked_encode_owner(active: &[ActiveSeq], parked: Option<[u64; 2]>) -> Option
             && needs_image_encode(s)
             && (s.image_keys.is_empty() || s.image_keys.iter().any(|k| k.hash == key))
     })
+}
+
+/// Drops the image encode parked between two slices when the request it belongs to is gone
+/// (cancelled, failed, or finished its images another way), so the arena and its pinned staging
+/// slot are free again. Nothing of a parked encode runs on the card, so this never waits.
+fn drop_orphaned_vision_encode(r: &mut Gb300ModelRunner, active: &[ActiveSeq]) {
+    let parked = r.vision_encode_in_flight().map(|(key, _)| key);
+    if parked.is_some() && parked_encode_owner(active, parked).is_none() {
+        r.abort_vision_encode();
+    }
 }
 
 /// Which prefilling request gets this prefill-lane turn.
