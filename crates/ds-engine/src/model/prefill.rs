@@ -2158,6 +2158,7 @@ impl Gb300ModelRunner {
                         h_a_s.wrapping_add(sub_m * hc_u * d_u),
                         sub_m,
                         self.moe_inter_local,
+                        half_idx,
                     );
                     // Routed MXFP4 MoE for this half: quant + hist + scatter + W13 run concurrently with
                     // `aux_stream` shared FFN + `bf16_to_f32`, then `cs` waits `ev_join_ffn` right before W2!
