@@ -931,10 +931,10 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     }
 
     // Low-noise deterministic SM120 micro-autotune:
-    // - Decode (c_cols <= 64): 6 warmup + 40 timed iters, hyst = 0.992f, top-24 heuristics +
+    // - Decode (c_cols <= 32): 6 warmup + 40 timed iters, hyst = 0.992f, top-24 heuristics +
     //   top-8 splitK sweep {1, 2, 3, 4, 6, 8} (explicitly racing sk=1 NONE vs splitK COMPUTE_TYPE,
     //   NEVER INPLACE) + up to 16 extra tail non-splitK heuristics from MAX_CANDS=64.
-    // - Pow2 prefill (c_cols > 64): fast top-8 heuristic scan with 2 warmup + 6 timed iters.
+    // - Pow2 prefill (c_cols > 32): fast top-8 heuristic scan with 2 warmup + 6 timed iters.
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0);
     cudaEventCreate(&ev1);

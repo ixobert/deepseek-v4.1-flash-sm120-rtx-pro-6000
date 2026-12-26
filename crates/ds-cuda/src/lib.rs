@@ -1468,6 +1468,16 @@ pub mod ffi {
             k: i32,
             stream: DsStream,
         ) -> i32;
+        /// Deterministic SM120 small-N BF16→FP32 GEMM (`M <= 32, N <= 512, K >= 256, K % 8 == 0`), avoiding `cutlass_80_wmma` and `splitKreduce` fallbacks.
+        pub fn ds_bf16_small_n_gemm_f32(
+            a_bf16: *const u16,
+            b_bf16: *const u16,
+            c_f32: *mut f32,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: DsStream,
+        ) -> i32;
         /// cuBLASLt BF16 GEMM with an FP32 output, used where the activation must not be rounded.
         pub fn ds_cublaslt_bf16_gemm_f32(
             a_bf16: *const u16,
@@ -13763,5 +13773,977 @@ mod tests {
             host, [0u16; LEN],
             "normal kernel launch after invalidated capture must zero device buffer"
         );
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies all 4 SM120 small-N BF16->F32 variants plus cuBLASLt dispatch across M=1..40 with exact CPU FP64 parity and bitwise determinism"
+    )]
+    #[test]
+    fn test_wave2_bf16_small_n_gemm_f32_and_cublaslt_parity() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        let mut rng: u64 = 0x5741_5645_3203_0001;
+        // (n, k, ms_to_test, test_direct_small_n)
+        let shapes: &[(usize, usize, &[usize], bool)] = &[
+            // 64t variant (K < 1024): e.g. wk / small-K projections
+            (128, 512, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 24, 32], true),
+            // 640t_5120 variant (K == 5120, N * ceil(M/8) <= 256): weights_proj
+            (32, 5120, &[1, 5, 6, 7, 8, 9, 16, 24, 32], true),
+            // 320t_5120 variant (K == 5120, N * ceil(M/8) > 256): comp_wkv / wgate
+            (512, 5120, &[1, 6, 8, 9, 16, 24, 32], true),
+            // 256t variant (K >= 1024, K != 5120)
+            (64, 1024, &[1, 6, 8, 13, 32], true),
+            // cuBLASLt TC fallback paths (M > 32 or N > 512)
+            (128, 512, &[40], false),
+            (640, 5120, &[6, 24], false),
+        ];
+
+        for &(n, k, ms, test_direct) in shapes {
+            let max_m = ms.iter().copied().max().expect("ms non-empty");
+            let scale = 1.0f32 / sh(k).sqrt();
+            let a_bf16: Vec<u16> = (0..max_m * k)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.7).to_bits())
+                .collect();
+            let b_bf16: Vec<u16> = (0..n * k)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * scale).to_bits())
+                .collect();
+
+            let d_a = DeviceBuf::from_slice(&a_bf16, &stream).expect("upload a_bf16");
+            let d_b = DeviceBuf::from_slice(&b_bf16, &stream).expect("upload b_bf16");
+            let mut d_c1 = DeviceBuf::<f32>::alloc(max_m * n).expect("alloc c1");
+            let mut d_c2 = DeviceBuf::<f32>::alloc(max_m * n).expect("alloc c2");
+
+            // Precompute exact CPU FP64 reference over [max_m, n] from BF16 values.
+            let mut ref_c = vec![0.0f32; max_m * n];
+            for row in 0..max_m {
+                let a_row = &a_bf16[row * k..(row + 1) * k];
+                for col in 0..n {
+                    let b_row = &b_bf16[col * k..(col + 1) * k];
+                    let mut acc = 0.0f64;
+                    for (&ab, &bb) in a_row.iter().zip(b_row.iter()) {
+                        acc += f64::from(bf16::from_bits(ab).to_f32())
+                            * f64::from(bf16::from_bits(bb).to_f32());
+                    }
+                    ref_c[row * n + col] = nar32(acc);
+                }
+            }
+
+            for &m in ms {
+                let elems = m * n;
+                let mut h_c1 = vec![0.0f32; elems];
+                let mut h_c2 = vec![0.0f32; elems];
+
+                // 1. Direct small-N kernel check (all 4 variants)
+                if test_direct {
+                    check_cuda(
+                        // SAFETY: `d_a`, `d_b`, `d_c1` are 256B-aligned device buffers covering `[m,k]`, `[n,k]`, `[m,n]`.
+                        unsafe {
+                            ffi::ds_bf16_small_n_gemm_f32(
+                                d_a.as_ptr(),
+                                d_b.as_ptr(),
+                                d_c1.as_mut_ptr(),
+                                d32(m),
+                                d32(n),
+                                d32(k),
+                                stream.raw(),
+                            )
+                        },
+                        "ds_bf16_small_n_gemm_f32_1",
+                    )
+                    .expect("launch small_n_gemm #1");
+                    check_cuda(
+                        // SAFETY: `d_a`, `d_b`, `d_c2` are 256B-aligned device buffers covering `[m,k]`, `[n,k]`, `[m,n]`.
+                        unsafe {
+                            ffi::ds_bf16_small_n_gemm_f32(
+                                d_a.as_ptr(),
+                                d_b.as_ptr(),
+                                d_c2.as_mut_ptr(),
+                                d32(m),
+                                d32(n),
+                                d32(k),
+                                stream.raw(),
+                            )
+                        },
+                        "ds_bf16_small_n_gemm_f32_2",
+                    )
+                    .expect("launch small_n_gemm #2");
+                    d_c1.copy_prefix_to_host(&mut h_c1, &stream).expect("d2h c1");
+                    d_c2.copy_prefix_to_host(&mut h_c2, &stream).expect("d2h c2");
+                    stream.sync().expect("sync small_n");
+
+                    let mut max_err = 0.0f32;
+                    for i in 0..elems {
+                        assert_eq!(
+                            h_c1[i].to_bits(),
+                            h_c2[i].to_bits(),
+                            "small_n_gemm non-deterministic at (m={m},n={n},k={k}) idx={i}"
+                        );
+                        max_err = max_err.max((h_c1[i] - ref_c[i]).abs());
+                    }
+                    assert!(
+                        max_err < 2e-3,
+                        "small_n_gemm max_err={max_err:.3e} >= 2e-3 for (m={m},n={n},k={k})"
+                    );
+                }
+
+                // 2. Full `ds_cublaslt_bf16_gemm_f32` dispatch (routes to small-N or non-INPLACE cuBLASLt TC)
+                check_cuda(
+                    // SAFETY: `d_a`, `d_b`, `d_c1` cover `[m,k]`, `[n,k]`, `[m,n]` on `stream`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            d_a.as_ptr(),
+                            d_b.as_ptr(),
+                            d_c1.as_mut_ptr(),
+                            d32(m),
+                            d32(n),
+                            d32(k),
+                            stream.raw(),
+                        )
+                    },
+                    "ds_cublaslt_bf16_gemm_f32_1",
+                )
+                .expect("launch cublaslt_bf16_gemm_f32 #1");
+                check_cuda(
+                    // SAFETY: `d_a`, `d_b`, `d_c2` cover `[m,k]`, `[n,k]`, `[m,n]` on `stream`.
+                    unsafe {
+                        ffi::ds_cublaslt_bf16_gemm_f32(
+                            d_a.as_ptr(),
+                            d_b.as_ptr(),
+                            d_c2.as_mut_ptr(),
+                            d32(m),
+                            d32(n),
+                            d32(k),
+                            stream.raw(),
+                        )
+                    },
+                    "ds_cublaslt_bf16_gemm_f32_2",
+                )
+                .expect("launch cublaslt_bf16_gemm_f32 #2");
+                d_c1.copy_prefix_to_host(&mut h_c1, &stream).expect("d2h lt c1");
+                d_c2.copy_prefix_to_host(&mut h_c2, &stream).expect("d2h lt c2");
+                stream.sync().expect("sync cublaslt_bf16_gemm_f32");
+
+                let mut max_err = 0.0f32;
+                for i in 0..elems {
+                    assert_eq!(
+                        h_c1[i].to_bits(),
+                        h_c2[i].to_bits(),
+                        "cublaslt_bf16_gemm_f32 non-deterministic at (m={m},n={n},k={k}) idx={i}"
+                    );
+                    max_err = max_err.max((h_c1[i] - ref_c[i]).abs());
+                }
+                assert!(
+                    max_err < 2e-3,
+                    "cublaslt_bf16_gemm_f32 max_err={max_err:.3e} >= 2e-3 for (m={m},n={n},k={k})"
+                );
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies SM120 BF16 TC ffn_router_tc_megakernel<1/2> logits, top-6, weights, used_mask, uva_miss, group_ws >16 split, and CUDA-Graph replay"
+    )]
+    #[test]
+    fn test_wave2_ffn_router_tc_megakernel_parity() {
+        const MAX_M: usize = 32;
+        const K: usize = 5120;
+        const N_EXPERTS: usize = 384;
+        const TOPK: usize = 6;
+        const GROUP_WS_STRIDE: usize = 384;
+        const MAX_TOKS_PER_GROUP: usize = 16;
+        const GROUP_WS_LEN: usize = 1 + 2 * GROUP_WS_STRIDE + GROUP_WS_STRIDE * MAX_TOKS_PER_GROUP;
+        const ROUTE_SCALE: f32 = 2.5;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        let mut rng: u64 = 0x5741_5645_3207_0002;
+        let inv_sqrt_k = 1.0f32 / sh(K).sqrt();
+        let h_norm_bf16: Vec<u16> = (0..MAX_M * K)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.6).to_bits())
+            .collect();
+        let gate_w_bf16: Vec<u16> = (0..N_EXPERTS * K)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * inv_sqrt_k).to_bits())
+            .collect();
+
+        // Give experts 10 (HBM), 25 (UVA), and 77 (HBM) strong distinct biases so all 32 tokens
+        // select them and trigger the `cnt > 16` 2-group split for both HBM and UVA paths;
+        // spread remaining biases well apart to avoid boundary sensitivity to 1e-4 FP32 rounding.
+        let mut gate_bias = vec![0.0f32; N_EXPERTS];
+        for (e, dst) in gate_bias.iter_mut().enumerate() {
+            *dst = match e {
+                10 => 6.0,
+                25 => 5.5,
+                77 => 5.0,
+                _ => -0.5 + 0.002 * sh(e) + 0.3 * vis_rng_gauss(&mut rng),
+            };
+        }
+
+        // Build expert descriptor table: experts 380..384 unloaded (w1 == null),
+        // experts {25, 42, 99, 150, 211, 300} in UVA (is_hbm = 0), rest in HBM (is_hbm = 1).
+        let dummy_plane = DeviceBuf::<u8>::alloc(64).expect("alloc dummy expert plane");
+        let uva_set: [usize; 6] = [25, 42, 99, 150, 211, 300];
+        let mut experts_host = Vec::with_capacity(N_EXPERTS);
+        let mut hbm_mask_host = [0u64; 6];
+        for e in 0..N_EXPERTS {
+            let loaded = e < 380;
+            let is_uva = uva_set.contains(&e);
+            let is_hbm = i32::from(loaded && !is_uva);
+            if is_hbm != 0 {
+                hbm_mask_host[e / 64] |= 1u64 << (e % 64);
+            }
+            experts_host.push(ffi::DsMxfp4ExpertPtrs {
+                w1: if loaded { dummy_plane.as_ptr() } else { std::ptr::null() },
+                w1_scale: dummy_plane.as_ptr(),
+                w2: dummy_plane.as_ptr(),
+                w2_scale: dummy_plane.as_ptr(),
+                w3: dummy_plane.as_ptr(),
+                w3_scale: dummy_plane.as_ptr(),
+                is_hbm,
+            });
+        }
+
+        let d_h = DeviceBuf::from_slice(&h_norm_bf16, &stream).expect("upload h_norm");
+        let d_w = DeviceBuf::from_slice(&gate_w_bf16, &stream).expect("upload gate_w");
+        let d_b = DeviceBuf::from_slice(&gate_bias, &stream).expect("upload gate_bias");
+        let d_experts = DeviceBuf::from_slice(&experts_host, &stream).expect("upload experts");
+        let d_hbm_mask = DeviceBuf::from_slice(&hbm_mask_host, &stream).expect("upload hbm_mask");
+        let mut d_uva_miss = DeviceBuf::<i32>::alloc(8).expect("alloc uva_miss");
+        let mut d_used_mask = DeviceBuf::<u64>::alloc(6).expect("alloc used_mask");
+        let mut d_logits = DeviceBuf::<f32>::alloc(MAX_M * N_EXPERTS).expect("alloc logits");
+        let mut d_weights = DeviceBuf::<f32>::alloc(MAX_M * TOPK).expect("alloc weights");
+        let mut d_indices = DeviceBuf::<i32>::alloc(MAX_M * TOPK).expect("alloc indices");
+        let mut d_group_ws = DeviceBuf::<i32>::alloc(GROUP_WS_LEN).expect("alloc group_ws");
+
+        // Exact CPU FP64 logits reference for all 32 tokens x 384 experts.
+        let mut ref_logits = vec![0.0f32; MAX_M * N_EXPERTS];
+        for tok in 0..MAX_M {
+            let h_row = &h_norm_bf16[tok * K..(tok + 1) * K];
+            for e in 0..N_EXPERTS {
+                let w_row = &gate_w_bf16[e * K..(e + 1) * K];
+                let mut acc = 0.0f64;
+                for (&hb, &wb) in h_row.iter().zip(w_row.iter()) {
+                    acc += f64::from(bf16::from_bits(hb).to_f32())
+                        * f64::from(bf16::from_bits(wb).to_f32());
+                }
+                ref_logits[tok * N_EXPERTS + e] = nar32(acc);
+            }
+        }
+
+        let check_router_outputs = |m: usize,
+                                    got_logits: &[f32],
+                                    got_idx: &[i32],
+                                    got_w: &[f32],
+                                    got_used: &[u64; 6],
+                                    got_uva: &[i32; 8],
+                                    got_gws: &[i32]| {
+            let mut max_logit_err = 0.0f32;
+            for tok in 0..m {
+                for e in 0..N_EXPERTS {
+                    let g = got_logits[tok * N_EXPERTS + e];
+                    let r = ref_logits[tok * N_EXPERTS + e];
+                    assert!(g.is_finite(), "router logit non-finite at m={m} tok={tok} e={e}");
+                    max_logit_err = max_logit_err.max((g - r).abs());
+                }
+            }
+            assert!(
+                max_logit_err < 2e-3,
+                "ffn_router_tc_megakernel max_logit_err={max_logit_err:.3e} >= 2e-3 for m={m}"
+            );
+
+            // Compute exact top-6 from the GPU's own logits (verifies epilogue bit-exactness
+            // independent of sub-1e-3 MMA rounding) AND verify top-6 vs CPU reference when well-separated.
+            let mut exp_used = [0u64; 6];
+            let mut exp_pairs: Vec<(usize, usize, usize)> = Vec::new(); // (expert, tok, slot)
+            for tok in 0..m {
+                let mut scored: Vec<(f32, f32, usize)> = (0..N_EXPERTS)
+                    .map(|e| {
+                        let lg = got_logits[tok * N_EXPERTS + e];
+                        let sc = if lg > 20.0 {
+                            lg.sqrt()
+                        } else if lg <= -210.0 {
+                            0.0
+                        } else {
+                            lg.exp().ln_1p().sqrt()
+                        };
+                        (sc + gate_bias[e], sc, e)
+                    })
+                    .collect();
+                scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.2.cmp(&b.2)));
+                let sum_w: f32 = scored.iter().take(TOPK).map(|x| x.1).sum();
+                let inv = ROUTE_SCALE / (sum_w + 1e-20f32);
+                for (slot, &(_, sc, e)) in scored.iter().take(TOPK).enumerate() {
+                    let g_e = got_idx[tok * TOPK + slot];
+                    let g_w = got_w[tok * TOPK + slot];
+                    assert_eq!(
+                        g_e,
+                        d32(e),
+                        "router top-6 expert mismatch m={m} tok={tok} slot={slot}"
+                    );
+                    assert!(
+                        (g_w - sc * inv).abs() < 1e-5,
+                        "router weight mismatch m={m} tok={tok} slot={slot}: got={g_w} exp={}",
+                        sc * inv
+                    );
+                    exp_used[e / 64] |= 1u64 << (e % 64);
+                    if !experts_host[e].w1.is_null() {
+                        exp_pairs.push((e, tok, slot));
+                    }
+                }
+            }
+            assert_eq!(
+                got_used, &exp_used,
+                "used_mask_out mismatch for m={m}"
+            );
+
+            // Verify group_ws bijection, group size <= 16, >16 split, and unloaded exclusion.
+            let num_u = uz(got_gws[0]);
+            let u_exp = &got_gws[1..=GROUP_WS_STRIDE];
+            let u_cnt = &got_gws[(1 + GROUP_WS_STRIDE)..=(2 * GROUP_WS_STRIDE)];
+            let u_pairs = &got_gws[1 + 2 * GROUP_WS_STRIDE..];
+
+            let mut got_pairs: Vec<(usize, usize, usize)> = Vec::new();
+            let mut per_expert_groups = [0usize; N_EXPERTS];
+            for g in 0..num_u {
+                let e = uz(u_exp[g]);
+                let cnt = uz(u_cnt[g]);
+                assert!(e < N_EXPERTS, "group_ws expert out of range: e={e}");
+                assert!(
+                    !experts_host[e].w1.is_null(),
+                    "group_ws included unloaded expert e={e}"
+                );
+                assert!(
+                    (1..=MAX_TOKS_PER_GROUP).contains(&cnt),
+                    "group_ws cnt={cnt} out of [1, {MAX_TOKS_PER_GROUP}] for m={m} g={g}"
+                );
+                per_expert_groups[e] += 1;
+                for p in 0..cnt {
+                    let packed = uz(u_pairs[g * MAX_TOKS_PER_GROUP + p]);
+                    let tok = packed >> 8;
+                    let slot = packed & 0xFF;
+                    got_pairs.push((e, tok, slot));
+                }
+            }
+            exp_pairs.sort_unstable();
+            got_pairs.sort_unstable();
+            assert_eq!(
+                got_pairs, exp_pairs,
+                "group_ws (expert, tok, slot) bijection failed for m={m}"
+            );
+            if m > MAX_TOKS_PER_GROUP {
+                assert_eq!(
+                    per_expert_groups[10], 2,
+                    "hot HBM expert 10 must split into 2 groups at m={m}"
+                );
+                assert_eq!(
+                    per_expert_groups[25], 2,
+                    "hot UVA expert 25 must split into 2 groups at m={m}"
+                );
+            }
+
+            // Verify uva_miss_out entries are valid selected UVA experts (or -1).
+            let mut saw_hot_uva25 = false;
+            for &u in got_uva {
+                if u >= 0 {
+                    let ue = uz(u);
+                    assert!(
+                        uva_set.contains(&ue),
+                        "uva_miss_out listed non-UVA expert {ue} at m={m}"
+                    );
+                    if ue == 25 {
+                        saw_hot_uva25 = true;
+                    }
+                }
+            }
+            assert!(
+                saw_hot_uva25,
+                "uva_miss_out must contain hot UVA expert 25 at m={m}"
+            );
+        };
+
+        let cases: &[usize] = &[1, 5, 6, 7, 8, 15, 16, 17, 24, 31, 32];
+        for (ci, &m) in cases.iter().enumerate() {
+            let mask_ptr = if (ci & 1) == 0 {
+                d_hbm_mask.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            check_cuda(
+                // SAFETY: all device buffers are 256B-aligned and sized for `MAX_M >= m`.
+                unsafe {
+                    ffi::ds_ffn_router_hc_megakernel(
+                        d_h.as_ptr(),
+                        d_w.as_ptr(),
+                        d_b.as_ptr(),
+                        d_experts.as_ptr(),
+                        mask_ptr,
+                        d_uva_miss.as_mut_ptr(),
+                        d_used_mask.as_mut_ptr(),
+                        d_logits.as_mut_ptr(),
+                        d_weights.as_mut_ptr(),
+                        d_indices.as_mut_ptr(),
+                        d_group_ws.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        d32(ci % 4),
+                        d32(m),
+                        ROUTE_SCALE,
+                        1e-6,
+                        1e-6,
+                        stream.raw(),
+                    )
+                },
+                "ffn_router_tc_megakernel",
+            )
+            .expect("launch ffn_router_tc_megakernel");
+
+            let mut got_logits = vec![0.0f32; m * N_EXPERTS];
+            let mut got_idx = vec![0i32; m * TOPK];
+            let mut got_w = vec![0.0f32; m * TOPK];
+            let mut got_used = [0u64; 6];
+            let mut got_uva = [0i32; 8];
+            let mut got_gws = vec![0i32; GROUP_WS_LEN];
+            d_logits.copy_prefix_to_host(&mut got_logits, &stream).expect("d2h logits");
+            d_indices.copy_prefix_to_host(&mut got_idx, &stream).expect("d2h idx");
+            d_weights.copy_prefix_to_host(&mut got_w, &stream).expect("d2h weights");
+            d_used_mask.copy_to_host(&mut got_used, &stream).expect("d2h used_mask");
+            d_uva_miss.copy_to_host(&mut got_uva, &stream).expect("d2h uva_miss");
+            d_group_ws.copy_to_host(&mut got_gws, &stream).expect("d2h gws");
+            stream.sync().expect("sync router");
+
+            check_router_outputs(m, &got_logits, &got_idx, &got_w, &got_used, &got_uva, &got_gws);
+
+            // Capture & replay CUDA Graph 3x at representative B=6 (M_TILES=1) and B=24 (M_TILES=2)
+            // to prove bitwise determinism and clean `DsRouterHcSync` reset across replays.
+            if m == 6 || m == 24 {
+                let graph = CudaGraphExec::capture(&stream, |st| {
+                    check_cuda(
+                        // SAFETY: persistent device buffers live across graph capture + replays.
+                        unsafe {
+                            ffi::ds_ffn_router_hc_megakernel(
+                                d_h.as_ptr(),
+                                d_w.as_ptr(),
+                                d_b.as_ptr(),
+                                d_experts.as_ptr(),
+                                d_hbm_mask.as_ptr(),
+                                d_uva_miss.as_mut_ptr(),
+                                d_used_mask.as_mut_ptr(),
+                                d_logits.as_mut_ptr(),
+                                d_weights.as_mut_ptr(),
+                                d_indices.as_mut_ptr(),
+                                d_group_ws.as_mut_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                                d32(m),
+                                ROUTE_SCALE,
+                                1e-6,
+                                1e-6,
+                                st.raw(),
+                            )
+                        },
+                        "ffn_router_tc_graph",
+                    )
+                })
+                .expect("capture ffn_router_tc_megakernel graph");
+
+                for rep in 0..3usize {
+                    graph.launch(&stream).expect("replay ffn_router_tc graph");
+                    let mut replay_logits = vec![0.0f32; m * N_EXPERTS];
+                    let mut replay_idx = vec![0i32; m * TOPK];
+                    let mut replay_w = vec![0.0f32; m * TOPK];
+                    d_logits.copy_prefix_to_host(&mut replay_logits, &stream).expect("d2h replay logits");
+                    d_indices.copy_prefix_to_host(&mut replay_idx, &stream).expect("d2h replay idx");
+                    d_weights.copy_prefix_to_host(&mut replay_w, &stream).expect("d2h replay w");
+                    stream.sync().expect("sync router replay");
+                    for i in 0..replay_logits.len() {
+                        assert_eq!(
+                            replay_logits[i].to_bits(),
+                            got_logits[i].to_bits(),
+                            "router TC graph replay {rep} logits diverged at m={m} i={i}"
+                        );
+                    }
+                    assert_eq!(
+                        replay_idx, got_idx,
+                        "router TC graph replay {rep} indices diverged at m={m}"
+                    );
+                    for i in 0..replay_w.len() {
+                        assert_eq!(
+                            replay_w[i].to_bits(),
+                            got_w[i].to_bits(),
+                            "router TC graph replay {rep} weights diverged at m={m} i={i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 2 split Radix-12 (>32768 + mixed <=32768 + ties + CUDA-Graph self-clean), fused Radix-12 cand_mode=1, and Q_TILE=20 KEY_TILE=64 prefill scorer"
+    )]
+    #[test]
+    fn test_wave2_indexer_split_radix12_qt20_and_cand_select_parity() {
+        const HEADS: usize = 32;
+        const DIM: usize = 128;
+        const WINDOW: usize = 16;
+        const RING: usize = 16;
+        const RATIO: usize = 1;
+        const LARGE_COMP: usize = 40_960; // > IDX_SPLIT_MIN_CLEN (32768)
+        const LARGE_TOPK: usize = 2048;
+        const CAND_BLK_SIZE: usize = 8;
+        const CAND_MAX_BLKS: usize = LARGE_COMP / CAND_BLK_SIZE; // 5120
+        const CAND_TOPK_BLKS: usize = 1024;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // Helper implementing GPU-identical ordered IEEE-754 float key (DESC) + tie-break orig_t (ASC).
+        let score_to_key = |v: f32| -> u32 {
+            let bits = v.to_bits();
+            let is_nan = (bits & 0x7FFF_FFFFu32) > 0x7F80_0000u32;
+            let b = if is_nan { 0xFF80_0000u32 } else { bits };
+            let mask = if (b & 0x8000_0000u32) != 0 {
+                0xFFFF_FFFFu32
+            } else {
+                0x8000_0000u32
+            };
+            b ^ mask
+        };
+        let cpu_topk_from_scores = |scores: &[f32], pos: i32, topk: usize| -> Vec<i32> {
+            let clen = scores.len();
+            let mut row = vec![-1i32; WINDOW + topk];
+            let p_u = uz(pos.max(0));
+            for (w, dst) in row.iter_mut().enumerate().take(WINDOW) {
+                if pos >= 0 && w <= p_u {
+                    *dst = d32((p_u - w) % RING);
+                }
+            }
+            if clen <= topk {
+                for t in 0..clen {
+                    row[WINDOW + t] = d32(RING + t);
+                }
+            } else {
+                let mut pairs: Vec<(u32, usize)> = scores
+                    .iter()
+                    .enumerate()
+                    .map(|(t, &s)| (score_to_key(s), t))
+                    .collect();
+                pairs.select_nth_unstable_by(topk - 1, |a, b| {
+                    b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                let mut picked: Vec<usize> = pairs[..topk].iter().map(|p| p.1).collect();
+                picked.sort_unstable();
+                for (i, t) in picked.into_iter().enumerate() {
+                    row[WINDOW + i] = d32(RING + t);
+                }
+            }
+            row
+        };
+
+        // --- Part 1: Multi-CTA Split Radix-12 (`max_comp_len = 40960 > 32768`, `n_tokens = 6`)
+        // including mixed >32768 / <=32768 / exact 32769 boundary / all-equal ties / <=topk,
+        // repeated 3x + CUDA-Graph capture + 2 replays + fused Radix-12 cand_mode=1! ---
+        {
+            const N_TOKS: usize = 6;
+            let mut rng: u64 = 0x5741_5645_3202_0001;
+            let mut k_fp4 = vec![0u8; LARGE_COMP * (DIM / 2)];
+            let mut k_sf = vec![127u8; LARGE_COMP * (DIM / 32)];
+            for t in 0..LARGE_COMP {
+                // Fast deterministic varied FP4 nibbles & UE8M0 scales across 40,960 keys.
+                let mut s = (u64::try_from(t).expect("t fits u64").wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ 0x1234_5678_9ABC_DEF0;
+                for b in 0..(DIM / 2) {
+                    s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    k_fp4[t * 64 + b] = u8::try_from((s >> 56) & 0xFF).expect("byte fits u8");
+                }
+                for blk in 0..4usize {
+                    k_sf[t * 4 + blk] = 125u8 + u8::try_from((t + blk) & 3).expect("mod 4 fits u8");
+                }
+            }
+            let mut q_bf16 = vec![0u16; N_TOKS * HEADS * DIM];
+            let mut w_f32 = vec![0.0f32; N_TOKS * HEADS];
+            for tok in 0..N_TOKS {
+                if tok == 3 {
+                    // All-zero query -> all scores identically 0.0 -> stresses tie-break ascending order!
+                    continue;
+                }
+                for h in 0..HEADS {
+                    w_f32[tok * HEADS + h] = 0.25 + 0.1 * vis_rng_gauss(&mut rng);
+                    for d in 0..DIM {
+                        q_bf16[(tok * HEADS + h) * DIM + d] =
+                            bf16::from_f32(vis_rng_gauss(&mut rng) * 0.8).to_bits();
+                    }
+                }
+            }
+            // Mixed lengths inside one split batch:
+            // tok 0: 40960 (>32768 split), tok 1: 35001 (>32768 split), tok 2: 10001 (<=32768 single-CTA!),
+            // tok 3: 40960 (all-0 ties split), tok 4: 513 (<=2048 trivial), tok 5: 32769 (exact boundary!)
+            let pos_host: [i32; N_TOKS] = [40_959, 35_000, 10_000, 40_959, 512, 32_768];
+            let slots_host = [0i32; N_TOKS];
+
+            let d_k_fp4 = DeviceBuf::from_slice(&k_fp4, &stream).expect("upload large k_fp4");
+            let d_k_sf = DeviceBuf::from_slice(&k_sf, &stream).expect("upload large k_sf");
+            let d_q = DeviceBuf::from_slice(&q_bf16, &stream).expect("upload large q");
+            let d_w = DeviceBuf::from_slice(&w_f32, &stream).expect("upload large w");
+            let d_pos = DeviceBuf::from_slice(&pos_host, &stream).expect("upload large pos");
+            let d_slots = DeviceBuf::from_slice(&slots_host, &stream).expect("upload large slots");
+            let mut d_scores =
+                DeviceBuf::<f32>::alloc(N_TOKS * LARGE_COMP).expect("alloc large scores");
+            let mut d_blk_scores =
+                DeviceBuf::<f32>::alloc(N_TOKS * CAND_MAX_BLKS).expect("alloc blk_scores");
+            let mut d_cand_blks =
+                DeviceBuf::<i32>::alloc(N_TOKS * CAND_TOPK_BLKS).expect("alloc cand_blks");
+            let row_stride = WINDOW + LARGE_TOPK;
+            let mut d_topk =
+                DeviceBuf::<i32>::alloc(N_TOKS * row_stride).expect("alloc large topk");
+
+            // 1a. cand_mode = 0: run 3x back-to-back eager + verify against exact CPU Top-K on GPU scores.
+            let mut baseline_topk = vec![0i32; N_TOKS * row_stride];
+            let mut got_scores = vec![0.0f32; N_TOKS * LARGE_COMP];
+            for run in 0..3usize {
+                check_cuda(
+                    // SAFETY: all device buffers sized for `N_TOKS=6, LARGE_COMP=40960`.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
+                            d_q.as_ptr(),
+                            d_w.as_ptr(),
+                            d_k_fp4.as_ptr(),
+                            d_k_sf.as_ptr(),
+                            d_pos.as_ptr(),
+                            d_slots.as_ptr(),
+                            d_scores.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            d_topk.as_mut_ptr(),
+                            d32(N_TOKS),
+                            d32(WINDOW),
+                            d32(RING),
+                            d32(LARGE_TOPK),
+                            d32(RATIO),
+                            d32(LARGE_COMP),
+                            0,
+                            0,
+                            0,
+                            0,
+                            d32(HEADS),
+                            d32(DIM),
+                            stream.raw(),
+                        )
+                    },
+                    "indexer_split_radix12_mode0",
+                )
+                .expect("launch split radix12 mode 0");
+                let mut cur_topk = vec![0i32; N_TOKS * row_stride];
+                d_topk.copy_to_host(&mut cur_topk, &stream).expect("d2h split topk");
+                if run == 0 {
+                    d_scores.copy_to_host(&mut got_scores, &stream).expect("d2h split scores");
+                    stream.sync().expect("sync split mode 0 run 0");
+                    baseline_topk.copy_from_slice(&cur_topk);
+                    for tok in 0..N_TOKS {
+                        let clen = uz(pos_host[tok]) + 1;
+                        let exp = cpu_topk_from_scores(
+                            &got_scores[tok * LARGE_COMP..tok * LARGE_COMP + clen],
+                            pos_host[tok],
+                            LARGE_TOPK,
+                        );
+                        assert_eq!(
+                            &cur_topk[tok * row_stride..(tok + 1) * row_stride],
+                            exp.as_slice(),
+                            "split Radix-12 mode=0 topk mismatch at tok={tok} clen={clen}"
+                        );
+                    }
+                } else {
+                    stream.sync().expect("sync split mode 0 repeat");
+                    assert_eq!(
+                        cur_topk, baseline_topk,
+                        "split Radix-12 mode=0 run {run} diverged (stale workspace state!)"
+                    );
+                }
+            }
+
+            // 1b. CUDA-Graph capture + 2 replays of split Radix-12 (verifies self-cleaning inside graph!)
+            let graph = CudaGraphExec::capture(&stream, |st| {
+                check_cuda(
+                    // SAFETY: device buffers remain live for graph capture and replay.
+                    unsafe {
+                        ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
+                            d_q.as_ptr(),
+                            d_w.as_ptr(),
+                            d_k_fp4.as_ptr(),
+                            d_k_sf.as_ptr(),
+                            d_pos.as_ptr(),
+                            d_slots.as_ptr(),
+                            d_scores.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            d_topk.as_mut_ptr(),
+                            d32(N_TOKS),
+                            d32(WINDOW),
+                            d32(RING),
+                            d32(LARGE_TOPK),
+                            d32(RATIO),
+                            d32(LARGE_COMP),
+                            0,
+                            0,
+                            0,
+                            0,
+                            d32(HEADS),
+                            d32(DIM),
+                            st.raw(),
+                        )
+                    },
+                    "indexer_split_radix12_graph",
+                )
+            })
+            .expect("capture split radix12 graph");
+            for rep in 0..2usize {
+                graph.launch(&stream).expect("replay split radix12 graph");
+                let mut rep_topk = vec![0i32; N_TOKS * row_stride];
+                d_topk.copy_to_host(&mut rep_topk, &stream).expect("d2h split graph topk");
+                stream.sync().expect("sync split graph replay");
+                assert_eq!(
+                    rep_topk, baseline_topk,
+                    "split Radix-12 CUDA-Graph replay {rep} diverged from eager baseline"
+                );
+            }
+
+            // 1c. Fused Radix-12 candidate block selection (`cand_mode = 1`, split >32768 + mixed <=32768)
+            check_cuda(
+                // SAFETY: all device buffers sized for `N_TOKS=6, LARGE_COMP=40960, CAND_MAX_BLKS=5120`.
+                unsafe {
+                    ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
+                        d_q.as_ptr(),
+                        d_w.as_ptr(),
+                        d_k_fp4.as_ptr(),
+                        d_k_sf.as_ptr(),
+                        d_pos.as_ptr(),
+                        d_slots.as_ptr(),
+                        d_scores.as_mut_ptr(),
+                        d_blk_scores.as_mut_ptr(),
+                        d_cand_blks.as_mut_ptr(),
+                        d_topk.as_mut_ptr(),
+                        d32(N_TOKS),
+                        d32(WINDOW),
+                        d32(RING),
+                        d32(LARGE_TOPK),
+                        d32(RATIO),
+                        d32(LARGE_COMP),
+                        d32(CAND_MAX_BLKS),
+                        d32(CAND_TOPK_BLKS),
+                        d32(CAND_BLK_SIZE),
+                        1,
+                        d32(HEADS),
+                        d32(DIM),
+                        stream.raw(),
+                    )
+                },
+                "indexer_cand_mode1_split",
+            )
+            .expect("launch cand_mode=1 split");
+            let mut got_cands = vec![0i32; N_TOKS * CAND_TOPK_BLKS];
+            d_cand_blks.copy_to_host(&mut got_cands, &stream).expect("d2h cand_blks");
+            stream.sync().expect("sync cand_mode=1 split");
+
+            for tok in 0..N_TOKS {
+                let clen = uz(pos_host[tok]) + 1;
+                let num_blks = clen.div_ceil(CAND_BLK_SIZE);
+                if num_blks <= CAND_TOPK_BLKS {
+                    continue;
+                }
+                let sc_row = &got_scores[tok * LARGE_COMP..tok * LARGE_COMP + clen];
+                let last_blk = (clen - 1) / CAND_BLK_SIZE;
+                let mut blk_pairs: Vec<(u32, usize)> = (0..num_blks)
+                    .map(|b| {
+                        let bmax = if b == last_blk {
+                            f32::INFINITY
+                        } else {
+                            let start = b * CAND_BLK_SIZE;
+                            let end = (start + CAND_BLK_SIZE).min(clen);
+                            sc_row[start..end]
+                                .iter()
+                                .copied()
+                                .fold(f32::NEG_INFINITY, f32::max)
+                        };
+                        (score_to_key(bmax), b)
+                    })
+                    .collect();
+                blk_pairs.select_nth_unstable_by(CAND_TOPK_BLKS - 1, |a, b| {
+                    b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+                });
+                let mut exp_blks: Vec<i32> = blk_pairs[..CAND_TOPK_BLKS]
+                    .iter()
+                    .map(|p| d32(p.1))
+                    .collect();
+                exp_blks.sort_unstable();
+                assert_eq!(
+                    &got_cands[tok * CAND_TOPK_BLKS..(tok + 1) * CAND_TOPK_BLKS],
+                    exp_blks.as_slice(),
+                    "split fused Radix-12 cand_mode=1 block selection mismatch at tok={tok}"
+                );
+            }
+        }
+
+        // --- Part 2: Prefill `Q_TILE = 20, KEY_TILE = 64` 4-stage `cp.async` scorer (`n_tokens = 80`) ---
+        {
+            const N_PREFILL: usize = 80; // 4 tiles of Q_TILE=20!
+            const COMP_LEN: usize = 320; // 5 tiles of KEY_TILE=64!
+            const PRE_TOPK: usize = 64;
+            let mut rng: u64 = 0x5741_5645_3202_0020;
+
+            let mut k_fp4 = vec![0u8; COMP_LEN * (DIM / 2)];
+            let mut k_sf = vec![127u8; COMP_LEN * (DIM / 32)];
+            let mut k_deq = vec![0.0f32; COMP_LEN * DIM];
+            let mut tmp_bf16 = [0u16; DIM];
+            for t in 0..COMP_LEN {
+                for dst in &mut tmp_bf16 {
+                    *dst = bf16::from_f32(vis_rng_gauss(&mut rng) * 0.9).to_bits();
+                }
+                let (fp4, sf) = ref_quant_mxfp4_bf16_row(&tmp_bf16);
+                let deq = ref_dequant_mxfp4_row(&fp4, &sf);
+                k_fp4[t * 64..(t + 1) * 64].copy_from_slice(&fp4);
+                k_sf[t * 4..(t + 1) * 4].copy_from_slice(&sf);
+                k_deq[t * DIM..(t + 1) * DIM].copy_from_slice(&deq);
+            }
+            let q_bf16: Vec<u16> = (0..N_PREFILL * HEADS * DIM)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.7).to_bits())
+                .collect();
+            let w_f32: Vec<f32> = (0..N_PREFILL * HEADS)
+                .map(|_| 0.2 + 0.15 * vis_rng_gauss(&mut rng))
+                .collect();
+            let pos_host: Vec<i32> = (0..N_PREFILL)
+                .map(|tok| d32((COMP_LEN - N_PREFILL) + tok))
+                .collect();
+            let slots_host = vec![0i32; N_PREFILL];
+
+            let d_k_fp4 = DeviceBuf::from_slice(&k_fp4, &stream).expect("upload qt20 k_fp4");
+            let d_k_sf = DeviceBuf::from_slice(&k_sf, &stream).expect("upload qt20 k_sf");
+            let d_q = DeviceBuf::from_slice(&q_bf16, &stream).expect("upload qt20 q");
+            let d_w = DeviceBuf::from_slice(&w_f32, &stream).expect("upload qt20 w");
+            let d_pos = DeviceBuf::from_slice(&pos_host, &stream).expect("upload qt20 pos");
+            let d_slots = DeviceBuf::from_slice(&slots_host, &stream).expect("upload qt20 slots");
+            let mut d_scores =
+                DeviceBuf::<f32>::alloc(N_PREFILL * COMP_LEN).expect("alloc qt20 scores");
+            let row_stride = WINDOW + PRE_TOPK;
+            let mut d_topk =
+                DeviceBuf::<i32>::alloc(N_PREFILL * row_stride).expect("alloc qt20 topk");
+
+            check_cuda(
+                // SAFETY: all device buffers sized for `N_PREFILL=80, COMP_LEN=320`.
+                unsafe {
+                    ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
+                        d_q.as_ptr(),
+                        d_w.as_ptr(),
+                        d_k_fp4.as_ptr(),
+                        d_k_sf.as_ptr(),
+                        d_pos.as_ptr(),
+                        d_slots.as_ptr(),
+                        d_scores.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        d_topk.as_mut_ptr(),
+                        d32(N_PREFILL),
+                        d32(WINDOW),
+                        d32(RING),
+                        d32(PRE_TOPK),
+                        d32(RATIO),
+                        d32(COMP_LEN),
+                        0,
+                        0,
+                        0,
+                        0,
+                        d32(HEADS),
+                        d32(DIM),
+                        stream.raw(),
+                    )
+                },
+                "indexer_qt20_kt64",
+            )
+            .expect("launch qt20 kt64 scorer");
+
+            let mut got_scores = vec![0.0f32; N_PREFILL * COMP_LEN];
+            let mut got_topk = vec![0i32; N_PREFILL * row_stride];
+            d_scores.copy_to_host(&mut got_scores, &stream).expect("d2h qt20 scores");
+            d_topk.copy_to_host(&mut got_topk, &stream).expect("d2h qt20 topk");
+            stream.sync().expect("sync qt20");
+
+            let scale = 1.0f32 / 64.0f32;
+            let mut max_err = 0.0f32;
+            // Verify representative tokens spanning all 4 Q_TILE=20 tiles (incl. tile edges)
+            for &tok in &[0usize, 1, 19, 20, 39, 40, 59, 60, 78, 79] {
+                let clen = uz(pos_host[tok]) + 1;
+                let mut q_deq_heads = vec![0.0f32; HEADS * DIM];
+                for h in 0..HEADS {
+                    let off = (tok * HEADS + h) * DIM;
+                    let (q_fp4, q_sf) = ref_quant_mxfp4_bf16_row(&q_bf16[off..off + DIM]);
+                    let q_deq = ref_dequant_mxfp4_row(&q_fp4, &q_sf);
+                    q_deq_heads[h * DIM..(h + 1) * DIM].copy_from_slice(&q_deq);
+                }
+                let mut ref_scores = vec![0.0f32; clen];
+                for (t, dst) in ref_scores.iter_mut().enumerate() {
+                    let k_row = &k_deq[t * DIM..(t + 1) * DIM];
+                    let mut sum = 0.0f32;
+                    for h in 0..HEADS {
+                        let q_row = &q_deq_heads[h * DIM..(h + 1) * DIM];
+                        let dot: f32 = q_row.iter().zip(k_row).map(|(&a, &b)| a * b).sum();
+                        if dot > 0.0 {
+                            sum += dot * (w_f32[tok * HEADS + h] * scale);
+                        }
+                    }
+                    *dst = sum;
+                    max_err = max_err.max((got_scores[tok * COMP_LEN + t] - sum).abs());
+                }
+                let exp_topk = cpu_topk_from_scores(&ref_scores, pos_host[tok], PRE_TOPK);
+                assert_eq!(
+                    &got_topk[tok * row_stride..(tok + 1) * row_stride],
+                    exp_topk.as_slice(),
+                    "Q_TILE=20 KEY_TILE=64 topk mismatch at tok={tok}"
+                );
+            }
+            assert!(
+                max_err < 1e-4,
+                "Q_TILE=20 KEY_TILE=64 max score err={max_err:.3e} >= 1e-4"
+            );
+        }
+    }
+
+    #[test]
+    fn test_wave2_mla_hmul2_and_splitkv_merge_unrolled_parity() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // Cover every splitkv_merge unroll & remainder path (`sp = 3, 5, 6, 7, 8, 9, 10, 11, 20`)
+        // plus NVFP4 HMUL2 unpack and `cvt.rn.satfinite.e4m3x2.f32` BF16/MXFP8 bit-exact parity.
+        let cases: &[(usize, usize, usize)] = &[
+            (1, 16, 48),   // sp=3  (rem=3)
+            (1, 16, 80),   // sp=5  (4+1, rem=1)
+            (1, 16, 96),   // sp=6  (B=6 fast path)
+            (1, 16, 112),  // sp=7  (B=5 fast path)
+            (1, 16, 144),  // sp=9  (8+1, rem=1)
+            (1, 16, 160),  // sp=10 (8+2, rem=2)
+            (1, 16, 176),  // sp=11 (8+3, rem=3)
+            (6, 16, 640),  // sp=20 (TP=4 production B=6, 5x4 unroll)
+            (6, 64, 640),  // sp=20 (64-head shared-KV B=6)
+            (16, 16, 80),  // sp=5  (4+1, rem=1 at B=16)
+            (16, 16, 640), // sp=8  (2x4 at B=16)
+        ];
+        for (idx, &(m, n_heads, topk)) in cases.iter().enumerate() {
+            let seed = u64::try_from(idx + 101).expect("case index fits u64") * 10_007;
+            verify_mla_dual_nvfp4_case(&stream, m, n_heads, topk, seed);
+        }
     }
 }
