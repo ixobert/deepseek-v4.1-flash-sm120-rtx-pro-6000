@@ -1617,6 +1617,11 @@ pub mod ffi {
             scale: f32,
             stream: DsStream,
         ) -> i32;
+        /// Queries `cudaFuncGetAttributes` on the SM120 Tensor Core bidirectional `ViT` SDPA kernel, returning its per-thread local spill bytes and register count.
+        pub fn ds_vision_sdpa_tc_local_bytes(
+            out_local_bytes: *mut usize,
+            out_num_regs: *mut i32,
+        ) -> i32;
         /// `ViT`: clamped `SwiGLU` over the `[n, 2*inter]` FFN expansion.
         pub fn ds_vision_swiglu_bf16(
             inp: *const u16,
@@ -10318,5 +10323,1027 @@ mod tests {
                 rep_us / best_us,
             );
         }
+    }
+
+    const IDX_MIX_HEADS: usize = 32;
+    const IDX_MIX_DIM: usize = 128;
+    const IDX_MIX_SLOTS: usize = 4;
+    const IDX_MIX_MAX_COMP: usize = 4_096;
+    const IDX_MIX_WINDOW: usize = 16;
+    const IDX_MIX_RING: usize = 32;
+    const IDX_MIX_TOPK: usize = 32;
+    const IDX_MIX_RATIO: usize = 2;
+    const IDX_MIX_CAND_BLK: usize = 8;
+    const IDX_MIX_CAND_TOPK: usize = 64;
+    const IDX_MIX_MAX_CAND_BLKS: usize = IDX_MIX_MAX_COMP / IDX_MIX_CAND_BLK;
+
+    fn idx_mix_score_to_key(val: f32) -> u32 {
+        if val.is_nan() {
+            return 0;
+        }
+        let mut bits = val.to_bits();
+        if bits == 0x8000_0000 {
+            bits = 0;
+        }
+        if (bits & 0x8000_0000) == 0 {
+            bits ^ 0x8000_0000
+        } else {
+            !bits
+        }
+    }
+
+    fn idx_mix_key_bf16(slot: usize, key_pos: usize, dim: usize) -> u16 {
+        let mix = (slot.wrapping_mul(1_319)
+            ^ key_pos.wrapping_mul(2_654_435_761)
+            ^ dim.wrapping_mul(40_503))
+            % 17;
+        let base = (sh(mix) - 8.0) * 0.25;
+        let bump = if dim < 4 {
+            let bucket = (key_pos * (17 + dim * 11 + slot * 7) + slot * 53 + dim * 29) % 32;
+            sh(bucket) * 0.25
+        } else {
+            0.0
+        };
+        bf16::from_f32(base + bump).to_bits()
+    }
+
+    fn idx_mix_query_bf16(seed: usize, tok: usize, head: usize, dim: usize) -> u16 {
+        let mix = (seed.wrapping_mul(997)
+            ^ tok.wrapping_mul(313)
+            ^ head.wrapping_mul(131)
+            ^ dim.wrapping_mul(37))
+            % 7;
+        bf16::from_f32((sh(mix) - 3.0) * 0.5).to_bits()
+    }
+
+    fn idx_mix_weight_f32(seed: usize, tok: usize, head: usize) -> f32 {
+        sh(1 + ((seed * 19 + tok * 7 + head * 5) % 4))
+    }
+
+    fn idx_mix_comp_len(pos: i32) -> usize {
+        if pos < 0 {
+            0
+        } else {
+            ((uz(pos) + 1) / IDX_MIX_RATIO).min(IDX_MIX_MAX_COMP)
+        }
+    }
+
+    fn idx_mix_cpu_scores(
+        tok_queries: &[u16],
+        tok_weights: &[f32],
+        k_cache: &[u16],
+        slot: usize,
+        clen: usize,
+    ) -> Vec<f32> {
+        let mut query_f32 = [0.0f32; IDX_MIX_HEADS * IDX_MIX_DIM];
+        for (dst, &bits) in query_f32.iter_mut().zip(tok_queries) {
+            *dst = bf16::from_bits(bits).to_f32();
+        }
+        let scale = 1.0f32 / 64.0f32;
+        let slot_base = slot * IDX_MIX_MAX_COMP * IDX_MIX_DIM;
+        let mut scores = vec![0.0f32; clen];
+        for (key_idx, out_score) in scores.iter_mut().enumerate() {
+            let k_base = slot_base + key_idx * IDX_MIX_DIM;
+            let mut key_f32 = [0.0f32; IDX_MIX_DIM];
+            for (dst, &bits) in key_f32
+                .iter_mut()
+                .zip(&k_cache[k_base..k_base + IDX_MIX_DIM])
+            {
+                *dst = bf16::from_bits(bits).to_f32();
+            }
+            let mut total = 0.0f32;
+            for (q_head_row, &head_weight) in
+                query_f32
+                    .as_chunks::<IDX_MIX_DIM>()
+                    .0
+                    .iter()
+                    .zip(tok_weights)
+            {
+                let mut dot = 0.0f32;
+                for (&query_val, &key_val) in q_head_row.iter().zip(&key_f32) {
+                    dot += query_val * key_val;
+                }
+                if dot > 0.0 {
+                    total += dot * (head_weight * scale);
+                }
+            }
+            *out_score = total;
+        }
+        scores
+    }
+
+    fn idx_mix_cpu_select_cands(scores: &[f32]) -> Vec<i32> {
+        let clen = scores.len();
+        let num_blocks = clen.div_ceil(IDX_MIX_CAND_BLK).min(IDX_MIX_MAX_CAND_BLKS);
+        let last_blk = (clen - 1) / IDX_MIX_CAND_BLK;
+        let mut pairs: Vec<(u32, usize)> = (0..num_blocks)
+            .map(|blk| {
+                let blk_score = if blk == last_blk {
+                    f32::INFINITY
+                } else {
+                    let start = blk * IDX_MIX_CAND_BLK;
+                    let end = (start + IDX_MIX_CAND_BLK).min(clen);
+                    scores[start..end]
+                        .iter()
+                        .copied()
+                        .fold(f32::NEG_INFINITY, f32::max)
+                };
+                (idx_mix_score_to_key(blk_score), blk)
+            })
+            .collect();
+        pairs.sort_by(|lhs, rhs| rhs.0.cmp(&lhs.0).then_with(|| lhs.1.cmp(&rhs.1)));
+        let mut selected: Vec<i32> = pairs[..IDX_MIX_CAND_TOPK]
+            .iter()
+            .map(|&(_, blk)| d32(blk))
+            .collect();
+        selected.sort_unstable();
+        selected
+    }
+
+    fn idx_mix_cpu_topk_row(
+        pos: i32,
+        scores: &[f32],
+        cand_blocks: Option<&[i32]>,
+    ) -> Vec<i32> {
+        let clen = scores.len();
+        let mut row = vec![-1i32; IDX_MIX_WINDOW + IDX_MIX_TOPK];
+        for (win_idx, cell) in row.iter_mut().take(IDX_MIX_WINDOW).enumerate() {
+            let win_i32 = d32(win_idx);
+            if win_i32 <= pos {
+                *cell = (pos - win_i32) % d32(IDX_MIX_RING);
+            }
+        }
+        if clen <= IDX_MIX_TOPK {
+            for (comp_idx, cell) in row[IDX_MIX_WINDOW..IDX_MIX_WINDOW + clen]
+                .iter_mut()
+                .enumerate()
+            {
+                *cell = d32(IDX_MIX_RING + comp_idx);
+            }
+            return row;
+        }
+        let mut ranked: Vec<(u32, usize, usize)> = match cand_blocks {
+            Some(cands) if clen > IDX_MIX_CAND_TOPK * IDX_MIX_CAND_BLK => {
+                let mut entries = Vec::with_capacity(IDX_MIX_CAND_TOPK * IDX_MIX_CAND_BLK);
+                for (blk_ord, &blk) in cands.iter().enumerate() {
+                    for sub in 0..IDX_MIX_CAND_BLK {
+                        let scan_idx = blk_ord * IDX_MIX_CAND_BLK + sub;
+                        let (score, orig_t) = if blk >= 0 {
+                            let cand_t = uz(blk) * IDX_MIX_CAND_BLK + sub;
+                            if cand_t < clen {
+                                (scores[cand_t], cand_t)
+                            } else {
+                                (f32::NEG_INFINITY, clen)
+                            }
+                        } else {
+                            (f32::NEG_INFINITY, clen)
+                        };
+                        entries.push((idx_mix_score_to_key(score), scan_idx, orig_t));
+                    }
+                }
+                entries
+            }
+            _ => (0..clen)
+                .map(|orig_t| (idx_mix_score_to_key(scores[orig_t]), orig_t, orig_t))
+                .collect(),
+        };
+        ranked.sort_by(|lhs, rhs| rhs.0.cmp(&lhs.0).then_with(|| lhs.1.cmp(&rhs.1)));
+        let mut chosen: Vec<i32> = ranked[..IDX_MIX_TOPK]
+            .iter()
+            .map(|&(_, _, orig_t)| {
+                if orig_t < clen {
+                    d32(IDX_MIX_RING + orig_t)
+                } else {
+                    i32::MAX
+                }
+            })
+            .collect();
+        chosen.sort_unstable();
+        for (slot_idx, val) in chosen.into_iter().enumerate() {
+            row[IDX_MIX_WINDOW + slot_idx] = if val == i32::MAX { -1 } else { val };
+        }
+        row
+    }
+
+    fn idx_mix_build_batch_cases() -> Vec<(&'static str, Vec<(i32, i32)>)> {
+        vec![
+            ("n1_single", vec![(0, 8_000)]),
+            ("n2_two_singletons", vec![(0, 2_048), (1, 8_000)]),
+            (
+                "n6_two_groups_plus_singleton",
+                vec![(0, 2_048), (0, 2_050), (0, 2_052), (1, 8_000), (1, 8_002), (2, 600)],
+            ),
+            (
+                "n12_nb2_dspark5_verify",
+                vec![
+                    (0, 2_048), (0, 2_050), (0, 2_052), (0, 2_054), (0, 2_056), (0, 2_058),
+                    (1, 8_000), (1, 8_002), (1, 8_004), (1, 8_006), (1, 8_008), (1, 8_010),
+                ],
+            ),
+            (
+                "n16_full_tile_groups_singleton_inactive",
+                vec![
+                    (0, 8_000), (0, 8_002), (0, 8_004), (0, 8_006), (0, 8_008), (0, 8_010),
+                    (1, 2_048), (1, 2_050), (1, 2_052), (1, 2_054), (1, 2_056),
+                    (2, 600), (2, 602),
+                    (3, 3_500),
+                    (0, 40), (3, 10),
+                ],
+            ),
+            (
+                "n18_three_seqs_two_qtiles",
+                vec![
+                    (0, 8_000), (0, 8_002), (0, 8_004), (0, 8_006), (0, 8_008), (0, 8_010),
+                    (1, 2_048), (1, 2_050), (1, 2_052), (1, 2_054), (1, 2_056), (1, 2_058),
+                    (2, 600), (2, 602), (2, 604), (2, 606), (2, 608), (2, 610),
+                ],
+            ),
+            (
+                "n30_interleaved_mixed_lengths",
+                vec![
+                    // CTA 0 (16 tokens): interleaved 3 groups + 1 singleton + 1 inactive
+                    (0, 8_000), (1, 2_048), (0, 8_002), (2, 600),
+                    (1, 2_050), (3, 7_000), (0, 8_004), (2, 602),
+                    (1, 2_052), (0, 8_006), (1, 2_054), (2, 604),
+                    (0, 40), (1, 2_056), (0, 8_008), (1, 2_058),
+                    // CTA 1 (14 tokens): interleaved incl. slot 0 with mixed lengths 8010 & 2049
+                    (3, 7_002), (3, 7_004), (2, 606), (0, 8_010),
+                    (3, 7_006), (1, 2_060), (3, 7_008), (2, 608),
+                    (3, 7_010), (1, 2_062), (3, 7_012), (2, 20),
+                    (0, 2_049), (2, 610),
+                ],
+            ),
+        ]
+    }
+
+    struct IdxMixGpuCtx<'a> {
+        stream: &'a CudaStream,
+        dev_k_cache: &'a DeviceBuf<u16>,
+        host_k_cache: &'a [u16],
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs cand_mode 0, 1, and 2 (full-stride and compact-stride) in lockstep against exact CPU references"
+    )]
+    fn verify_indexer_mixed_case(ctx: &IdxMixGpuCtx<'_>, label: &str, pairs: &[(i32, i32)]) {
+        let n_tokens = pairs.len();
+        let host_slots: Vec<i32> = pairs.iter().map(|&(slot, _)| slot).collect();
+        let host_pos: Vec<i32> = pairs.iter().map(|&(_, pos)| pos).collect();
+
+        let make_qw = |seed: usize| -> (Vec<u16>, Vec<f32>) {
+            let mut query_arr = vec![0u16; n_tokens * IDX_MIX_HEADS * IDX_MIX_DIM];
+            let mut weight_arr = vec![0.0f32; n_tokens * IDX_MIX_HEADS];
+            for tok in 0..n_tokens {
+                for head in 0..IDX_MIX_HEADS {
+                    weight_arr[tok * IDX_MIX_HEADS + head] = idx_mix_weight_f32(seed, tok, head);
+                    let row_base = (tok * IDX_MIX_HEADS + head) * IDX_MIX_DIM;
+                    for dim in 0..IDX_MIX_DIM {
+                        query_arr[row_base + dim] = idx_mix_query_bf16(seed, tok, head, dim);
+                    }
+                }
+            }
+            (query_arr, weight_arr)
+        };
+
+        let (src_queries, src_weights) = make_qw(1);
+        let (cons_queries, cons_weights) = make_qw(2);
+
+        let dev_src_queries = DeviceBuf::from_slice(&src_queries, ctx.stream).expect("upload src_q");
+        let dev_src_weights = DeviceBuf::from_slice(&src_weights, ctx.stream).expect("upload src_w");
+        let dev_cons_queries =
+            DeviceBuf::from_slice(&cons_queries, ctx.stream).expect("upload cons_q");
+        let dev_cons_weights =
+            DeviceBuf::from_slice(&cons_weights, ctx.stream).expect("upload cons_w");
+        let dev_pos = DeviceBuf::from_slice(&host_pos, ctx.stream).expect("upload pos");
+        let dev_slots = DeviceBuf::from_slice(&host_slots, ctx.stream).expect("upload slots");
+
+        let nan_scores_full = vec![f32::NAN; n_tokens * IDX_MIX_MAX_COMP];
+        let mut dev_scores_full =
+            DeviceBuf::from_slice(&nan_scores_full, ctx.stream).expect("alloc scores_full");
+        let compact_stride = IDX_MIX_CAND_TOPK * IDX_MIX_CAND_BLK;
+        let nan_scores_compact = vec![f32::NAN; n_tokens * compact_stride];
+        let mut dev_scores_compact =
+            DeviceBuf::from_slice(&nan_scores_compact, ctx.stream).expect("alloc scores_compact");
+        let mut dev_blk_scores =
+            DeviceBuf::<f32>::alloc(n_tokens * IDX_MIX_MAX_CAND_BLKS).expect("alloc blk_scores");
+        let mut dev_cand_blocks =
+            DeviceBuf::<i32>::alloc(n_tokens * IDX_MIX_CAND_TOPK).expect("alloc cand_blocks");
+        let mut dev_topk =
+            DeviceBuf::<i32>::alloc(n_tokens * (IDX_MIX_WINDOW + IDX_MIX_TOPK)).expect("alloc topk");
+
+        // Precompute exact CPU FP32 scores for Layer 20 (modes 0 & 1) and Layer 24 (mode 2).
+        let mut expected_src_scores: Vec<Vec<f32>> = Vec::with_capacity(n_tokens);
+        let mut expected_cons_scores: Vec<Vec<f32>> = Vec::with_capacity(n_tokens);
+        let mut expected_cands: Vec<Option<Vec<i32>>> = Vec::with_capacity(n_tokens);
+        for tok in 0..n_tokens {
+            let clen = idx_mix_comp_len(host_pos[tok]);
+            let query_range =
+                tok * IDX_MIX_HEADS * IDX_MIX_DIM..(tok + 1) * IDX_MIX_HEADS * IDX_MIX_DIM;
+            let weight_range = tok * IDX_MIX_HEADS..(tok + 1) * IDX_MIX_HEADS;
+            let src_sc = idx_mix_cpu_scores(
+                &src_queries[query_range.clone()],
+                &src_weights[weight_range.clone()],
+                ctx.host_k_cache,
+                uz(host_slots[tok]),
+                clen,
+            );
+            let cons_sc = idx_mix_cpu_scores(
+                &cons_queries[query_range],
+                &cons_weights[weight_range],
+                ctx.host_k_cache,
+                uz(host_slots[tok]),
+                clen,
+            );
+            let cands = if clen > compact_stride {
+                Some(idx_mix_cpu_select_cands(&src_sc))
+            } else {
+                None
+            };
+            expected_src_scores.push(src_sc);
+            expected_cons_scores.push(cons_sc);
+            expected_cands.push(cands);
+        }
+
+        let row_elems = IDX_MIX_WINDOW + IDX_MIX_TOPK;
+
+        // 1. cand_mode == 0 (full-context scoring + topk)
+        dev_scores_full
+            .copy_from_host(&nan_scores_full, ctx.stream)
+            .expect("poison scores mode 0");
+        check_cuda(
+            // SAFETY: all device buffers are live for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                    dev_src_queries.as_ptr(),
+                    dev_src_weights.as_ptr(),
+                    ctx.dev_k_cache.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_full.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_COMP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mode0",
+        )
+        .expect("launch cand_mode=0");
+
+        let mut got_scores = vec![0.0f32; n_tokens * IDX_MIX_MAX_COMP];
+        let mut got_topk = vec![0i32; n_tokens * row_elems];
+        dev_scores_full
+            .copy_to_host(&mut got_scores, ctx.stream)
+            .expect("d2h scores mode 0");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h topk mode 0");
+
+        for tok in 0..n_tokens {
+            let clen = expected_src_scores[tok].len();
+            if clen > IDX_MIX_TOPK {
+                let row = &got_scores[tok * IDX_MIX_MAX_COMP..tok * IDX_MIX_MAX_COMP + clen];
+                for (key_idx, (&got_v, &exp_v)) in
+                    row.iter().zip(&expected_src_scores[tok]).enumerate()
+                {
+                    assert_eq!(
+                        got_v.to_bits(),
+                        exp_v.to_bits(),
+                        "{label} mode=0 tok={tok} key={key_idx} score mismatch: got={got_v} exp={exp_v}"
+                    );
+                }
+            }
+            let exp_topk = idx_mix_cpu_topk_row(host_pos[tok], &expected_src_scores[tok], None);
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mode=0 tok={tok} topk mismatch"
+            );
+        }
+
+        // 2. cand_mode == 1 (Layer 20 full-context scoring + candidate block selection + topk)
+        dev_scores_full
+            .copy_from_host(&nan_scores_full, ctx.stream)
+            .expect("poison scores mode 1");
+        check_cuda(
+            // SAFETY: all device buffers are live for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                    dev_src_queries.as_ptr(),
+                    dev_src_weights.as_ptr(),
+                    ctx.dev_k_cache.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_full.as_mut_ptr(),
+                    dev_blk_scores.as_mut_ptr(),
+                    dev_cand_blocks.as_mut_ptr(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_CAND_TOPK),
+                    d32(IDX_MIX_CAND_BLK),
+                    1,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mode1",
+        )
+        .expect("launch cand_mode=1");
+
+        let mut got_cands = vec![0i32; n_tokens * IDX_MIX_CAND_TOPK];
+        dev_scores_full
+            .copy_to_host(&mut got_scores, ctx.stream)
+            .expect("d2h scores mode 1");
+        dev_cand_blocks
+            .copy_to_host(&mut got_cands, ctx.stream)
+            .expect("d2h cand_blocks mode 1");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h topk mode 1");
+
+        for tok in 0..n_tokens {
+            let clen = expected_src_scores[tok].len();
+            if clen > IDX_MIX_TOPK {
+                let row = &got_scores[tok * IDX_MIX_MAX_COMP..tok * IDX_MIX_MAX_COMP + clen];
+                for (key_idx, (&got_v, &exp_v)) in
+                    row.iter().zip(&expected_src_scores[tok]).enumerate()
+                {
+                    assert_eq!(
+                        got_v.to_bits(),
+                        exp_v.to_bits(),
+                        "{label} mode=1 tok={tok} key={key_idx} score mismatch: got={got_v} exp={exp_v}"
+                    );
+                }
+            }
+            if let Some(ref exp_cands) = expected_cands[tok] {
+                assert_eq!(
+                    &got_cands[tok * IDX_MIX_CAND_TOPK..(tok + 1) * IDX_MIX_CAND_TOPK],
+                    exp_cands.as_slice(),
+                    "{label} mode=1 tok={tok} cand_blocks mismatch"
+                );
+            }
+            let exp_topk = idx_mix_cpu_topk_row(host_pos[tok], &expected_src_scores[tok], None);
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mode=1 tok={tok} topk mismatch"
+            );
+        }
+
+        // 3a. cand_mode == 2 with FULL score_stride == max_comp_len (DIRECT_KEY_SCORES=true for B>=2)
+        dev_scores_full
+            .copy_from_host(&nan_scores_full, ctx.stream)
+            .expect("poison scores mode 2 full");
+        check_cuda(
+            // SAFETY: all device buffers are live for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                    dev_cons_queries.as_ptr(),
+                    dev_cons_weights.as_ptr(),
+                    ctx.dev_k_cache.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_full.as_mut_ptr(),
+                    dev_blk_scores.as_mut_ptr(),
+                    dev_cand_blocks.as_mut_ptr(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_CAND_TOPK),
+                    d32(IDX_MIX_CAND_BLK),
+                    2,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mode2_full",
+        )
+        .expect("launch cand_mode=2 full stride");
+
+        dev_scores_full
+            .copy_to_host(&mut got_scores, ctx.stream)
+            .expect("d2h scores mode 2 full");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h topk mode 2 full");
+
+        for tok in 0..n_tokens {
+            let clen = expected_cons_scores[tok].len();
+            let exp_topk = idx_mix_cpu_topk_row(
+                host_pos[tok],
+                &expected_cons_scores[tok],
+                expected_cands[tok].as_deref(),
+            );
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mode=2 (full stride) tok={tok} topk mismatch"
+            );
+            if clen > IDX_MIX_TOPK && n_tokens >= 2 {
+                let row = &got_scores[tok * IDX_MIX_MAX_COMP..(tok + 1) * IDX_MIX_MAX_COMP];
+                if let Some(ref cands) = expected_cands[tok] {
+                    for &blk in cands {
+                        for sub in 0..IDX_MIX_CAND_BLK {
+                            let orig_t = uz(blk) * IDX_MIX_CAND_BLK + sub;
+                            if orig_t < clen {
+                                assert_eq!(
+                                    row[orig_t].to_bits(),
+                                    expected_cons_scores[tok][orig_t].to_bits(),
+                                    "{label} mode=2 (full stride) tok={tok} cand orig_t={orig_t} score mismatch"
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    for (key_idx, (&got_v, &exp_v)) in
+                        row[..clen].iter().zip(&expected_cons_scores[tok]).enumerate()
+                    {
+                        assert_eq!(
+                            got_v.to_bits(),
+                            exp_v.to_bits(),
+                            "{label} mode=2 (full stride) tok={tok} key={key_idx} score mismatch"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3b. cand_mode == 2 with COMPACT score_stride == cand_topk_blocks * 8 < max_comp_len
+        //     (exercises DIRECT_KEY_SCORES=false + FULL_SCORE_STRIDE=false compacted path)
+        dev_scores_compact
+            .copy_from_host(&nan_scores_compact, ctx.stream)
+            .expect("poison scores mode 2 compact");
+        check_cuda(
+            // SAFETY: all device buffers are live for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                    dev_cons_queries.as_ptr(),
+                    dev_cons_weights.as_ptr(),
+                    ctx.dev_k_cache.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_compact.as_mut_ptr(),
+                    dev_blk_scores.as_mut_ptr(),
+                    dev_cand_blocks.as_mut_ptr(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(compact_stride),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_CAND_TOPK),
+                    d32(IDX_MIX_CAND_BLK),
+                    2,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mode2_compact",
+        )
+        .expect("launch cand_mode=2 compact stride");
+
+        let mut got_compact = vec![0.0f32; n_tokens * compact_stride];
+        dev_scores_compact
+            .copy_to_host(&mut got_compact, ctx.stream)
+            .expect("d2h scores mode 2 compact");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h topk mode 2 compact");
+
+        for tok in 0..n_tokens {
+            let clen = expected_cons_scores[tok].len();
+            let exp_topk = idx_mix_cpu_topk_row(
+                host_pos[tok],
+                &expected_cons_scores[tok],
+                expected_cands[tok].as_deref(),
+            );
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mode=2 (compact stride) tok={tok} topk mismatch"
+            );
+            if clen > IDX_MIX_TOPK {
+                let row = &got_compact[tok * compact_stride..(tok + 1) * compact_stride];
+                if let Some(ref cands) = expected_cands[tok] {
+                    for (blk_ord, &blk) in cands.iter().enumerate() {
+                        for sub in 0..IDX_MIX_CAND_BLK {
+                            let comp_idx = blk_ord * IDX_MIX_CAND_BLK + sub;
+                            let orig_t = uz(blk) * IDX_MIX_CAND_BLK + sub;
+                            let exp_v = if orig_t < clen {
+                                expected_cons_scores[tok][orig_t]
+                            } else {
+                                f32::NEG_INFINITY
+                            };
+                            assert_eq!(
+                                row[comp_idx].to_bits(),
+                                exp_v.to_bits(),
+                                "{label} mode=2 (compact stride) tok={tok} comp_idx={comp_idx} score mismatch"
+                            );
+                        }
+                    }
+                } else {
+                    for (key_idx, (&got_v, &exp_v)) in
+                        row[..clen].iter().zip(&expected_cons_scores[tok]).enumerate()
+                    {
+                        assert_eq!(
+                            got_v.to_bits(),
+                            exp_v.to_bits(),
+                            "{label} mode=2 (compact stride) tok={tok} key={key_idx} score mismatch"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_indexer_qtiled_mixed_slots_parity() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        let total_k_elems = IDX_MIX_SLOTS * IDX_MIX_MAX_COMP * IDX_MIX_DIM;
+        let mut host_k_cache = vec![0u16; total_k_elems];
+        for slot in 0..IDX_MIX_SLOTS {
+            for key_pos in 0..IDX_MIX_MAX_COMP {
+                let base = (slot * IDX_MIX_MAX_COMP + key_pos) * IDX_MIX_DIM;
+                for dim in 0..IDX_MIX_DIM {
+                    host_k_cache[base + dim] = idx_mix_key_bf16(slot, key_pos, dim);
+                }
+            }
+        }
+        let dev_k_cache =
+            DeviceBuf::from_slice(&host_k_cache, &stream).expect("upload index_k_cache");
+        stream.sync().expect("sync k_cache upload");
+
+        let ctx = IdxMixGpuCtx {
+            stream: &stream,
+            dev_k_cache: &dev_k_cache,
+            host_k_cache: &host_k_cache,
+        };
+        for (label, pairs) in idx_mix_build_batch_cases() {
+            verify_indexer_mixed_case(&ctx, label, &pairs);
+        }
+    }
+
+    const VIS_SDPA_HD: usize = 64;
+
+    #[derive(Clone, Copy, Debug)]
+    enum VisionInputRegime {
+        Standard,
+        PeakyOutliers,
+    }
+
+    struct VisionSdpaRef<'a> {
+        queries: &'a [u16],
+        keys: &'a [u16],
+        values: &'a [u16],
+        seq_len: usize,
+        scale: f32,
+    }
+
+    fn vis_rng_u32(state: &mut u64) -> u32 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        u32::try_from(*state >> 32).expect("shifted high 32 bits fit u32")
+    }
+
+    fn vis_rng_gauss(state: &mut u64) -> f32 {
+        let inv = 1.0f32 / 16_777_216.0f32;
+        let mut sum = 0.0f32;
+        for _ in 0..4 {
+            sum += u32_sh(vis_rng_u32(state) >> 8) * inv;
+        }
+        (sum - 2.0) * 1.732_050_8
+    }
+
+    fn build_vision_sdpa_qkv(
+        seq_len: usize,
+        n_heads: usize,
+        regime: VisionInputRegime,
+        seed: u64,
+    ) -> (Vec<u16>, Vec<u16>, Vec<u16>) {
+        let total = n_heads * seq_len * VIS_SDPA_HD;
+        let mut query_buf = vec![0u16; total];
+        let mut key_buf = vec![0u16; total];
+        let mut val_buf = vec![0u16; total];
+        let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
+
+        for head in 0..n_heads {
+            let head_base = head * seq_len * VIS_SDPA_HD;
+            let peak_keys = [
+                (head * 13) % seq_len,
+                (head * 7 + seq_len / 2) % seq_len,
+                seq_len - 1,
+            ];
+
+            for tok in 0..seq_len {
+                let row_base = head_base + tok * VIS_SDPA_HD;
+                let is_peak_key = peak_keys.contains(&tok);
+                for dim in 0..VIS_SDPA_HD {
+                    let sign_alt = if (dim & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                    let (query_elem, key_elem, value_elem) = match regime {
+                        VisionInputRegime::Standard => (
+                            vis_rng_gauss(&mut rng) * 0.85,
+                            vis_rng_gauss(&mut rng) * 0.85,
+                            vis_rng_gauss(&mut rng) * 0.75,
+                        ),
+                        VisionInputRegime::PeakyOutliers => {
+                            let mut query_acc = vis_rng_gauss(&mut rng) * 0.9;
+                            let mut key_acc = vis_rng_gauss(&mut rng) * 0.9;
+                            let mut val_acc = vis_rng_gauss(&mut rng) * 0.65;
+                            if is_peak_key {
+                                key_acc += sign_alt * 3.5;
+                                val_acc *= 1.5;
+                            }
+                            if tok % 5 == 0 {
+                                // Razor-sharp positive outlier attention row
+                                query_acc += sign_alt * 3.0;
+                            } else if tok % 5 == 2 {
+                                // Deeply negative score regime testing online max stability
+                                query_acc -= sign_alt * 2.5;
+                                key_acc -= 1.2;
+                            }
+                            (query_acc, key_acc, val_acc)
+                        }
+                    };
+                    query_buf[row_base + dim] = bf16::from_f32(query_elem).to_bits();
+                    key_buf[row_base + dim] = bf16::from_f32(key_elem).to_bits();
+                    val_buf[row_base + dim] = bf16::from_f32(value_elem).to_bits();
+                }
+            }
+        }
+        (query_buf, key_buf, val_buf)
+    }
+
+    fn vision_sdpa_cpu_ref_row(
+        sdpa_ref: &VisionSdpaRef<'_>,
+        head: usize,
+        q_row: usize,
+    ) -> [f32; VIS_SDPA_HD] {
+        let head_base = head * sdpa_ref.seq_len * VIS_SDPA_HD;
+        let query_off = head_base + q_row * VIS_SDPA_HD;
+        let mut query_f32 = [0.0f32; VIS_SDPA_HD];
+        for (dst, &bits) in query_f32
+            .iter_mut()
+            .zip(&sdpa_ref.queries[query_off..query_off + VIS_SDPA_HD])
+        {
+            *dst = bf16::from_bits(bits).to_f32();
+        }
+        let mut scores = vec![0.0f32; sdpa_ref.seq_len];
+        let mut max_score = f32::NEG_INFINITY;
+        for (key_idx, score_slot) in scores.iter_mut().enumerate() {
+            let key_off = head_base + key_idx * VIS_SDPA_HD;
+            let mut dot = 0.0f32;
+            for (&query_val, &key_bits) in query_f32
+                .iter()
+                .zip(&sdpa_ref.keys[key_off..key_off + VIS_SDPA_HD])
+            {
+                dot += query_val * bf16::from_bits(key_bits).to_f32();
+            }
+            let scaled = dot * sdpa_ref.scale;
+            *score_slot = scaled;
+            if scaled > max_score {
+                max_score = scaled;
+            }
+        }
+        let mut denom = 0.0f64;
+        let mut acc = [0.0f64; VIS_SDPA_HD];
+        for (key_idx, &scaled) in scores.iter().enumerate() {
+            let weight = f64::from((scaled - max_score).exp());
+            denom += weight;
+            let val_off = head_base + key_idx * VIS_SDPA_HD;
+            for (dst, &val_bits) in acc
+                .iter_mut()
+                .zip(&sdpa_ref.values[val_off..val_off + VIS_SDPA_HD])
+            {
+                *dst += weight * f64::from(bf16::from_bits(val_bits).to_f32());
+            }
+        }
+        let inv_denom = if denom > 0.0 { 1.0 / denom } else { 0.0 };
+        let mut result = [0.0f32; VIS_SDPA_HD];
+        for (dst, &sum_val) in result.iter_mut().zip(&acc) {
+            *dst = nar32(sum_val * inv_denom);
+        }
+        result
+    }
+
+    fn verify_vision_sdpa_case(
+        stream: &CudaStream,
+        seq_len: usize,
+        n_heads: usize,
+        regime: VisionInputRegime,
+        rows_to_check: &[usize],
+        seed: u64,
+    ) {
+        let scale = 0.125f32; // 1 / sqrt(64)
+        let (host_queries, host_keys, host_values) =
+            build_vision_sdpa_qkv(seq_len, n_heads, regime, seed);
+        let dev_queries = DeviceBuf::from_slice(&host_queries, stream).expect("upload vision Q");
+        let dev_keys = DeviceBuf::from_slice(&host_keys, stream).expect("upload vision K");
+        let dev_values = DeviceBuf::from_slice(&host_values, stream).expect("upload vision V");
+        let mut dev_out =
+            DeviceBuf::<u16>::alloc(seq_len * n_heads * VIS_SDPA_HD).expect("alloc vision Out");
+
+        check_cuda(
+            // SAFETY: all buffers match `[n_heads, seq_len, 64]` / `[seq_len, n_heads * 64]` and stay live until D2H sync.
+            unsafe {
+                ffi::ds_vision_sdpa_bidirectional_bf16(
+                    dev_queries.as_ptr(),
+                    dev_keys.as_ptr(),
+                    dev_values.as_ptr(),
+                    dev_out.as_mut_ptr(),
+                    d32(seq_len),
+                    d32(n_heads),
+                    scale,
+                    stream.raw(),
+                )
+            },
+            "ds_vision_sdpa_bidirectional_bf16",
+        )
+        .expect("launch vision TC SDPA");
+
+        let mut host_out = vec![0u16; seq_len * n_heads * VIS_SDPA_HD];
+        dev_out
+            .copy_to_host(&mut host_out, stream)
+            .expect("d2h vision SDPA output");
+
+        // Verify 0 NaN / Inf across the entire output tensor.
+        let mut non_finite = 0usize;
+        for &bits in &host_out {
+            if !bf16::from_bits(bits).to_f32().is_finite() {
+                non_finite += 1;
+            }
+        }
+        assert_eq!(
+            non_finite, 0,
+            "vision SDPA produced {non_finite} non-finite values (N={seq_len}, H={n_heads}, regime={regime:?})"
+        );
+
+        let sdpa_ref = VisionSdpaRef {
+            queries: &host_queries,
+            keys: &host_keys,
+            values: &host_values,
+            seq_len,
+            scale,
+        };
+        let mut min_row_cos = f64::INFINITY;
+        let mut max_abs_err = 0.0f32;
+        for &q_row in rows_to_check {
+            for head in 0..n_heads {
+                let ref_row = vision_sdpa_cpu_ref_row(&sdpa_ref, head, q_row);
+                let out_base = q_row * n_heads * VIS_SDPA_HD + head * VIS_SDPA_HD;
+                let mut dot_prod = 0.0f64;
+                let mut got_sq_norm = 0.0f64;
+                let mut ref_sq_norm = 0.0f64;
+                for (dim, &exp_v) in ref_row.iter().enumerate() {
+                    let got_v = bf16::from_bits(host_out[out_base + dim]).to_f32();
+                    let err = (got_v - exp_v).abs();
+                    if err > max_abs_err {
+                        max_abs_err = err;
+                    }
+                    let got_f64 = f64::from(got_v);
+                    let ref_f64 = f64::from(exp_v);
+                    dot_prod += got_f64 * ref_f64;
+                    got_sq_norm += got_f64 * got_f64;
+                    ref_sq_norm += ref_f64 * ref_f64;
+                }
+                let cos = if got_sq_norm > 0.0 && ref_sq_norm > 0.0 {
+                    dot_prod / (got_sq_norm.sqrt() * ref_sq_norm.sqrt())
+                } else {
+                    1.0
+                };
+                if cos < min_row_cos {
+                    min_row_cos = cos;
+                }
+            }
+        }
+        assert!(
+            min_row_cos >= 0.999,
+            "vision SDPA cosine similarity too low (N={seq_len}, H={n_heads}, regime={regime:?}): min_row_cos={min_row_cos:.6}, max_abs_err={max_abs_err:.5}"
+        );
+        assert!(
+            max_abs_err <= 0.05,
+            "vision SDPA max_abs_err exceeded tolerance (N={seq_len}, H={n_heads}, regime={regime:?}): max_abs_err={max_abs_err:.5}, min_row_cos={min_row_cos:.6}"
+        );
+    }
+
+    #[test]
+    fn test_vision_sdpa_tc_parity_and_zero_spills() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // 1. Assert ZERO register spills (`localSizeBytes == 0`) via `cudaFuncGetAttributes`.
+        let mut local_bytes = usize::MAX;
+        let mut num_regs = 0i32;
+        check_cuda(
+            // SAFETY: both out-pointers are stack locals written by `cudaFuncGetAttributes`.
+            unsafe { ffi::ds_vision_sdpa_tc_local_bytes(&raw mut local_bytes, &raw mut num_regs) },
+            "ds_vision_sdpa_tc_local_bytes",
+        )
+        .expect("query vision SDPA TC kernel attributes");
+        assert_eq!(
+            local_bytes, 0,
+            "vision_sdpa_bidirectional_tc_bf16_kernel must have ZERO register spills (got local_bytes={local_bytes}, num_regs={num_regs})"
+        );
+        assert!(
+            num_regs > 0 && num_regs <= 128,
+            "vision_sdpa_bidirectional_tc_bf16_kernel num_regs={num_regs} must fit 128-reg launch bound"
+        );
+
+        // 2. Full-matrix parity across every tile boundary N in Standard and PeakyOutliers regimes.
+        let full_shapes: &[(usize, usize)] = &[
+            (1, 4),
+            (7, 4),
+            (15, 4),
+            (16, 4),
+            (17, 4),
+            (31, 4),
+            (32, 4),
+            (33, 4),
+            (63, 4),
+            (64, 4),
+            (65, 16),
+            (127, 4),
+            (513, 2),
+            (896, 2),
+            (1_024, 2),
+        ];
+        for (case_idx, &(seq_len, n_heads)) in full_shapes.iter().enumerate() {
+            let all_rows: Vec<usize> = (0..seq_len).collect();
+            let base_seed = u64::try_from(case_idx + 1).expect("case index fits u64") * 1_009;
+            verify_vision_sdpa_case(
+                &stream,
+                seq_len,
+                n_heads,
+                VisionInputRegime::Standard,
+                &all_rows,
+                base_seed,
+            );
+            verify_vision_sdpa_case(
+                &stream,
+                seq_len,
+                n_heads,
+                VisionInputRegime::PeakyOutliers,
+                &all_rows,
+                base_seed + 17,
+            );
+        }
+
+        // 3. Full ViT resolution N = 9216, H = 16 smoke + targeted row parity spot-check.
+        let spot_rows = [0usize, 1, 15, 16, 63, 64, 895, 4_095, 9_215];
+        verify_vision_sdpa_case(
+            &stream,
+            9_216,
+            16,
+            VisionInputRegime::Standard,
+            &spot_rows,
+            92_161,
+        );
+        verify_vision_sdpa_case(
+            &stream,
+            9_216,
+            16,
+            VisionInputRegime::PeakyOutliers,
+            &spot_rows,
+            92_162,
+        );
     }
 }

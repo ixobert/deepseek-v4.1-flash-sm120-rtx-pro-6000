@@ -1520,33 +1520,58 @@ pub(crate) fn prefill_strip_pow2(rem: usize, cap: usize) -> usize {
     1usize << (usize::BITS - 1 - c.leading_zeros())
 }
 
-/// Compute which 128-token `WindowBlock` indices complete during a prefill chunk `[start_pos .. start_pos + k)`
-/// strictly before `prompt_len` (matching `capture_prefill_window_block` semantics).
+/// Tiered sparse checkpoint predicate covering full `1,048,576` tokens (`8,192` 128-token blocks):
+/// - `block_idx < 128` (`0..16,384` tokens): capture every block (stride 1 = `128` tokens; `128` blocks).
+/// - `128 <= block_idx < 1024` (`16,384..131,072` tokens): capture when `(block_idx + 1).is_multiple_of(16)`
+///   (every `2,048` tokens, aligned at `18K, 20K, ..., 131,072`; `56` blocks).
+/// - `1024 <= block_idx < 8192` (`131,072..1,048,576` tokens): capture when `(block_idx + 1).is_multiple_of(32)`
+///   (every `4,096` tokens, aligned at `135,168, ..., 1,048,576`; `224` blocks).
+///
+/// Total max blocks per 1M snapshot = `408` (`~2.1 GiB` vs `5.5 GiB` dense at 131K).
+#[inline]
+pub(crate) const fn should_capture_win_block(block_idx: usize) -> bool {
+    if block_idx < 128 {
+        true
+    } else if block_idx < 1024 {
+        (block_idx + 1).is_multiple_of(16)
+    } else if block_idx < MAX_PREFIX_WIN_BLOCKS_PER_SNAP {
+        (block_idx + 1).is_multiple_of(32)
+    } else {
+        false
+    }
+}
+
+/// Compute which tiered sparse 128-token `WindowBlock` indices complete during a prefill chunk
+/// `[start_pos .. start_pos + k)` strictly before `prompt_len` (matching
+/// `capture_prefill_window_block` semantics).
+///
+/// `existing_next_block` is the exclusive lower bound (`max_block_idx + 1`, or `0` if empty)
+/// of blocks already captured or queued for this slot.
 pub(crate) fn prefill_completed_window_blocks(
-    existing_blocks: usize,
+    existing_next_block: usize,
     start_pos: usize,
     k: usize,
     prompt_len: usize,
     max_blocks: usize,
 ) -> Vec<usize> {
     let end_pos = start_pos.saturating_add(k);
+    // Only blocks with `b_end > start_pos` complete during this chunk, which automatically
+    // guarantees `b_start = b_idx * 128 >= start_pos.saturating_sub(SLIDING_WINDOW)` so all
+    // 128 tokens live in `prefill_win_kv`.
+    let min_chunk_block = start_pos / PREFIX_WIN_BLOCK;
+    let mut b_idx = existing_next_block.max(min_chunk_block);
     let mut blocks = Vec::new();
-    let mut b_idx = existing_blocks;
     while b_idx < max_blocks {
         let b_end = (b_idx + 1) * PREFIX_WIN_BLOCK;
-        let b_start = b_idx * PREFIX_WIN_BLOCK;
         if b_end > end_pos || b_end >= prompt_len {
             break;
         }
-        // Only capture if all tokens in `[b_start .. b_end)` are available in `prefill_win_kv`
-        // (either copied from the prior 128-token sliding window or computed in this chunk).
-        if b_start < start_pos.saturating_sub(ds41::SLIDING_WINDOW) {
-            break;
+        if should_capture_win_block(b_idx) {
+            if blocks.len() >= MAX_WIN_BOUNCE_SLOTS {
+                break;
+            }
+            blocks.push(b_idx);
         }
-        if blocks.len() >= MAX_WIN_BOUNCE_SLOTS {
-            break;
-        }
-        blocks.push(b_idx);
         b_idx += 1;
     }
     blocks
@@ -1750,7 +1775,7 @@ pub struct DsparkState {
 /// `Arc`-shared across derived `PrefixSnapshot`s so multi-turn conversations never duplicate history,
 /// and populated from a pre-allocated 2-bank pinned bounce pool (ZERO per-block `cudaHostAlloc`!).
 const PREFIX_WIN_BLOCK: usize = 128; // matches SLIDING_WINDOW (half of WINDOW_RING_CAP = 256)
-const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 1024; // up to 131,072 tokens of partial-prefix reuse (0 HBM, Grace LRU cap)
+const MAX_PREFIX_WIN_BLOCKS_PER_SNAP: usize = 8192; // up to 1,048,576 tokens via tiered sparse checkpoints (<= 408 blocks / ~2.1 GiB)
 const MAX_WIN_BOUNCE_SLOTS: usize = PREFILL_MAX_M / PREFIX_WIN_BLOCK; // 64 blocks per M<=8192 chunk
 const MAX_MTP_BOUNCE_SLOTS: usize = PREFILL_DSPARK_TAIL_M / PREFIX_WIN_BLOCK; // 4 blocks in trailing 512
 
@@ -1833,7 +1858,7 @@ impl WinBlockBouncePool {
     fn drain_bank(
         &mut self,
         bank_idx: usize,
-        slot_win_blocks: &mut [Vec<Arc<WindowBlock>>],
+        slot_win_blocks: &mut [Vec<(usize, Arc<WindowBlock>)>],
     ) -> Result<()> {
         let bank = &mut self.banks[bank_idx];
         if bank.dma_in_flight {
@@ -1846,12 +1871,13 @@ impl WinBlockBouncePool {
         let win_blk_elems = self.n_layers * self.blk_elems;
         let mtp_blk_elems = ds41::NUM_MTP_LAYERS * self.blk_elems;
 
-        // Track per-slot expected block_idx and allocate/pop destination buffers sequentially on
-        // the calling thread (zero mmap_lock contention across threads, 2 MiB THP, zero zero-fill).
-        let mut expected_len = [0usize; 64];
+        // Track per-slot exclusive lower bound (`last_block_idx + 1`, or `0` if empty) so
+        // drained sparse checkpoints stay strictly ascending and deduplicated, and allocate/pop
+        // destination buffers sequentially on the calling thread (zero mmap_lock contention).
+        let mut next_min_block = vec![0usize; slot_win_blocks.len()];
         for (i, v) in slot_win_blocks.iter().enumerate() {
-            if i < expected_len.len() {
-                expected_len[i] = v.len();
+            if let Some(&(last_idx, _)) = v.last() {
+                next_min_block[i] = last_idx.saturating_add(1);
             }
         }
         let mut jobs: Vec<(PendingWinBlock, Vec<u16>, Option<Vec<u16>>)> =
@@ -1860,17 +1886,10 @@ impl WinBlockBouncePool {
             if p.seq_slot >= slot_win_blocks.len() {
                 continue;
             }
-            let cur_len = if p.seq_slot < expected_len.len() {
-                expected_len[p.seq_slot]
-            } else {
-                slot_win_blocks[p.seq_slot].len()
-            };
-            if p.block_idx != cur_len {
+            if !should_capture_win_block(p.block_idx) || p.block_idx < next_min_block[p.seq_slot] {
                 continue;
             }
-            if p.seq_slot < expected_len.len() {
-                expected_len[p.seq_slot] = cur_len + 1;
-            }
+            next_min_block[p.seq_slot] = p.block_idx.saturating_add(1);
             let window_kv = self
                 .free_win_bufs
                 .pop()
@@ -1909,22 +1928,35 @@ impl WinBlockBouncePool {
                 } else {
                     0
                 };
-            slot_win_blocks[p.seq_slot].push(Arc::new(WindowBlock {
-                window_kv,
-                mtp_window_kv,
-                approx_bytes,
-            }));
+            slot_win_blocks[p.seq_slot].push((
+                p.block_idx,
+                Arc::new(WindowBlock {
+                    window_kv,
+                    mtp_window_kv,
+                    approx_bytes,
+                }),
+            ));
         }
         Ok(())
     }
 
     /// Drain both banks in strict chronological order (oldest `next_bank` first, newest `next_bank ^ 1` second).
-    fn drain_all(&mut self, slot_win_blocks: &mut [Vec<Arc<WindowBlock>>]) -> Result<()> {
+    fn drain_all(&mut self, slot_win_blocks: &mut [Vec<(usize, Arc<WindowBlock>)>]) -> Result<()> {
         let oldest = self.next_bank;
         let newest = oldest ^ 1;
         self.drain_bank(oldest, slot_win_blocks)?;
         self.drain_bank(newest, slot_win_blocks)?;
         Ok(())
+    }
+
+    fn next_block_idx_for_slot(&self, seq_slot: usize) -> usize {
+        self.banks
+            .iter()
+            .flat_map(|b| b.pending.iter())
+            .filter(|p| p.seq_slot == seq_slot)
+            .map(|p| p.block_idx.saturating_add(1))
+            .max()
+            .unwrap_or(0)
     }
 
     fn count_pending_for_slot(&self, seq_slot: usize) -> usize {
@@ -1942,29 +1974,73 @@ impl WinBlockBouncePool {
     }
 }
 
-/// Allocates a `u16` buffer whose `len` slots are *uninitialised* capacity, backed by 2 MiB
-/// transparent hugepages (`MADV_HUGEPAGE`) for buffers >= 2 MiB, eliminating the single-threaded
-/// zero-fill and 4 KiB page-fault churn before a full-buffer parallel memcpy.
-///
-/// The vector comes back with `len` of capacity and **no** element: [`fill_u16_vec`] initialises
-/// the range before `Vec::set_len` promotes the length, so no uninitialised element is ever
-/// reachable. Reading an element of the returned vector is a use of uninitialised memory.
+/// Parses Linux `/sys/kernel/mm/transparent_hugepage/{enabled,defrag}` sysfs strings and returns
+/// `true` only when `MADV_HUGEPAGE` cannot trigger synchronous direct-compaction stalls:
+/// - `enabled` must not contain `` `[never]` `` (and must enable `` `[always]` `` or `` `[madvise]` ``), and
+/// - `defrag` must contain `` `[defer]` `` or `` `[never]` `` (explicitly excluding `` `[always]` ``,
+///   `` `[madvise]` ``, and `` `[defer+madvise]` ``).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn thp_defrag_policy_allows_nonblocking_madvise(enabled: &str, defrag: &str) -> bool {
+    let thp_enabled = !enabled.contains("[never]")
+        && (enabled.contains("[always]") || enabled.contains("[madvise]"));
+    let defrag_nonblocking = defrag.contains("[defer]") || defrag.contains("[never]");
+    thp_enabled && defrag_nonblocking
+}
+
+/// Cached Linux sysfs check ensuring `MADV_HUGEPAGE` never triggers synchronous compaction stalls.
 #[inline]
-fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
+fn thp_madvise_is_nonblocking() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ALLOW.get_or_init(|| {
+            let Ok(enabled) =
+                std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/enabled")
+            else {
+                return false;
+            };
+            let Ok(defrag) = std::fs::read_to_string("/sys/kernel/mm/transparent_hugepage/defrag")
+            else {
+                return false;
+            };
+            thp_defrag_policy_allows_nonblocking_madvise(&enabled, &defrag)
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Allocates a `u16` buffer whose `len` slots are *uninitialised* capacity, optionally backed by
+/// 2 MiB transparent hugepages (`MADV_HUGEPAGE`) for buffers >= 2 MiB when Linux THP `defrag` is
+/// non-blocking (`[defer]` or `[never]`), eliminating single-threaded zero-fill and 4 KiB
+/// page-fault churn before a full-buffer fill via [`fill_u16_vec`] or `extend_from_slice`.
+///
+/// The vector comes back with `len` of capacity and **no** initialised element (`len() == 0`).
+#[inline]
+pub(super) fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
     let v = Vec::with_capacity(len);
     let bytes = len * std::mem::size_of::<u16>();
-    if bytes >= 2 * 1024 * 1024 {
-        unsafe extern "C" {
-            fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
-        }
-        const MADV_HUGEPAGE: i32 = 14;
-        let ptr = ptr_usize(v.as_ptr());
-        let page_aligned = ptr & !4095usize;
-        let adj_len = bytes + (ptr - page_aligned);
-        // SAFETY: the range handed to `madvise` starts page-aligned inside the buffer just
-        // allocated and cannot alias other live host state.
-        unsafe {
-            let _ = madvise(addr_ptr_mut::<core::ffi::c_void>(page_aligned), adj_len, MADV_HUGEPAGE);
+    if bytes >= 2 * 1024 * 1024 && thp_madvise_is_nonblocking() {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe extern "C" {
+                fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+            }
+            const MADV_HUGEPAGE: i32 = 14;
+            let ptr = ptr_usize(v.as_ptr());
+            let page_aligned = ptr & !4095usize;
+            let adj_len = bytes + (ptr - page_aligned);
+            // SAFETY: the range handed to `madvise` starts page-aligned inside the buffer just
+            // allocated and cannot alias other live host state.
+            unsafe {
+                let _ = madvise(
+                    addr_ptr_mut::<core::ffi::c_void>(page_aligned),
+                    adj_len,
+                    MADV_HUGEPAGE,
+                );
+            }
         }
     }
     v
@@ -2046,8 +2122,9 @@ struct PrefixSnapshot {
     engram_hist: [i64; 3],
     window_kv: Vec<u16>,             // [40, 256, 512] (exact tail ring at prefix_tokens.len())
     mtp_window_kv: Option<Vec<u16>>, // [3, 256, 512]
-    /// 128-token block history covering `[0 .. window_blocks.len() * 128)` for arbitrary partial-prefix reuse!
-    window_blocks: Vec<Arc<WindowBlock>>,
+    /// Sorted tiered-sparse 128-token block checkpoints `(block_idx, Arc<WindowBlock>)` covering up
+    /// to 1,048,576 tokens (`<= 408` blocks) for partial-prefix reuse!
+    window_blocks: Vec<(usize, Arc<WindowBlock>)>,
     /// Earliest prompt position whose KV in `window_kv` (256-slot tail ring) is valid and contiguous
     /// through `prefix_tokens.len()`. Prevents partial-restore -> short-prefill -> save -> tail-restore
     /// from reading stale or future ring entries (C1).
@@ -2117,7 +2194,7 @@ pub(super) fn tune_glibc_allocator_once() {
 
 /// Ask glibc `ptmalloc2` to release free heap tail pages back to the OS.
 #[inline]
-pub(super) fn trim_glibc_heap() {
+pub(crate) fn trim_glibc_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
@@ -2378,8 +2455,9 @@ pub struct Gb300ModelRunner {
     /// Per-slot immutable `(snap_id, len)` already resident in GDDR7 `compress_kv`/`index_k` for
     /// zero-H2D staggered arrival D2D cloning (`None` whenever the slot is reset/discarded/prefilled from 0).
     slot_live_kv_prefix: Vec<Option<(u64, usize)>>,
-    /// Per-slot incremental 128-token window blocks captured during prefill for arbitrary-prefix reuse.
-    slot_win_blocks: Vec<Vec<Arc<WindowBlock>>>,
+    /// Per-slot sorted tiered-sparse 128-token window checkpoints `(block_idx, Arc<WindowBlock>)`
+    /// captured during prefill for partial-prefix reuse up to 1M tokens.
+    slot_win_blocks: Vec<Vec<(usize, Arc<WindowBlock>)>>,
     /// Per-slot earliest prompt position with valid contiguous KV in `scratch.window_kv`.
     slot_win_valid_from: Vec<usize>,
     /// Per-slot `(valid_from, valid_end)` contiguous seeded range in `dspark.window_kv` (`(usize::MAX, 0)` when invalid).
@@ -2388,6 +2466,20 @@ pub struct Gb300ModelRunner {
     /// Used on slot retirement to discard stale `[GPU_PREFAULT_TOKS .. high_water)` UVM pages via
     /// `cudaMemDiscardBatchAsync`, preventing idle slots from filling GDDR7 into PCIe UVM thrashing.
     slot_kv_high_water: Vec<usize>,
+    /// Per-slot GDDR7 KV ceiling in raw tokens (`0` for verify-only slots bound to host RAM).
+    slot_vram_max_toks: Vec<usize>,
+    /// Monotonic activity timestamp per slot (bumped on every KV write/restore) for LRU hot-slot eviction.
+    slot_last_active_tick: Vec<u64>,
+    /// Global monotonic counter feeding `slot_last_active_tick`.
+    slot_activity_clock: u64,
+    /// Estimated GDDR7 bytes already handed to `cudaMemDiscardBatchAsync` that the NVIDIA driver
+    /// has not yet reflected in `cudaMemGetInfo`'s `free_b` (prevents sticky watermark loop-eviction).
+    pending_discarded_vram_bytes: usize,
+    /// Timestamp when `pending_discarded_vram_bytes` was last credited, used to expire stale
+    /// un-reclaimed estimates after `UVM_KV_PENDING_DISCARD_TTL`.
+    pending_discarded_vram_at: Option<Instant>,
+    /// Last `free_b` returned by `cudaMemGetInfo` on rank 0, used to reconcile driver page reclamation.
+    last_observed_free_vram_bytes: Option<usize>,
     /// Disables further idle KV UVM discards if `cudaMemDiscardBatchAsync` or TP4 dispatch returns
     /// an unrecoverable error, preventing retry storms.
     kv_discard_disabled: bool,
@@ -2515,15 +2607,32 @@ pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize>
     }
 }
 
+/// BF16 compressed KV + Lightning Indexer bytes per raw token per GPU (`2560 + 640`).
+const KV_BYTES_PER_RAW_TOK: usize = 3_200;
+/// Default Slot-0 GDDR7 KV ceiling (`524,288` tokens = 1.56 GiB BF16, fitting `1×512K + 3×256K`
+/// inside Rank 0 headroom; overridable via `DS_KV_SLOT0_VRAM_MAX_TOKS`).
+const DEFAULT_KV_SLOT0_VRAM_MAX_TOKS: usize = 524_288;
+
 /// Tiered per-slot GDDR7 KV ceiling matching min-index slot allocation:
-/// - Slots `0..4`: full `base_max_toks` (default 262,144) for low-concurrency 256K runs (`c4_256k`).
+/// - Slot `0`: `slot0_max_toks.max(base_max_toks)` (default 524,288 = 1.56 GiB BF16) so
+///   single-stream 512K stays 100% resident in GDDR7 while `1×512K + 3×256K` fits Rank 0 headroom.
+/// - Slots `1..4`: full `base_max_toks` (default 262,144) for low-concurrency 256K runs (`c4_256k`).
 /// - Slots `4..8`: capped at 131,072 in GDDR7 for `C=8` @ 128K (`c8_128k`).
-/// - Slots `8..32`: capped at 32,768 in GDDR7 (overflow past 32K advised to host RAM), bounding
-///   worst-case simultaneous 32-slot live GDDR7 KV to ~7.03 GiB/GPU instead of 13.3 GiB/GPU.
+/// - Slots `8..32`: capped at 32,768 in GDDR7 (overflow past 32K advised to host RAM).
 /// - Slots `32..`: capped at 16,384 in GDDR7 (overflow past 16K advised to host RAM).
 #[inline]
-const fn slot_kv_vram_max_toks(slot: usize, base_max_toks: usize) -> usize {
-    let cap = if slot < 4 {
+const fn slot_kv_vram_max_toks(
+    slot: usize,
+    base_max_toks: usize,
+    slot0_max_toks: usize,
+) -> usize {
+    let cap = if slot == 0 {
+        if slot0_max_toks > base_max_toks {
+            slot0_max_toks
+        } else {
+            base_max_toks
+        }
+    } else if slot < 4 {
         base_max_toks
     } else if slot < 8 {
         if base_max_toks < 131_072 { base_max_toks } else { 131_072 }
@@ -2539,6 +2648,141 @@ const fn slot_kv_vram_max_toks(slot: usize, base_max_toks: usize) -> usize {
     } else {
         cap
     }
+}
+
+/// Hard raw-VRAM safety floor (`1.5 GiB`): if raw `cudaMemGetInfo` drops below this floor,
+/// expire any pending lazy-discard credit immediately and evict LRU idle hot slots.
+const UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES: usize = UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES / 2;
+/// Maximum lifetime of un-reclaimed `pending_discarded_vram_bytes` credit (`5 s`) so concurrent
+/// non-KV allocations or already-host-resident pages can never permanently inflate `effective_free`.
+const UVM_KV_PENDING_DISCARD_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Conservative 64 KiB inward-aligned GDDR7-eligible UVM KV tail bytes above `GPU_PREFAULT_TOKS`
+/// for a slot with high-water `hw` and GDDR7 ceiling `slot_vram_max` (matches `aligned_discard_span`).
+#[inline]
+const fn slot_gddr7_aligned_discard_bytes(hw: usize, slot_vram_max: usize) -> usize {
+    const PAGE: usize = 65_536;
+    let capped = if hw < slot_vram_max {
+        hw
+    } else {
+        slot_vram_max
+    };
+    if capped <= GPU_PREFAULT_TOKS {
+        return 0;
+    }
+    let mut total = 0usize;
+    let mut src = 0usize;
+    while src < 4 {
+        let ratio = if src < 3 { 2 } else { 1 };
+        let start_comp = GPU_PREFAULT_TOKS / ratio;
+        let end_comp = capped.div_ceil(ratio);
+        if end_comp > start_comp {
+            let comp_count = end_comp - start_comp;
+            let c_bytes = comp_count.saturating_mul(ds41::HEAD_DIM * 2);
+            let i_bytes = comp_count.saturating_mul(ds41::INDEX_HEAD_DIM * 2);
+            // Subtract one 64 KiB page conservatively to match worst-case inward page alignment.
+            total = total
+                .saturating_add(c_bytes.saturating_sub(PAGE) & !(PAGE - 1))
+                .saturating_add(i_bytes.saturating_sub(PAGE) & !(PAGE - 1));
+        }
+        src += 1;
+    }
+    total
+}
+
+/// Exact GDDR7-eligible UVM KV tail bytes above `GPU_PREFAULT_TOKS` for a slot with high-water
+/// `hw` and GDDR7 ceiling `slot_vram_max`.
+#[inline]
+const fn slot_gddr7_kv_bytes(hw: usize, slot_vram_max: usize) -> usize {
+    let capped = if hw < slot_vram_max {
+        hw
+    } else {
+        slot_vram_max
+    };
+    capped
+        .saturating_sub(GPU_PREFAULT_TOKS)
+        .saturating_mul(KV_BYTES_PER_RAW_TOK)
+}
+
+/// Reconcile `pending_discarded_vram_bytes` against `observed_free_b`, TTL expiry, and the hard
+/// `emergency_floor`, then select the minimum oldest/LRU subset of idle `hot_kv_candidates` needed
+/// to restore headroom to `watermark`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure accounting helper separates watermark reconciliation and LRU victim selection from GPU driver state for deterministic unit testing"
+)]
+fn reconcile_and_select_hot_kv_discards(
+    now: Instant,
+    observed_free_b: usize,
+    watermark: usize,
+    emergency_floor: usize,
+    pending_ttl: std::time::Duration,
+    burst_kv_to_discard: &[(usize, usize)],
+    hot_kv_candidates: &[(usize, usize)],
+    slot_vram_max_toks: &[usize],
+    slot_last_active_tick: &[u64],
+    pending_discarded_vram_bytes: &mut usize,
+    pending_discarded_vram_at: &mut Option<Instant>,
+    last_observed_free_vram_bytes: &mut Option<usize>,
+) -> Vec<(usize, usize)> {
+    if let Some(credited_at) = *pending_discarded_vram_at
+        && now.saturating_duration_since(credited_at) >= pending_ttl
+    {
+        *pending_discarded_vram_bytes = 0;
+        *pending_discarded_vram_at = None;
+    }
+    if let Some(prev) = *last_observed_free_vram_bytes
+        && observed_free_b > prev
+    {
+        let driver_reclaimed = observed_free_b - prev;
+        *pending_discarded_vram_bytes =
+            pending_discarded_vram_bytes.saturating_sub(driver_reclaimed);
+        if *pending_discarded_vram_bytes == 0 {
+            *pending_discarded_vram_at = None;
+        }
+    }
+    *last_observed_free_vram_bytes = Some(observed_free_b);
+
+    // Hard raw-VRAM emergency bypass: never let stale lazy-discard estimates blind eviction when
+    // real free GDDR7 drops below the emergency safety floor.
+    if observed_free_b < emergency_floor {
+        *pending_discarded_vram_bytes = 0;
+        *pending_discarded_vram_at = None;
+    }
+
+    let effective_free = observed_free_b.saturating_add(*pending_discarded_vram_bytes);
+    if effective_free >= watermark {
+        return Vec::new();
+    }
+    let burst_bytes: usize = burst_kv_to_discard
+        .iter()
+        .map(|&(slot, hw)| {
+            let vmax = slot_vram_max_toks.get(slot).copied().unwrap_or(0);
+            slot_gddr7_aligned_discard_bytes(hw, vmax)
+        })
+        .sum();
+    let mut projected_free = effective_free.saturating_add(burst_bytes);
+    if projected_free >= watermark {
+        return Vec::new();
+    }
+    let mut sorted = hot_kv_candidates.to_vec();
+    sorted.sort_by_key(|&(slot, _)| {
+        (slot_last_active_tick.get(slot).copied().unwrap_or(0), slot)
+    });
+    let mut selected = Vec::new();
+    for (slot, hw) in sorted {
+        if projected_free >= watermark {
+            break;
+        }
+        let vmax = slot_vram_max_toks.get(slot).copied().unwrap_or(0);
+        let bytes = slot_gddr7_aligned_discard_bytes(hw, vmax);
+        if bytes == 0 {
+            continue;
+        }
+        selected.push((slot, hw));
+        projected_free = projected_free.saturating_add(bytes);
+    }
+    selected
 }
 
 fn hot_expert_cache_path() -> Option<std::path::PathBuf> {
@@ -4143,6 +4387,14 @@ impl Gb300ModelRunner {
             slot_win_valid_from: vec![0; max_batch],
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             slot_kv_high_water: vec![0; max_batch],
+            slot_vram_max_toks: (0..max_batch)
+                .map(|s| slot_kv_vram_max_toks(s, 262_144, DEFAULT_KV_SLOT0_VRAM_MAX_TOKS))
+                .collect(),
+            slot_last_active_tick: vec![0; max_batch],
+            slot_activity_clock: 0,
+            pending_discarded_vram_bytes: 0,
+            pending_discarded_vram_at: None,
+            last_observed_free_vram_bytes: None,
             kv_discard_disabled: false,
             last_vram_watermark_check: None,
             win_bounce: None,
@@ -4530,8 +4782,21 @@ impl Gb300ModelRunner {
         let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
         let kv_vram_max_toks: usize = std::env::var("DS_KV_VRAM_MAX_TOKS")
             .ok()
-            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(262_144);
+        let kv_slot0_vram_max_toks: usize = std::env::var("DS_KV_SLOT0_VRAM_MAX_TOKS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT_KV_SLOT0_VRAM_MAX_TOKS);
+        let slot_vram_max_toks: Vec<usize> = (0..max_batch)
+            .map(|slot| {
+                if slot < active_slots {
+                    slot_kv_vram_max_toks(slot, kv_vram_max_toks, kv_slot0_vram_max_toks)
+                } else {
+                    0
+                }
+            })
+            .collect();
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
@@ -4565,23 +4830,19 @@ impl Gb300ModelRunner {
         }
         // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every active slot to host RAM
         // (and the entire range `[0 .. max_seq_len)` for unused verify-only slots `active_slots..max_batch`):
-        // - Slots 0..4   (hot C=1..4 + 256K/1M):  full `kv_vram_max_toks` (default 262,144)
+        // - Slot 0       (hot C=1 512K/1M):       `kv_slot0_vram_max_toks.max(kv_vram_max_toks)` (default 524,288)
+        // - Slots 1..4   (hot C=2..4 + 256K):     full `kv_vram_max_toks` (default 262,144)
         // - Slots 4..8   (hot C=5..8 + 128K):     capped at 131,072 in GDDR7
         // - Slots 8..32  (warm C=9..32):          capped at 32,768 in GDDR7 (~5.47 GiB worst-case @ C=16)
         // - Slots 32..   (overflow C=33..64):     capped at 16,384 in GDDR7
-        // Combined with watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
+        // Combined with LRU watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
         // hot long-context turns resident without UVM page re-faults while bounding GDDR7 pressure.
         let mut bound_overflow_bytes = 0usize;
         for src in 0..4 {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
-            for slot in 0..max_batch {
-                let ov_comp = if slot < active_slots {
-                    let slot_max = slot_kv_vram_max_toks(slot, kv_vram_max_toks);
-                    (slot_max / ratio).min(clen)
-                } else {
-                    0
-                };
+            for (slot, &slot_max) in slot_vram_max_toks.iter().enumerate() {
+                let ov_comp = (slot_max / ratio).min(clen);
                 if ov_comp < clen {
                     let tail = clen - ov_comp;
                     let comp_off = (slot * clen + ov_comp) * ds41::HEAD_DIM;
@@ -4603,6 +4864,7 @@ impl Gb300ModelRunner {
             active_slots,
             verify_max_batch = max_batch,
             kv_vram_max_toks,
+            kv_slot0_vram_max_toks = slot_vram_max_toks.first().copied().unwrap_or(0),
             "KV cache configured for GDDR7 residency up to kv_vram_max_toks with host overflow tail"
         );
         for buf in &mut scratch.comp_kv_state { buf.zero_async(&stream)?; }
@@ -4864,6 +5126,12 @@ impl Gb300ModelRunner {
             slot_win_valid_from: vec![0; max_batch],
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             slot_kv_high_water: vec![0; max_batch],
+            slot_vram_max_toks,
+            slot_last_active_tick: vec![0; max_batch],
+            slot_activity_clock: 0,
+            pending_discarded_vram_bytes: 0,
+            pending_discarded_vram_at: None,
+            last_observed_free_vram_bytes: None,
             kv_discard_disabled: false,
             last_vram_watermark_check: None,
             win_bounce,
@@ -5442,7 +5710,7 @@ impl Gb300ModelRunner {
         let mut seen = std::collections::HashSet::with_capacity(128);
         let mut total = 0usize;
         for slot_blocks in &self.slot_win_blocks {
-            for blk in slot_blocks {
+            for (_, blk) in slot_blocks {
                 if seen.insert(ptr_usize(Arc::as_ptr(blk))) {
                     total = total.saturating_add(blk.approx_bytes);
                 }
@@ -5480,12 +5748,24 @@ impl Gb300ModelRunner {
         evicted
     }
 
-    /// Record the highest raw token position written into `compress_kv`/`index_k` for `seq_slot`.
+    /// Record the highest raw token position written into `compress_kv`/`index_k` for `seq_slot`,
+    /// bump its LRU activity timestamp, and debit any newly faulted GDDR7-eligible bytes from
+    /// `pending_discarded_vram_bytes`.
     #[inline]
     pub(super) fn record_slot_kv_high_water(&mut self, seq_slot: usize, end_pos: usize) {
+        if let Some(tick) = self.slot_last_active_tick.get_mut(seq_slot) {
+            self.slot_activity_clock = self.slot_activity_clock.wrapping_add(1);
+            *tick = self.slot_activity_clock;
+        }
         if let Some(hw) = self.slot_kv_high_water.get_mut(seq_slot)
             && end_pos > *hw
         {
+            let vmax = self.slot_vram_max_toks.get(seq_slot).copied().unwrap_or(0);
+            let old_bytes = slot_gddr7_kv_bytes(*hw, vmax);
+            let new_bytes = slot_gddr7_kv_bytes(end_pos, vmax);
+            let newly_faulted = new_bytes.saturating_sub(old_bytes);
+            self.pending_discarded_vram_bytes =
+                self.pending_discarded_vram_bytes.saturating_sub(newly_faulted);
             *hw = end_pos;
         }
     }
@@ -5539,6 +5819,70 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Dispatch TP4 + local `cudaMemDiscardBatchAsync` for `kv_to_discard`, crediting conservative
+    /// inward-aligned GDDR7 bytes to `pending_discarded_vram_bytes` ONLY when `credit_pending`
+    /// carries the timestamp of a fresh `mem_info()` sample taken in the same cycle.
+    fn discard_idle_slots_kv(
+        &mut self,
+        kv_to_discard: &[(usize, usize)],
+        credit_pending: Option<Instant>,
+    ) -> bool {
+        let follower_ok = if let Some(ref followers) = self.tp_followers {
+            followers.send_all(|| tp4::TpCmd::DiscardIdleSlotsKv {
+                slots: kv_to_discard.to_vec(),
+            })
+        } else {
+            Ok(())
+        };
+        let local_res = self.discard_slots_kv_tail_local(kv_to_discard);
+        let wait_res = if let Some(ref followers) = self.tp_followers
+            && follower_ok.is_ok()
+        {
+            followers.wait_all()
+        } else {
+            Ok(())
+        };
+        let ok = match (follower_ok, local_res, wait_res) {
+            (Ok(()), Ok(()), Ok(())) => {
+                if let Some(sampled_at) = credit_pending {
+                    let discarded_bytes: usize = kv_to_discard
+                        .iter()
+                        .map(|&(slot, hw)| {
+                            let vmax = self.slot_vram_max_toks.get(slot).copied().unwrap_or(0);
+                            slot_gddr7_aligned_discard_bytes(hw, vmax)
+                        })
+                        .sum();
+                    if discarded_bytes > 0 {
+                        self.pending_discarded_vram_bytes = self
+                            .pending_discarded_vram_bytes
+                            .saturating_add(discarded_bytes);
+                        let _ = self.pending_discarded_vram_at.get_or_insert(sampled_at);
+                    }
+                }
+                true
+            }
+            (f_err, l_err, w_err) => {
+                tracing::warn!(
+                    ?f_err,
+                    ?l_err,
+                    ?w_err,
+                    "discard_slots_kv_tail_local failed; disabling further idle UVM KV discards"
+                );
+                self.kv_discard_disabled = true;
+                false
+            }
+        };
+        for &(slot, _) in kv_to_discard {
+            if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
+                *hw = GPU_PREFAULT_TOKS;
+            }
+            if let Some(live) = self.slot_live_kv_prefix.get_mut(slot) {
+                *live = None;
+            }
+        }
+        ok
+    }
+
     /// Reclaim `slot_win_blocks` and stale UVM KV tails (`[8K .. high_water)`) for every idle slot
     /// currently in `free_slots` so retired, cancelled, or failed sequences can neither pin
     /// orphaned 5 MiB host `WindowBlock`s nor hoard zombie GDDR7 KV pages across long uptimes.
@@ -5574,11 +5918,13 @@ impl Gb300ModelRunner {
             }
         }
         // Keep hot slots `0..HOT_KV_SLOTS` mapped in GDDR7 across consecutive long-context turns
-        // (avoiding +1.1s UVM re-fault overhead on 128K/256K restores) as long as free GDDR7 on
-        // rank 0 stays >= 3.0 GiB; if VRAM ever drops below the watermark, discard all idle slots.
+        // (avoiding +1.1s UVM re-fault overhead on 128K/256K/512K restores) as long as effective
+        // free GDDR7 (`free_b + pending_discarded_vram_bytes`) stays >= 3.0 GiB; under pressure,
+        // discard only the oldest/LRU idle hot slots needed to restore watermark headroom.
         // Rate-limit `cudaMemGetInfo` to once per 250 ms (or immediately when a slot just freed
         // prefix blocks) so active decode steps never incur driver RM ioctl overhead.
         let mut kv_to_discard = burst_kv_to_discard;
+        let mut mem_info_sampled_at: Option<Instant> = None;
         if !hot_kv_candidates.is_empty() && !self.is_probe_mode && !self.prefill_async_in_flight {
             let now = Instant::now();
             let should_check = reclaimed
@@ -5587,62 +5933,34 @@ impl Gb300ModelRunner {
                 });
             if should_check {
                 self.last_vram_watermark_check = Some(now);
-                let low_vram = self.device.mem_info().is_ok_and(|(free_b, _)| {
-                    free_b < UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES
-                });
-                if low_vram {
-                    kv_to_discard.extend(hot_kv_candidates);
+                if let Ok((free_b, _)) = self.device.mem_info() {
+                    mem_info_sampled_at = Some(now);
+                    let chosen_hot = reconcile_and_select_hot_kv_discards(
+                        now,
+                        free_b,
+                        UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES,
+                        UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES,
+                        UVM_KV_PENDING_DISCARD_TTL,
+                        &kv_to_discard,
+                        &hot_kv_candidates,
+                        &self.slot_vram_max_toks,
+                        &self.slot_last_active_tick,
+                        &mut self.pending_discarded_vram_bytes,
+                        &mut self.pending_discarded_vram_at,
+                        &mut self.last_observed_free_vram_bytes,
+                    );
+                    kv_to_discard.extend(chosen_hot);
                 }
             }
         }
         // Defer UVM KV tail discard while another active slot has an async prefill chunk in flight
         // so we never stall pipelined 8K prefill chunks with a 4-GPU sync barrier.
-        if !kv_to_discard.is_empty() && !self.is_probe_mode && !self.prefill_async_in_flight {
-            let follower_ok = if let Some(ref followers) = self.tp_followers {
-                followers.send_all(|| tp4::TpCmd::DiscardIdleSlotsKv {
-                    slots: kv_to_discard.clone(),
-                })
-            } else {
-                Ok(())
-            };
-            let local_res = self.discard_slots_kv_tail_local(&kv_to_discard);
-            let wait_res = if let Some(ref followers) = self.tp_followers
-                && follower_ok.is_ok()
-            {
-                followers.wait_all()
-            } else {
-                Ok(())
-            };
-            match (follower_ok, local_res, wait_res) {
-                (Ok(()), Ok(()), Ok(())) => {
-                    for &(slot, _) in &kv_to_discard {
-                        if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
-                            *hw = GPU_PREFAULT_TOKS;
-                        }
-                        if let Some(live) = self.slot_live_kv_prefix.get_mut(slot) {
-                            *live = None;
-                        }
-                    }
-                    reclaimed = true;
-                }
-                (f_err, l_err, w_err) => {
-                    tracing::warn!(
-                        ?f_err,
-                        ?l_err,
-                        ?w_err,
-                        "discard_slots_kv_tail_local failed; disabling further idle UVM KV discards"
-                    );
-                    self.kv_discard_disabled = true;
-                    for &(slot, _) in &kv_to_discard {
-                        if let Some(hw) = self.slot_kv_high_water.get_mut(slot) {
-                            *hw = GPU_PREFAULT_TOKS;
-                        }
-                        if let Some(live) = self.slot_live_kv_prefix.get_mut(slot) {
-                            *live = None;
-                        }
-                    }
-                }
-            }
+        if !kv_to_discard.is_empty()
+            && !self.is_probe_mode
+            && !self.prefill_async_in_flight
+            && self.discard_idle_slots_kv(&kv_to_discard, mem_info_sampled_at)
+        {
+            reclaimed = true;
         }
         if reclaimed {
             trim_glibc_heap();
@@ -5800,6 +6118,255 @@ pub(crate) fn sample_batch_logits(
     Ok(out)
 }
 
+
+#[cfg(test)]
+mod phase1_policy_tests {
+    use super::{
+        DEFAULT_KV_SLOT0_VRAM_MAX_TOKS, GPU_PREFAULT_TOKS, Instant,
+        UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES, UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES,
+        UVM_KV_PENDING_DISCARD_TTL, reconcile_and_select_hot_kv_discards,
+        slot_gddr7_aligned_discard_bytes, slot_gddr7_kv_bytes, slot_kv_vram_max_toks,
+        thp_defrag_policy_allows_nonblocking_madvise,
+    };
+
+    #[test]
+    fn test_thp_defrag_policy_parser() {
+        let madvise_enabled = "always [madvise] never\n";
+        let always_enabled = "[always] madvise never\n";
+        let never_enabled = "always madvise [never]\n";
+
+        assert!(
+            !thp_defrag_policy_allows_nonblocking_madvise(
+                madvise_enabled,
+                "always defer defer+madvise [madvise] never\n"
+            ),
+            "defrag=[madvise] can stall synchronously on direct compaction"
+        );
+        assert!(
+            !thp_defrag_policy_allows_nonblocking_madvise(
+                madvise_enabled,
+                "always defer [defer+madvise] madvise never\n"
+            ),
+            "defrag=[defer+madvise] can stall synchronously on MADV_HUGEPAGE"
+        );
+        assert!(
+            !thp_defrag_policy_allows_nonblocking_madvise(
+                madvise_enabled,
+                "[always] defer defer+madvise madvise never\n"
+            ),
+            "defrag=[always] can stall synchronously on direct compaction"
+        );
+        assert!(
+            thp_defrag_policy_allows_nonblocking_madvise(
+                madvise_enabled,
+                "always [defer] defer+madvise madvise never\n"
+            ),
+            "enabled=[madvise] + defrag=[defer] must allow non-blocking MADV_HUGEPAGE"
+        );
+        assert!(
+            thp_defrag_policy_allows_nonblocking_madvise(
+                always_enabled,
+                "always defer defer+madvise madvise [never]\n"
+            ),
+            "enabled=[always] + defrag=[never] must allow non-blocking MADV_HUGEPAGE"
+        );
+        assert!(
+            !thp_defrag_policy_allows_nonblocking_madvise(
+                never_enabled,
+                "always [defer] defer+madvise madvise never\n"
+            ),
+            "enabled=[never] must disable MADV_HUGEPAGE even when defrag=[defer]"
+        );
+    }
+
+    #[test]
+    fn test_uvm_discard_lru_accounting() {
+        let gib = 1024 * 1024 * 1024;
+        let watermark = UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES; // 3.0 GiB
+        let emergency = UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES; // 1.5 GiB
+        let ttl = UVM_KV_PENDING_DISCARD_TTL; // 5 s
+        let t0 = Instant::now();
+        let slot_vmax: Vec<usize> = (0..16)
+            .map(|s| slot_kv_vram_max_toks(s, 262_144, DEFAULT_KV_SLOT0_VRAM_MAX_TOKS))
+            .collect();
+        // Slot 0 (MRU, tick=30, 512K), Slot 1 (LRU, tick=10, 256K), Slot 2 (mid, tick=20, 256K).
+        let mut ticks = vec![0u64; 16];
+        ticks[0] = 30;
+        ticks[1] = 10;
+        ticks[2] = 20;
+
+        let mut pending = 0usize;
+        let mut pending_at: Option<Instant> = None;
+        let mut last_free: Option<usize> = None;
+        let hot_candidates = vec![(0, 524_288), (1, 262_144), (2, 262_144)];
+
+        // Free VRAM = 2.5 GiB (< 3.0 GiB watermark by 0.5 GiB).
+        // Slot 1 alone holds ~0.76 GiB aligned discardable bytes, enough to clear the 3.0 GiB
+        // watermark — warm Slots 2 and 0 must NOT be shotgun-evicted!
+        let chosen = reconcile_and_select_hot_kv_discards(
+            t0,
+            2 * gib + gib / 2,
+            watermark,
+            emergency,
+            ttl,
+            &[],
+            &hot_candidates,
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert_eq!(
+            chosen,
+            vec![(1, 262_144)],
+            "must evict only the oldest LRU hot slot needed to restore watermark"
+        );
+
+        // Simulate successful cudaMemDiscardBatchAsync for Slot 1: credit aligned pending bytes.
+        let slot1_bytes = slot_gddr7_aligned_discard_bytes(262_144, slot_vmax[1]);
+        pending = pending.saturating_add(slot1_bytes);
+        pending_at = Some(t0);
+        assert!(
+            slot1_bytes > gib / 2 && slot1_bytes <= slot_gddr7_kv_bytes(262_144, slot_vmax[1]),
+            "aligned discard bytes must be conservative yet exceed 0.5 GiB"
+        );
+
+        // 250 ms later: driver lazily kept free_b at 2.5 GiB. Effective free is 2.5 + 0.76 = 3.26 GiB
+        // >= 3.0 GiB, so warm Slots 0 and 2 must remain resident (sticky watermark loop fixed!).
+        let remaining_hot = vec![(0, 524_288), (2, 262_144)];
+        let t_250ms = t0 + std::time::Duration::from_millis(250);
+        let chosen_next = reconcile_and_select_hot_kv_discards(
+            t_250ms,
+            2 * gib + gib / 2,
+            watermark,
+            emergency,
+            ttl,
+            &[],
+            &remaining_hot,
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert!(
+            chosen_next.is_empty(),
+            "lazy UVM discard must not trigger sticky eviction of remaining warm hot slots"
+        );
+
+        // After TTL expires without free_b rising, stale pending credit clears and LRU Slot 2 evicts.
+        let t_expired = t0 + ttl + std::time::Duration::from_millis(10);
+        let chosen_after_ttl = reconcile_and_select_hot_kv_discards(
+            t_expired,
+            2 * gib + gib / 2,
+            watermark,
+            emergency,
+            ttl,
+            &[],
+            &remaining_hot,
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert_eq!(
+            chosen_after_ttl,
+            vec![(2, 262_144)],
+            "expired pending credit must clear so stale estimates never blind eviction"
+        );
+        assert_eq!(
+            pending, 0,
+            "expired pending credit must reset to 0"
+        );
+
+        // Emergency raw-VRAM floor (< 1.5 GiB) must bypass even fresh pending credit!
+        pending = 4 * gib;
+        pending_at = Some(t_expired);
+        let chosen_emergency = reconcile_and_select_hot_kv_discards(
+            t_expired + std::time::Duration::from_millis(100),
+            gib, // 1.0 GiB < 1.5 GiB emergency floor
+            watermark,
+            emergency,
+            ttl,
+            &[],
+            &remaining_hot,
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert_eq!(
+            chosen_emergency,
+            vec![(2, 262_144), (0, 524_288)],
+            "emergency floor must bypass fresh pending credit and evict LRU-first until watermark"
+        );
+        assert_eq!(pending, 0, "emergency floor must clear pending credit");
+
+        // Driver reclamation rise reconciles pending credit back to 0 without double-counting.
+        pending = slot1_bytes;
+        pending_at = Some(t_expired);
+        last_free = Some(2 * gib + gib / 2);
+        let chosen_after_reclaim = reconcile_and_select_hot_kv_discards(
+            t_expired + std::time::Duration::from_millis(200),
+            2 * gib + gib / 2 + slot1_bytes,
+            watermark,
+            emergency,
+            ttl,
+            &[],
+            &remaining_hot,
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert!(
+            chosen_after_reclaim.is_empty(),
+            "reclaimed free VRAM above watermark must not evict hot slots"
+        );
+        assert_eq!(
+            pending, 0,
+            "driver reclamation rise must reconcile pending_discarded_vram_bytes back to 0"
+        );
+
+        // Verify burst slot discard bytes are credited before touching any hot slot.
+        let burst = vec![(12, 32_768)]; // 24K * 3200 = ~78.6 MiB
+        let burst_bytes = slot_gddr7_aligned_discard_bytes(32_768, slot_vmax[12]);
+        let chosen_with_burst = reconcile_and_select_hot_kv_discards(
+            t_expired + std::time::Duration::from_millis(300),
+            watermark - burst_bytes / 2,
+            watermark,
+            emergency,
+            ttl,
+            &burst,
+            &remaining_hot,
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert!(
+            chosen_with_burst.is_empty(),
+            "burst slot discard covering the deficit must spare all idle hot slots"
+        );
+
+        // Verify Slot-0 512K GDDR7 ceiling + high-water debit below prefault window.
+        assert_eq!(
+            slot_gddr7_kv_bytes(GPU_PREFAULT_TOKS, slot_vmax[0]),
+            0,
+            "prefaulted window must count as 0 discardable tail bytes"
+        );
+        assert_eq!(
+            slot_gddr7_kv_bytes(1_048_576, slot_vmax[0]),
+            (524_288 - GPU_PREFAULT_TOKS) * 3_200,
+            "overflow tokens above Slot-0 512K ceiling live in host RAM, not GDDR7"
+        );
+    }
+}
 
 mod decode;
 mod dspark;

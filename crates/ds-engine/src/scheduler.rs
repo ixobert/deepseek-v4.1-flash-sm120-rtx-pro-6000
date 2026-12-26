@@ -1932,6 +1932,10 @@ impl EngineHandle {
                                             seq.engram_hist[2] = cid;
                                             seq.pos += 1;
                                             seq.rng_state = batch_rngs[bi];
+                                            if r.has_dspark() && nb <= runner_max_batch {
+                                                slot_dspark_synced[seq.seq_slot] =
+                                                    r.is_slot_mtp_synced_at(seq.seq_slot, seq.pos);
+                                            }
                                         }
                                         drop(batch_tids);
                                         drop(batch_pos);
@@ -2648,9 +2652,83 @@ fn prune_cancelled_waiting(waiting: &mut VecDeque<PendingJob>) {
     waiting.retain(|job| !job.is_cancelled());
 }
 
-/// Read Linux cgroup v2 non-reclaimable memory (`anon + kernel + shmem`) vs `memory.max` and
-/// proactively trim `prefix_cache` and `VisionLruCache` if non-reclaimable usage exceeds 75% of
-/// the cgroup ceiling, ensuring clean file page cache can never be starved to `CONSTRAINT_MEMCG` OOM.
+/// Default host `/proc/meminfo` `MemAvailable` safety floor (`20 GiB`), overridable via
+/// `DS_HOST_MEM_FLOOR_GIB` (`0` disables the host check).
+#[cfg(target_os = "linux")]
+const HOST_MEM_AVAILABLE_FLOOR_BYTES: u64 = 20 * 1024 * 1024 * 1024;
+
+#[cfg(target_os = "linux")]
+fn configured_host_mem_floor_bytes() -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        if let Ok(raw) = std::env::var("DS_HOST_MEM_FLOOR_GIB")
+            && let Ok(gib) = raw.trim().parse::<u64>()
+        {
+            return gib.saturating_mul(1_073_741_824);
+        }
+        HOST_MEM_AVAILABLE_FLOOR_BYTES
+    })
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_meminfo_available_bytes(txt: &str) -> Option<u64> {
+    txt.lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|kib| kib.parse::<u64>().ok())
+        .map(|kib| kib.saturating_mul(1024))
+}
+
+#[cfg(target_os = "linux")]
+fn read_cgroup_non_reclaimable_need(min_step_bytes: usize) -> (usize, Option<(u64, u64)>) {
+    let Ok(max_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") else {
+        return (0, None);
+    };
+    let max_trim = max_txt.trim();
+    if max_trim == "max" {
+        return (0, None);
+    }
+    let Ok(limit_bytes) = max_trim.parse::<u64>() else {
+        return (0, None);
+    };
+    if limit_bytes == 0 {
+        return (0, None);
+    }
+    let Ok(stat_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.stat") else {
+        return (0, None);
+    };
+    let mut anon = 0u64;
+    let mut kernel = 0u64;
+    let mut shmem = 0u64;
+    for line in stat_txt.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(k), Some(v)) = (parts.next(), parts.next())
+            && let Ok(val) = v.parse::<u64>()
+        {
+            match k {
+                "anon" => anon = val,
+                "kernel" => kernel = val,
+                "shmem" => shmem = val,
+                _ => {}
+            }
+        }
+    }
+    let non_reclaimable = anon.saturating_add(kernel).saturating_add(shmem);
+    let threshold = (limit_bytes / 4).saturating_mul(3); // 75% of cgroup memory.max
+    if non_reclaimable > threshold {
+        let need = usize::try_from(non_reclaimable - threshold)
+            .unwrap_or(usize::MAX)
+            .max(min_step_bytes);
+        (need, Some((non_reclaimable, limit_bytes)))
+    } else {
+        (0, None)
+    }
+}
+
+/// Read both Linux cgroup v2 non-reclaimable memory (`anon + kernel + shmem` vs 75% of
+/// `memory.max`) AND host `/proc/meminfo` `MemAvailable` (vs `DS_HOST_MEM_FLOOR_GIB`, default
+/// `20 GiB`). When either guard triggers, proactively evict `VisionLruCache` FIRST (cheap ~60 ms
+/// re-encode) and `prefix_cache` second so clean Engram file page cache is never starved to OOM.
 fn enforce_cgroup_memory_headroom(
     runner: &mut Gb300ModelRunner,
     prefix_bytes: usize,
@@ -2658,61 +2736,68 @@ fn enforce_cgroup_memory_headroom(
 ) {
     #[cfg(target_os = "linux")]
     {
-        let Ok(max_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.max") else {
-            return;
-        };
-        let max_trim = max_txt.trim();
-        if max_trim == "max" {
+        const MIN_RECLAIM_STEP_BYTES: usize = 512 * 1024 * 1024;
+        if prefix_bytes == 0 && vision_bytes == 0 {
             return;
         }
-        let Ok(limit_bytes) = max_trim.parse::<u64>() else {
-            return;
-        };
-        if limit_bytes == 0 {
-            return;
+
+        let (cgroup_need, cgroup_info) = read_cgroup_non_reclaimable_need(MIN_RECLAIM_STEP_BYTES);
+
+        let mut host_need = 0usize;
+        let mut host_info: Option<(u64, u64)> = None;
+        let host_floor = configured_host_mem_floor_bytes();
+        if host_floor > 0
+            && let Ok(meminfo_txt) = std::fs::read_to_string("/proc/meminfo")
+            && let Some(avail_bytes) = parse_meminfo_available_bytes(&meminfo_txt)
+            && avail_bytes < host_floor
+        {
+            host_need = usize::try_from(host_floor - avail_bytes)
+                .unwrap_or(usize::MAX)
+                .max(MIN_RECLAIM_STEP_BYTES);
+            host_info = Some((avail_bytes, host_floor));
         }
-        let Ok(stat_txt) = std::fs::read_to_string("/sys/fs/cgroup/memory.stat") else {
-            return;
-        };
-        let mut anon = 0u64;
-        let mut kernel = 0u64;
-        let mut shmem = 0u64;
-        for line in stat_txt.lines() {
-            let mut parts = line.split_whitespace();
-            if let (Some(k), Some(v)) = (parts.next(), parts.next())
-                && let Ok(val) = v.parse::<u64>()
-            {
-                match k {
-                    "anon" => anon = val,
-                    "kernel" => kernel = val,
-                    "shmem" => shmem = val,
-                    _ => {}
-                }
-            }
-        }
-        let non_reclaimable = anon.saturating_add(kernel).saturating_add(shmem);
-        let threshold = (limit_bytes / 4).saturating_mul(3); // 75% of cgroup memory.max
-        if non_reclaimable > threshold {
-            let need_reclaim =
-                usize::try_from(non_reclaimable - threshold).unwrap_or(usize::MAX).max(512 * 1024 * 1024);
-            let target_prefix = prefix_bytes.saturating_sub(need_reclaim);
-            let evicted_prefix = runner.evict_prefix_cache_under_pressure(target_prefix);
-            let prefix_after = runner.prefix_cache_resident_bytes();
-            let reclaimed_prefix = prefix_bytes.saturating_sub(prefix_after);
-            let rem_need = need_reclaim.saturating_sub(reclaimed_prefix);
-            let evicted_vision = if rem_need > 0 && vision_bytes > 0 {
-                let target_vision = vision_bytes.saturating_sub(rem_need);
+
+        let need_reclaim = cgroup_need.max(host_need);
+        if need_reclaim > 0 {
+            // Evict VisionLruCache FIRST (cheap ~60 ms re-encode), then prefix_cache for any
+            // remaining deficit (preserving expensive 100K+ KV prefixes whenever possible).
+            let evicted_vision = if vision_bytes > 0 {
+                let target_vision = vision_bytes.saturating_sub(need_reclaim);
                 runner.evict_vision_cache_under_pressure(target_vision)
             } else {
                 0
             };
-            if evicted_prefix > 0 || evicted_vision > 0 {
+            let vision_after = runner.vision_cache_resident_bytes();
+            let reclaimed_vision = vision_bytes.saturating_sub(vision_after);
+            let rem_need = need_reclaim.saturating_sub(reclaimed_vision);
+            let evicted_prefix = if rem_need > 0 && prefix_bytes > 0 {
+                let target_prefix = prefix_bytes.saturating_sub(rem_need);
+                runner.evict_prefix_cache_under_pressure(target_prefix)
+            } else {
+                0
+            };
+            if evicted_vision > 0 || evicted_prefix > 0 {
+                let trigger = match (cgroup_need > 0, host_need > 0) {
+                    (true, true) => "cgroup+host_mem_available",
+                    (true, false) => "cgroup",
+                    (false, true) => "host_mem_available",
+                    (false, false) => "none",
+                };
                 tracing::warn!(
-                    evicted_prefix,
+                    trigger,
                     evicted_vision,
-                    non_reclaimable_gib = format_args!("{:.2}", crate::nums::wide_f64(non_reclaimable) / 1_073_741_824.0),
-                    limit_gib = format_args!("{:.2}", crate::nums::wide_f64(limit_bytes) / 1_073_741_824.0),
-                    "Cgroup memory pressure guard evicted host caches to preserve Engram page cache"
+                    evicted_prefix,
+                    need_reclaim_mib =
+                        format_args!("{:.1}", size_f64(need_reclaim) / 1_048_576.0),
+                    cgroup_non_reclaimable_gib =
+                        cgroup_info.map(|(nr, _)| wide_f64(nr) / 1_073_741_824.0),
+                    cgroup_limit_gib =
+                        cgroup_info.map(|(_, lim)| wide_f64(lim) / 1_073_741_824.0),
+                    host_mem_available_gib =
+                        host_info.map(|(av, _)| wide_f64(av) / 1_073_741_824.0),
+                    host_mem_floor_gib =
+                        host_info.map(|(_, fl)| wide_f64(fl) / 1_073_741_824.0),
+                    "Memory pressure guard evicted host caches (vision first, then prefix)"
                 );
             }
         }
@@ -4741,6 +4826,21 @@ mod tests {
             free_slots.into_iter().collect::<Vec<_>>(),
             vec![0],
             "sequence slot must be returned to free_slots"
+        );
+    }
+
+    #[test]
+    fn test_parse_meminfo_available_bytes() {
+        let sample = "MemTotal:       263842456 kB\nMemFree:        12345678 kB\nMemAvailable:   16777216 kB\n";
+        assert_eq!(
+            parse_meminfo_available_bytes(sample),
+            Some(16_777_216 * 1024),
+            "MemAvailable KiB must parse cleanly to bytes"
+        );
+        assert_eq!(
+            parse_meminfo_available_bytes("MemTotal: 1024 kB\n"),
+            None,
+            "missing MemAvailable line must return None"
         );
     }
 }

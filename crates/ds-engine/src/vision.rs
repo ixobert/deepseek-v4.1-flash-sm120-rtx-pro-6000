@@ -5,8 +5,8 @@
 //! compact final aligned image embeddings (`aligner_uva`, <=10 MiB) and delimiter vectors live
 //! in portable pinned UVA (`UvaPinnedBuf`) so all TP ranks can inject them at Layer 0.
 
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Weak};
 
 use anyhow::{Context, Result, ensure};
 use ds_config::ds41;
@@ -18,8 +18,8 @@ use crate::alined::alined_slice;
 use crate::nums::{count_i32, size_f32};
 
 const DEFAULT_VISION_CACHE_MAX_ENTRIES: usize = 2048;
-const DEFAULT_VISION_CACHE_MAX_MIB: usize = 20 * 1024; // 20 GiB pageable host RAM budget (0 pinned mlock!)
-const VISION_STAGING_POOL_CAP: usize = 16; // <= 160.3 MiB reusable portable pinned staging pool
+const DEFAULT_VISION_CACHE_MAX_MIB: usize = 2 * 1024; // 2 GiB pageable host RAM budget (0 pinned mlock!)
+const VISION_STAGING_POOL_CAP: usize = 32; // <= 320.6 MiB lazy reusable portable pinned staging pool
 const VISION_STAGING_BUF_U16S: usize = ds41::VISION_MAX_IMAGE_TOKENS * ds41::HIDDEN_SIZE; // 5,242,880 u16s = 10 MiB
 const VISION_STAGING_SPAN_CAP: usize = 4096; // covers max image span (<=2050 tokens): 4 KiB types + 16 KiB idxs
 
@@ -190,13 +190,13 @@ pub fn image_content_hash(img: &PreparedImage) -> [u64; 2] {
         h0 = (h0 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
         h1 = mix64(h1.rotate_left(17) ^ v.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     };
-    feed(img.n_vit_h as u64);
-    feed(img.n_vit_w as u64);
-    feed(img.n_llm_h as u64);
-    feed(img.n_llm_w as u64);
-    feed(img.patches_bf16.len() as u64);
-    feed(img.types.len() as u64);
-    feed(img.img_idxs.len() as u64);
+    feed(u64::try_from(img.n_vit_h).unwrap_or(u64::MAX));
+    feed(u64::try_from(img.n_vit_w).unwrap_or(u64::MAX));
+    feed(u64::try_from(img.n_llm_h).unwrap_or(u64::MAX));
+    feed(u64::try_from(img.n_llm_w).unwrap_or(u64::MAX));
+    feed(u64::try_from(img.patches_bf16.len()).unwrap_or(u64::MAX));
+    feed(u64::try_from(img.types.len()).unwrap_or(u64::MAX));
+    feed(u64::try_from(img.img_idxs.len()).unwrap_or(u64::MAX));
     for chunk in img.patches_bf16.chunks(4) {
         let mut word = 0u64;
         for (i, &u) in chunk.iter().enumerate() {
@@ -315,11 +315,15 @@ impl VisionLruCache {
             .and_then(|s| s.parse::<usize>().ok())
             .filter(|&v| v > 0)
             .unwrap_or(DEFAULT_VISION_CACHE_MAX_MIB);
+        Self::with_limits(max_entries, max_mib.saturating_mul(1024 * 1024))
+    }
+
+    fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: VecDeque::with_capacity(max_entries.min(2048)),
             total_bytes: 0,
             max_entries,
-            max_bytes: max_mib.saturating_mul(1024 * 1024),
+            max_bytes,
         }
     }
 
@@ -331,7 +335,19 @@ impl VisionLruCache {
         Some(out)
     }
 
-    fn insert(&mut self, key: [u64; 2], data: Arc<CachedImageData>, bytes: usize) {
+    fn touch(&mut self, key: [u64; 2]) {
+        if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key)
+            && let Some(entry) = self.entries.remove(pos)
+        {
+            self.entries.push_back(entry);
+        }
+    }
+
+    fn insert(&mut self, key: [u64; 2], data: Arc<CachedImageData>, bytes: usize) -> usize {
+        if self.max_entries == 0 || bytes > self.max_bytes {
+            return 0;
+        }
+        let mut evicted = 0usize;
         if let Some(pos) = self.entries.iter().position(|(k, _, _)| *k == key)
             && let Some((_, _, old_bytes)) = self.entries.remove(pos)
         {
@@ -343,12 +359,12 @@ impl VisionLruCache {
         {
             if let Some((_, _, old_bytes)) = self.entries.pop_front() {
                 self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                evicted += 1;
             }
         }
-        if bytes <= self.max_bytes {
-            self.total_bytes = self.total_bytes.saturating_add(bytes);
-            self.entries.push_back((key, data, bytes));
-        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
+        self.entries.push_back((key, data, bytes));
+        evicted
     }
 
     fn evict_to_bytes(&mut self, target_bytes: usize) -> usize {
@@ -361,6 +377,21 @@ impl VisionLruCache {
         }
         evicted
     }
+}
+
+/// Upgrade a currently-live weak entry for `key` if another in-flight request holds the same
+/// pinned UVA encoding.
+fn lookup_live_weak<T>(map: &HashMap<[u64; 2], Weak<T>>, key: [u64; 2]) -> Option<Arc<T>> {
+    map.get(&key).and_then(Weak::upgrade)
+}
+
+/// Record a weak reference to a live `Arc<T>`, pruning dead entries whenever the table grows past
+/// 64 entries so memory stays bounded.
+fn record_live_weak<T>(map: &mut HashMap<[u64; 2], Weak<T>>, key: [u64; 2], data: &Arc<T>) {
+    if map.len() > 64 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    map.insert(key, Arc::downgrade(data));
 }
 
 struct VisionBlockWeights {
@@ -436,9 +467,11 @@ pub struct VisionState {
     pub image_newline: Arc<UvaPinnedBuf<u16>>,
     /// Reusable bump arena for the transient `ViT` and Aligner buffers in GPU 0 GDDR7.
     arena: parking_lot::Mutex<VisionScratchArena>,
-    /// Small reusable portable pinned staging pool (<=160.3 MiB) for active in-flight images (H3/HIGH-1).
+    /// Small lazily-allocated reusable portable pinned staging pool (<=320.6 MiB) for active in-flight images (H3/HIGH-1).
     staging_pool: Arc<parking_lot::Mutex<Vec<VisionStagingSlot>>>,
-    /// Bounded LRU cache of encoded image embeddings in pageable host RAM (default 2048 entries / 20 GiB).
+    /// Weak index of currently live pinned UVA encodings keyed by content hash (0 staging slots, 0 memcpy on hit!).
+    live_encoded: parking_lot::Mutex<HashMap<[u64; 2], Weak<EncodedImageData>>>,
+    /// Bounded LRU cache of encoded image embeddings in pageable host RAM (default 2048 entries / 2 GiB).
     cache: parking_lot::Mutex<VisionLruCache>,
 }
 
@@ -564,6 +597,7 @@ impl VisionState {
             staging_pool: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(
                 VISION_STAGING_POOL_CAP,
             ))),
+            live_encoded: parking_lot::Mutex::new(HashMap::new()),
             cache: parking_lot::Mutex::new(VisionLruCache::new()),
         }))
     }
@@ -575,7 +609,11 @@ impl VisionState {
 
     /// Evict oldest cached image embeddings until `VisionLruCache` is at or below `target_bytes`.
     pub fn evict_cache_to_bytes(&self, target_bytes: usize) -> usize {
-        self.cache.lock().evict_to_bytes(target_bytes)
+        let evicted = self.cache.lock().evict_to_bytes(target_bytes);
+        if evicted > 0 {
+            crate::model::trim_glibc_heap();
+        }
+        evicted
     }
 
     /// Encode one `PreparedImage` through the 32-layer `ViT` + 3x3 Aligner on GB300 SM103
@@ -600,21 +638,37 @@ impl VisionState {
     )]
     pub fn encode_image(&self, img: &PreparedImage, stream: &CudaStream) -> Result<EncodedImage> {
         let key = image_content_hash(img);
-        if let Some(cached) = self.cache.lock().get(key) {
-            let mut staging =
-                PooledVisionUva::acquire(&self.staging_pool, cached.aligner.len(), cached.span_len)?;
+        // Fast path 1: already live in portable pinned UVA (0 staging slots, 0 memcpy!).
+        let live_hit = lookup_live_weak(&self.live_encoded.lock(), key);
+        if let Some(data) = live_hit {
+            self.cache.lock().touch(key);
+            return Ok(EncodedImage {
+                start: img.start,
+                data,
+            });
+        }
+        // Fast path 2: present in pageable `VisionLruCache`, not currently live in pinned UVA.
+        let cached_hit = self.cache.lock().get(key);
+        if let Some(cached) = cached_hit {
+            let mut staging = PooledVisionUva::acquire(
+                &self.staging_pool,
+                cached.aligner.len(),
+                cached.span_len,
+            )?;
             staging.aligner_mut_slice()[..cached.aligner.len()].copy_from_slice(&cached.aligner);
             staging.types_mut_slice()[..cached.span_len].copy_from_slice(&cached.types);
             staging.img_idxs_mut_slice()[..cached.span_len].copy_from_slice(&cached.img_idxs);
+            let data = Arc::new(EncodedImageData {
+                span_len: cached.span_len,
+                staging,
+                image_start: Arc::clone(&self.image_start),
+                image_end: Arc::clone(&self.image_end),
+                image_newline: Arc::clone(&self.image_newline),
+            });
+            record_live_weak(&mut self.live_encoded.lock(), key, &data);
             return Ok(EncodedImage {
                 start: img.start,
-                data: Arc::new(EncodedImageData {
-                    span_len: cached.span_len,
-                    staging,
-                    image_start: Arc::clone(&self.image_start),
-                    image_end: Arc::clone(&self.image_end),
-                    image_newline: Arc::clone(&self.image_newline),
-                }),
+                data,
             });
         }
         let n_h = img.n_vit_h;
@@ -641,7 +695,7 @@ impl VisionState {
         let mut sync_guard = StreamSyncGuard::new(stream);
         arena.reset();
         let patches_ptr = arena.bump(img.patches_bf16.len())?;
-        let patch_bytes = std::mem::size_of_val(img.patches_bf16.as_slice());
+        let patch_bytes = std::mem::size_of_val(img.patches_bf16.as_ref());
         if patch_bytes > 0 {
             check_cuda(
                 // SAFETY: `patches_ptr` is a valid device slice of `patch_bytes` inside `arena`,
@@ -1069,10 +1123,13 @@ impl VisionState {
         let cached = Arc::new(CachedImageData {
             span_len,
             aligner: staging.aligner_slice()[..out_elems].to_vec(),
-            types: img.types.clone(),
-            img_idxs: img.img_idxs.clone(),
+            types: img.types.to_vec(),
+            img_idxs: img.img_idxs.to_vec(),
         });
-        self.cache.lock().insert(key, cached, entry_bytes);
+        let evicted = self.cache.lock().insert(key, cached, entry_bytes);
+        if evicted > 0 {
+            crate::model::trim_glibc_heap();
+        }
 
         let data = Arc::new(EncodedImageData {
             span_len,
@@ -1081,6 +1138,7 @@ impl VisionState {
             image_end: Arc::clone(&self.image_end),
             image_newline: Arc::clone(&self.image_newline),
         });
+        record_live_weak(&mut self.live_encoded.lock(), key, &data);
 
         Ok(EncodedImage {
             start: img.start,
@@ -1298,5 +1356,108 @@ mod tests {
         assert_eq!(clamp_outside_image_spans(120, &[img_a, img_c]), 100);
         assert_eq!(clamp_outside_image_spans(150, &[img_a, img_c]), 150);
         assert_eq!(clamp_outside_image_spans(319, &[img_a, img_c]), 250);
+    }
+
+    #[test]
+    fn vision_lru_cache_default_cap_and_eviction_counts() {
+        use std::sync::Arc;
+
+        use super::{
+            CachedImageData, DEFAULT_VISION_CACHE_MAX_MIB, VISION_STAGING_POOL_CAP, VisionLruCache,
+        };
+
+        assert_eq!(DEFAULT_VISION_CACHE_MAX_MIB, 2 * 1024, "default cache cap must be 2 GiB");
+        assert_eq!(VISION_STAGING_POOL_CAP, 32, "lazy staging pool cap must be 32");
+
+        let dummy = |tag: u16| {
+            Arc::new(CachedImageData {
+                span_len: 1,
+                aligner: vec![tag],
+                types: vec![0],
+                img_idxs: vec![-1],
+            })
+        };
+
+        let mut cache = VisionLruCache::with_limits(3, 100);
+        for k in 1..=3u64 {
+            assert_eq!(
+                cache.insert([k, 0], dummy(u16::try_from(k).expect("small key")), 30),
+                0,
+                "inserting key {k} under budget must evict 0 entries"
+            );
+        }
+        assert_eq!(cache.total_bytes, 90, "total cached bytes must be 90");
+
+        // Promote key 1 to MRU so order becomes [2, 3, 1].
+        cache.touch([1, 0]);
+
+        // Inserting 50-byte key 4 must evict key 2 and key 3 (90 - 30 - 30 + 50 = 80 <= 100).
+        assert_eq!(
+            cache.insert([4, 0], dummy(4), 50),
+            2,
+            "inserting key 4 must evict the 2 oldest entries to fit byte cap"
+        );
+        assert_eq!(cache.total_bytes, 80, "total bytes must be 80 after evictions");
+        assert!(cache.get([2, 0]).is_none(), "LRU key 2 must have been evicted");
+        assert!(cache.get([3, 0]).is_none(), "second-oldest key 3 must have been evicted");
+        assert!(cache.get([1, 0]).is_some(), "touched key 1 must remain resident");
+        assert!(cache.get([4, 0]).is_some(), "newly inserted key 4 must remain resident");
+
+        // Oversized entry (> max_bytes) must return 0 and preserve existing entries.
+        assert_eq!(cache.insert([9, 0], dummy(9), 150), 0, "oversized entry must evict 0");
+        assert_eq!(cache.total_bytes, 80, "oversized insert must leave bytes untouched");
+
+        // Order is now [1, 4] because get([4, 0]) ran after get([1, 0]).
+        assert_eq!(cache.evict_to_bytes(50), 1, "evict_to_bytes(50) must evict key 1");
+        assert_eq!(cache.total_bytes, 50, "remaining bytes must equal 50");
+        assert!(cache.get([1, 0]).is_none(), "older key 1 must be evicted first");
+        assert!(cache.get([4, 0]).is_some(), "newest key 4 must survive evict_to_bytes");
+    }
+
+    #[test]
+    fn live_weak_index_deduplicates_and_prunes_dead_entries() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Weak};
+
+        use super::{lookup_live_weak, record_live_weak};
+
+        let mut live: HashMap<[u64; 2], Weak<usize>> = HashMap::new();
+        let key_a = [0xaa, 0xbb];
+        let held = Arc::new(42usize);
+        record_live_weak(&mut live, key_a, &held);
+
+        let shared = lookup_live_weak(&live, key_a).expect("live weak entry must upgrade");
+        assert!(
+            Arc::ptr_eq(&held, &shared),
+            "upgraded live entry must share the exact same Arc allocation"
+        );
+        drop(shared);
+        drop(held);
+        assert!(
+            lookup_live_weak(&live, key_a).is_none(),
+            "dropped Arc must no longer upgrade from live weak index"
+        );
+
+        // Starting with 1 dead entry (`key_a`) + 1 live survivor, inserting 64 transient entries
+        // pushes len to 65 right before `i = 63`, triggering `retain` so only the survivor + last
+        // entry remain (`len == 2`).
+        let survivor_key = [999, 1];
+        let survivor = Arc::new(7usize);
+        record_live_weak(&mut live, survivor_key, &survivor);
+        for i in 0..64u64 {
+            let transient = Arc::new(usize::try_from(i).expect("small test index fits usize"));
+            record_live_weak(&mut live, [i, 123], &transient);
+        }
+        assert_eq!(
+            live.len(),
+            2,
+            "dead weak entries must be pruned once table grows past 64 entries"
+        );
+        let upgraded = lookup_live_weak(&live, survivor_key)
+            .expect("live survivor must remain upgradable after pruning");
+        assert!(
+            Arc::ptr_eq(&survivor, &upgraded),
+            "survivor must still point to original Arc after pruning"
+        );
     }
 }

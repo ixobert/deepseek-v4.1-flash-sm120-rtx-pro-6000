@@ -110,8 +110,10 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
             let id = &p["/v1/models/".len()..];
             DispatchResult::Response(get_model(&state, id))
         }
-        ("POST", "/v1/responses") => create_response_route(&state, &req.body),
-        ("POST", "/v1/chat/completions") => chat::create_chat_completion_route(&state, &req.body),
+        ("POST", "/v1/responses") => create_response_route(&state, &req.body).await,
+        ("POST", "/v1/chat/completions") => {
+            chat::create_chat_completion_route(&state, &req.body).await
+        }
         ("POST", "/v1/decisions" | "/v1/systemone") => {
             if decision::targets_legacy_d1_sidecar(&req.body) {
                 d1_proxy::forward_decision_route(&req.path, req.body).await
@@ -236,39 +238,149 @@ fn tokenize_prompt(
     }
 }
 
+/// Number of dedicated OS threads for CPU image decoding, remote HTTP fetch, and resizing.
+const IMAGE_DECODE_WORKERS: usize = 4;
+/// Bounded queue depth for pending image decode jobs awaiting a worker thread.
+const IMAGE_DECODE_QUEUE_CAP: usize = 64;
+
+type ImageDecodeResult = std::result::Result<ds_frontend::vision::PreparedImage, HttpResponse>;
+
+struct ImageDecodeJob {
+    url: String,
+    reply: flume::Sender<ImageDecodeResult>,
+}
+
+/// Dedicated bounded OS worker pool keeping CPU image decode/resize and remote fetches off
+/// `monoio` `io_uring` worker threads.
+struct ImageDecodePool {
+    tx: flume::Sender<ImageDecodeJob>,
+}
+
+impl Debug for ImageDecodePool {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ImageDecodePool")
+            .field("queued", &self.tx.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ImageDecodePool {
+    fn spawn() -> Self {
+        let (tx, rx) = flume::bounded::<ImageDecodeJob>(IMAGE_DECODE_QUEUE_CAP);
+        for idx in 0..IMAGE_DECODE_WORKERS {
+            let worker_rx = rx.clone();
+            std::thread::Builder::new()
+                .name(format!("ds-img-decode-{idx}"))
+                .spawn(move || {
+                    let cache = ds_frontend::global_prepared_image_cache();
+                    while let Ok(job) = worker_rx.recv() {
+                        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                            || cache.decode_and_preprocess_cached(&job.url),
+                        )) {
+                            Ok(Ok(img)) => Ok(img),
+                            Ok(Err(e)) => Err(error_response(
+                                400,
+                                format!("{e:#}"),
+                                "invalid_request_error",
+                                Some("input"),
+                                "invalid_image",
+                            )),
+                            Err(_) => {
+                                tracing::error!("image decode worker caught panic; keeping worker alive");
+                                Err(error_response(
+                                    500,
+                                    "image decode failed unexpectedly".to_owned(),
+                                    "server_error",
+                                    Some("input"),
+                                    "image_decode_panic",
+                                ))
+                            }
+                        };
+                        let _ = job.reply.send(result);
+                    }
+                })
+                .expect("spawn image decode worker thread");
+        }
+        Self { tx }
+    }
+
+    async fn submit(
+        &self,
+        url: String,
+    ) -> std::result::Result<flume::Receiver<ImageDecodeResult>, HttpResponse> {
+        let (reply_tx, reply_rx) = flume::bounded(1);
+        self.tx
+            .send_async(ImageDecodeJob {
+                url,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                error_response(
+                    500,
+                    "image decode worker pool unavailable",
+                    "server_error",
+                    None,
+                    "image_decode_error",
+                )
+            })?;
+        Ok(reply_rx)
+    }
+}
+
+fn image_decode_pool() -> &'static ImageDecodePool {
+    static POOL: std::sync::OnceLock<ImageDecodePool> = std::sync::OnceLock::new();
+    POOL.get_or_init(ImageDecodePool::spawn)
+}
+
+enum ImageDecodeSlot {
+    Ready(ds_frontend::vision::PreparedImage),
+    Pending(flume::Receiver<ImageDecodeResult>),
+}
+
 /// Decode/preprocess every requested image and expand the image placeholders in the prompt.
+///
+/// Repeated inline images hit [`ds_frontend::global_prepared_image_cache`] synchronously with zero
+/// thread-pool hop; cache misses and remote `http(s)://` fetches run in parallel on the dedicated
+/// OS [`ImageDecodePool`] so `monoio` worker threads never block.
 ///
 /// Returns the image placeholders expanded into `prompt_tokens` plus the prepared images
 /// (each carrying its first token position), or the mapped 400 response.
-fn expand_images(
+async fn expand_images(
     req: &ResponsesRequest,
     prompt_tokens: &mut Vec<u32>,
 ) -> std::result::Result<Vec<ds_frontend::vision::PreparedImage>, HttpResponse> {
     let image_urls = req.collect_image_urls();
-    let mut prepared_images = Vec::with_capacity(image_urls.len());
     if image_urls.is_empty() {
-        return Ok(prepared_images);
+        return Ok(Vec::new());
     }
-    for url in &image_urls {
-        let bytes = ds_frontend::decode_image_url(url).map_err(|e| {
-            error_response(
-                400,
-                format!("invalid image input: {e:#}"),
-                "invalid_request_error",
-                Some("input"),
-                "invalid_image",
-            )
-        })?;
-        let img = ds_frontend::preprocess_image_bytes(&bytes).map_err(|e| {
-            error_response(
-                400,
-                format!("failed to decode/preprocess image: {e:#}"),
-                "invalid_request_error",
-                Some("input"),
-                "invalid_image",
-            )
-        })?;
-        prepared_images.push(img);
+    let cache = ds_frontend::global_prepared_image_cache();
+    let mut slots = Vec::with_capacity(image_urls.len());
+    for url in image_urls {
+        if let Some(img) = cache.lookup_inline_url(&url) {
+            slots.push(ImageDecodeSlot::Ready(img));
+        } else {
+            let reply_rx = image_decode_pool().submit(url).await?;
+            slots.push(ImageDecodeSlot::Pending(reply_rx));
+        }
+    }
+    let mut prepared_images = Vec::with_capacity(slots.len());
+    for slot in slots {
+        match slot {
+            ImageDecodeSlot::Ready(img) => prepared_images.push(img),
+            ImageDecodeSlot::Pending(reply_rx) => {
+                let img = reply_rx.recv_async().await.map_err(|_| {
+                    error_response(
+                        500,
+                        "image decode worker terminated unexpectedly",
+                        "server_error",
+                        None,
+                        "image_decode_error",
+                    )
+                })??;
+                prepared_images.push(img);
+            }
+        }
     }
     let placeholder_count = prompt_tokens
         .iter()
@@ -388,7 +500,7 @@ fn validate_request_controls(
 
 /// Shared request validation, arena prompt formatting, admission bounds check, and engine
 /// submission used by both `POST /v1/responses` and `POST /v1/chat/completions`.
-pub(crate) fn prepare_generation(
+pub(crate) async fn prepare_generation(
     state: &AppState,
     req: &ResponsesRequest,
     request_id: String,
@@ -419,7 +531,7 @@ pub(crate) fn prepare_generation(
     } else {
         None
     };
-    let prepared_images = expand_images(req, &mut prompt_tokens)?;
+    let prepared_images = expand_images(req, &mut prompt_tokens).await?;
 
     let prompt_len = prompt_tokens.len();
     let available_output = ds_engine::available_output_tokens(state.engine.mode(), prompt_len);
@@ -732,7 +844,7 @@ fn get_model(state: &AppState, id: &str) -> HttpResponse {
     )
 }
 
-fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
+async fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
     let trace_body = ds_engine::trace_elapsed_ms()
         .map(|ms| (ms, String::from_utf8_lossy(body).into_owned()));
     // ARM64 NEON SIMD JSON parsing via sonic-rs directly on the HTTP body buffer!
@@ -767,7 +879,7 @@ fn create_response_route(state: &AppState, body: &[u8]) -> DispatchResult {
         prompt_tokens: prompt_tokens_len,
         thinking_enabled,
         has_tools,
-    } = match prepare_generation(state, &req, response_id.clone()) {
+    } = match prepare_generation(state, &req, response_id.clone()).await {
         Ok(v) => v,
         Err(resp) => return DispatchResult::Response(resp),
     };

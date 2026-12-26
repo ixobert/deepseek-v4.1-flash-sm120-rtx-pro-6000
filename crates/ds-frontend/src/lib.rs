@@ -11,4 +11,7 @@ pub use parser::{DeepSeekV41OutputParser, ParseTools, ParsedEvent, Thinking};
 pub use template::{FormattedPrompt, format_deepseek_v41_prompt, validate_v41_reasoning_effort};
 pub use tokenizer::{DeepSeekTokenizer, IncrementalDecoder, SpecialTok};
 pub use types::*;
-pub use vision::{PreparedImage, decode_image_url, preprocess_image_bytes};
+pub use vision::{
+    PreparedImage, PreparedImageCache, decode_image_url, global_prepared_image_cache,
+    preprocess_image_bytes,
+};

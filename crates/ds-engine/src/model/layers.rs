@@ -1333,6 +1333,13 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
+    /// Reports whether a `real_kv` decode/verify step of `b` tokens overlaps `DSpark` MTP KV
+    /// seeding on `aux_stream` behind Layer 39's LM head (both eager and captured CUDA graphs).
+    #[inline]
+    pub(super) fn real_step_overlaps_dspark_seed(&self, b: usize) -> bool {
+        self.dspark.is_some() && (1..=self.scratch.max_batch).contains(&b)
+    }
+
     /// Record the post-MoE portion of layer `lid` (cross-layer fused P2P `AllReduce` + `hc_post` + `next_attn_norm` / `final_norm`!).
     #[expect(
         clippy::fn_params_excessive_bools,
@@ -1614,8 +1621,7 @@ impl Gb300ModelRunner {
             // Overlap DSpark-5 KV seeding on aux_stream completely behind Layer 39 lm_head!
             // Enabled for all b in 1..=max_batch so B=3..16 batched DSpark verify (`total_toks <= 32`)
             // and transient C=17..32 bursts keep DSpark KV 100% synced at all times!
-            let overlap_dspark_seed =
-                real_kv && self.dspark.is_some() && (1..=self.scratch.max_batch).contains(&b);
+            let overlap_dspark_seed = real_kv && self.real_step_overlaps_dspark_seed(b);
             if overlap_dspark_seed {
                 let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
                 self.ev_fork_shared.record(stream)?;

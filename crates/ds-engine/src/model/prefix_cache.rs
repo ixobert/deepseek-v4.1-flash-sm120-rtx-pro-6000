@@ -4,26 +4,26 @@ use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::count_i32;
 use crate::vision::{ImageSpanKey, clamp_outside_image_spans, multimodal_common_prefix_len};
 
-use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, prefix_cache_max_bytes, trim_glibc_heap, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4};
+use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, alloc_u16_uninit_cap_thp, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, prefix_cache_max_bytes, trim_glibc_heap, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4, ptr_usize, should_capture_win_block};
 
 /// Exact resident host RAM bytes of `cache` plus a candidate snapshot, deduplicating shared
 /// `Arc<WindowBlock>` allocations so multi-turn conversations aren't evicted prematurely.
 pub(super) fn prefix_cache_unique_bytes(
     cache: &[(Arc<PrefixSnapshot>, u64)],
     extra_non_block_bytes: usize,
-    extra_blocks: &[Arc<WindowBlock>],
+    extra_blocks: &[(usize, Arc<WindowBlock>)],
 ) -> usize {
     let mut total = extra_non_block_bytes;
     let mut seen_blocks: HashSet<usize> = HashSet::with_capacity(256);
-    for blk in extra_blocks {
-        if seen_blocks.insert(Arc::as_ptr(blk) as usize) {
+    for (_, blk) in extra_blocks {
+        if seen_blocks.insert(ptr_usize(Arc::as_ptr(blk))) {
             total = total.saturating_add(blk.approx_bytes);
         }
     }
     for (sn, _) in cache {
         total = total.saturating_add(sn.non_block_bytes);
-        for blk in &sn.window_blocks {
-            if seen_blocks.insert(Arc::as_ptr(blk) as usize) {
+        for (_, blk) in &sn.window_blocks {
+            if seen_blocks.insert(ptr_usize(Arc::as_ptr(blk))) {
                 total = total.saturating_add(blk.approx_bytes);
             }
         }
@@ -31,19 +31,53 @@ pub(super) fn prefix_cache_unique_bytes(
     total
 }
 
-/// Compute the largest valid partial-prefix restore length `<= lcp` satisfying all invariants:
-/// 1. `pos % 2 == 0` (ratio-2 compressor pairs complete, zero live `comp_{kv,sc}_state`),
-/// 2. `pos` never lands strictly inside any image span of either snapshot or target prompt
-///    (even across adjacent odd-boundary images),
-/// 3. Either `[pos - 128 .. pos)` lies strictly inside the snapshot's valid tail-ring range
-///    `[tail_valid_from .. slen)`, OR `pos <= blk_cov` (covered by `snap.window_blocks`).
-pub(crate) fn compute_partial_prefix_restore_len(
+/// Shared zero-allocation core for partial-prefix restore length computation, operating on any
+/// sorted strictly-ascending sequence of captured `block_idx` checkpoints.
+fn compute_partial_prefix_restore_len_by(
     lcp: usize,
     tail_valid_from: usize,
-    blk_cov: usize,
+    n_blocks: usize,
+    block_at: impl Fn(usize) -> usize,
     snap_images: &[ImageSpanKey],
     prompt_images: &[ImageSpanKey],
 ) -> usize {
+    let has_block = |target: usize| -> bool {
+        let mut lo = 0usize;
+        let mut hi = n_blocks;
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            match block_at(mid).cmp(&target) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    };
+    let prev_checkpoint_end_below = |pos: usize| -> usize {
+        if pos == 0 || n_blocks == 0 {
+            return 0;
+        }
+        // Largest `b` in checkpoints with `(b + 1) * PREFIX_WIN_BLOCK < pos`,
+        // i.e. `b < (pos - 1) / PREFIX_WIN_BLOCK`.
+        let limit = (pos - 1) / PREFIX_WIN_BLOCK;
+        let mut lo = 0usize;
+        let mut hi = n_blocks;
+        while lo < hi {
+            let mid = lo.midpoint(hi);
+            if block_at(mid) < limit {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if lo == 0 {
+            0
+        } else {
+            (block_at(lo - 1) + 1) * PREFIX_WIN_BLOCK
+        }
+    };
+
     let mut pos = lcp;
     loop {
         let prev = pos;
@@ -51,14 +85,66 @@ pub(crate) fn compute_partial_prefix_restore_len(
         pos = clamp_outside_image_spans(pos, snap_images);
         pos = clamp_outside_image_spans(pos, prompt_images);
         pos &= !1;
-        let in_tail_ring = pos.saturating_sub(PREFIX_WIN_BLOCK) >= tail_valid_from;
-        if !in_tail_ring && pos > blk_cov {
-            pos = blk_cov;
+        if pos == 0 {
+            return 0;
+        }
+        let win_start = pos.saturating_sub(PREFIX_WIN_BLOCK);
+        let in_tail_ring = win_start >= tail_valid_from;
+        if !in_tail_ring {
+            let first_b = win_start / PREFIX_WIN_BLOCK;
+            let last_b = (pos - 1) / PREFIX_WIN_BLOCK;
+            let covered = has_block(first_b) && (last_b == first_b || has_block(last_b));
+            if !covered {
+                pos = prev_checkpoint_end_below(pos);
+            }
         }
         if pos == prev {
             return pos;
         }
     }
+}
+
+/// Compute the largest valid partial-prefix restore length `<= lcp` satisfying all invariants:
+/// 1. `pos % 2 == 0` (ratio-2 compressor pairs complete, zero live `comp_{kv,sc}_state`),
+/// 2. `pos` never lands strictly inside any image span of either snapshot or target prompt
+///    (even across adjacent odd-boundary images),
+/// 3. Either `[pos - 128 .. pos)` lies strictly inside the snapshot's valid tail-ring range
+///    `[tail_valid_from .. slen)`, OR every 128-token block covering `[pos.saturating_sub(128) .. pos)`
+///    exists in the sorted sparse checkpoint list `block_indices`.
+#[cfg(test)]
+pub(crate) fn compute_partial_prefix_restore_len(
+    lcp: usize,
+    tail_valid_from: usize,
+    block_indices: &[usize],
+    snap_images: &[ImageSpanKey],
+    prompt_images: &[ImageSpanKey],
+) -> usize {
+    compute_partial_prefix_restore_len_by(
+        lcp,
+        tail_valid_from,
+        block_indices.len(),
+        |i| block_indices[i],
+        snap_images,
+        prompt_images,
+    )
+}
+
+#[inline]
+fn compute_partial_prefix_restore_len_blocks(
+    lcp: usize,
+    tail_valid_from: usize,
+    blocks: &[(usize, Arc<WindowBlock>)],
+    snap_images: &[ImageSpanKey],
+    prompt_images: &[ImageSpanKey],
+) -> usize {
+    compute_partial_prefix_restore_len_by(
+        lcp,
+        tail_valid_from,
+        blocks.len(),
+        |i| blocks[i].0,
+        snap_images,
+        prompt_images,
+    )
 }
 
 impl Gb300ModelRunner {
@@ -73,6 +159,19 @@ impl Gb300ModelRunner {
                 range.1 = range.1.max(seed_end);
             } else {
                 *range = (seed_start, seed_end);
+            }
+        }
+    }
+
+    /// Clamp the upper bound of `slot_mtp_valid_range[seq_slot]` to `max_end` after speculative
+    /// verify rejection or `EOS`/`max_emit` truncation so rejected draft KV can never overhang
+    /// `seq.pos` or bridge a later unseeded gap.
+    #[inline]
+    pub(super) fn clamp_slot_mtp_valid_end(&mut self, seq_slot: usize, max_end: usize) {
+        if let Some(range) = self.slot_mtp_valid_range.get_mut(seq_slot) {
+            range.1 = range.1.min(max_end);
+            if range.0 >= range.1 {
+                *range = (usize::MAX, 0);
             }
         }
     }
@@ -98,15 +197,20 @@ impl Gb300ModelRunner {
         self.prefix_cache.len()
     }
 
-    /// Total 128-token `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
+    /// Exclusive upper watermark (`max_block_idx + 1`, or `0` if empty) over all 128-token
+    /// `WindowBlock`s already captured or queued in bounce DMA for `seq_slot`.
     #[inline]
     pub(super) fn slot_total_win_blocks(&self, seq_slot: usize) -> usize {
-        let committed = self.slot_win_blocks.get(seq_slot).map_or(0, std::vec::Vec::len);
-        let pending = self
+        let committed_next = self
+            .slot_win_blocks
+            .get(seq_slot)
+            .and_then(|v| v.last())
+            .map_or(0, |&(b_idx, _)| b_idx.saturating_add(1));
+        let pending_next = self
             .win_bounce
             .as_ref()
-            .map_or(0, |p| p.count_pending_for_slot(seq_slot));
-        committed + pending
+            .map_or(0, |p| p.next_block_idx_for_slot(seq_slot));
+        committed_next.max(pending_next)
     }
 
     /// Drain all in-flight pinned bounce banks into plain Grace RAM `WindowBlock`s in strict order.
@@ -131,7 +235,7 @@ impl Gb300ModelRunner {
         if let Some(ref mut pool) = self.win_bounce {
             pool.discard_slot(seq_slot);
             if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
-                pool.recycle_blocks(v.drain(..));
+                pool.recycle_blocks(v.drain(..).map(|(_, blk)| blk));
             }
         } else if let Some(v) = self.slot_win_blocks.get_mut(seq_slot) {
             v.clear();
@@ -190,7 +294,8 @@ impl Gb300ModelRunner {
             return Ok(());
         }
         let block_idx = end_pos / PREFIX_WIN_BLOCK - 1;
-        if block_idx != self.slot_total_win_blocks(seq_slot)
+        if !should_capture_win_block(block_idx)
+            || block_idx < self.slot_total_win_blocks(seq_slot)
             || block_idx >= MAX_PREFIX_WIN_BLOCKS_PER_SNAP
         {
             return Ok(());
@@ -512,8 +617,8 @@ impl Gb300ModelRunner {
             let c_elems = comp_len * ds41::HEAD_DIM;
             let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
             approx_bytes += (c_elems + i_elems) * 2;
-            let mut c_buf = Vec::with_capacity(c_elems);
-            let mut i_buf = Vec::with_capacity(i_elems);
+            let mut c_buf = alloc_u16_uninit_cap_thp(c_elems);
+            let mut i_buf = alloc_u16_uninit_cap_thp(i_elems);
             if comp_len > 0 {
                 let c_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
                 let i_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
@@ -575,18 +680,58 @@ impl Gb300ModelRunner {
         }
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
-        let window_blocks: Vec<Arc<WindowBlock>> = self
+        let mut window_blocks: Vec<(usize, Arc<WindowBlock>)> = self
             .slot_win_blocks
             .get(seq_slot)
             .map_or_default(|v| {
-                if v.len() >= want_blocks {
-                    v[..want_blocks].to_vec()
-                } else {
-                    v.clone()
-                }
+                v.iter()
+                    .take_while(|&&(bi, _)| bi < want_blocks)
+                    .map(|(bi, blk)| (*bi, Arc::clone(blk)))
+                    .collect()
             });
+        // If `len` lands exactly on a checkpoint boundary (`128 * (tail_bi + 1)`), materialize that
+        // boundary block from `window_kv`/`mtp_window_kv` so extending this snapshot later never
+        // leaves a 1-checkpoint gap at `len`.
+        if len > 0 && len.is_multiple_of(PREFIX_WIN_BLOCK) {
+            let tail_bi = want_blocks - 1;
+            let tail_covered = tail_valid_from <= tail_bi * PREFIX_WIN_BLOCK;
+            if tail_covered
+                && should_capture_win_block(tail_bi)
+                && window_blocks.last().is_none_or(|&(bi, _)| bi != tail_bi)
+            {
+                let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
+                let ring_half_off = (tail_bi & 1) * blk_elems;
+                let mut blk_win = Vec::with_capacity(n_layers * blk_elems);
+                for lid in 0..n_layers {
+                    let src = lid * win_elems + ring_half_off;
+                    blk_win.extend_from_slice(&window_kv[src..src + blk_elems]);
+                }
+                let blk_mtp = mtp_window_kv.as_ref().and_then(|mtp_buf| {
+                    (mtp_tail_valid_from <= tail_bi * PREFIX_WIN_BLOCK).then(|| {
+                        let mut m = Vec::with_capacity(ds41::NUM_MTP_LAYERS * blk_elems);
+                        for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                            let src = m_lid * win_elems + ring_half_off;
+                            m.extend_from_slice(&mtp_buf[src..src + blk_elems]);
+                        }
+                        m
+                    })
+                });
+                let blk_bytes = blk_win.len() * 2 + blk_mtp.as_ref().map_or(0, |v| v.len() * 2);
+                let arc_blk = Arc::new(WindowBlock {
+                    window_kv: blk_win,
+                    mtp_window_kv: blk_mtp,
+                    approx_bytes: blk_bytes,
+                });
+                window_blocks.push((tail_bi, Arc::clone(&arc_blk)));
+                if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot)
+                    && slot_v.last().is_none_or(|&(bi, _)| bi < tail_bi)
+                {
+                    slot_v.push((tail_bi, arc_blk));
+                }
+            }
+        }
         let non_block_bytes = approx_bytes;
-        for blk in &window_blocks {
+        for (_, blk) in &window_blocks {
             approx_bytes = approx_bytes.saturating_add(blk.approx_bytes);
         }
 
@@ -606,7 +751,7 @@ impl Gb300ModelRunner {
             {
                 let (evicted, _) = self.prefix_cache.swap_remove(lru_idx);
                 if let (Some(pool), Ok(inner)) = (&mut self.win_bounce, Arc::try_unwrap(evicted)) {
-                    pool.recycle_blocks(inner.window_blocks);
+                    pool.recycle_blocks(inner.window_blocks.into_iter().map(|(_, blk)| blk));
                 }
                 evicted_any = true;
             }
@@ -724,11 +869,10 @@ impl Gb300ModelRunner {
             let (cand_len, is_exact) = if lcp == slen {
                 (slen, true)
             } else {
-                let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
-                let even_lcp = compute_partial_prefix_restore_len(
+                let even_lcp = compute_partial_prefix_restore_len_blocks(
                     lcp,
                     snap.tail_valid_from,
-                    blk_cov,
+                    &snap.window_blocks,
                     &snap.image_spans,
                     image_keys,
                 );
@@ -1008,7 +1152,14 @@ impl Gb300ModelRunner {
                 let dst_ring_off = cur_p % WINDOW_RING_CAP;
                 let copy_elems = n_tok * ds41::HEAD_DIM;
                 let copy_bytes = copy_elems * 2;
-                let blk = &snap.window_blocks[b_idx];
+                let blk_pos = snap
+                    .window_blocks
+                    .binary_search_by_key(&b_idx, |&(idx, _)| idx)
+                    .ok()
+                    .with_context(|| {
+                        format!("prefix restore missing WindowBlock {b_idx} for best_len={best_len}")
+                    })?;
+                let blk = &snap.window_blocks[blk_pos].1;
 
                 for lid in 0..n_layers {
                     let b_off = lid * win_elems + dst_ring_off * ds41::HEAD_DIM;
@@ -1235,11 +1386,13 @@ impl Gb300ModelRunner {
         // bounds ONLY on rank 0 — TP followers never save snapshots or receive `reset_slot_prefix_blocks`,
         // so keeping `Arc<WindowBlock>` on followers would pin evicted snapshots indefinitely (H1).
         if self.tp.rank == 0 {
-            let keep_blocks = (best_len / PREFIX_WIN_BLOCK)
-                .min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP)
-                .min(snap.window_blocks.len());
-            let inherited: Vec<Arc<WindowBlock>> =
-                snap.window_blocks[..keep_blocks].to_vec();
+            let keep_blocks = (best_len / PREFIX_WIN_BLOCK).min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP);
+            let inherited: Vec<(usize, Arc<WindowBlock>)> = snap
+                .window_blocks
+                .iter()
+                .take_while(|&&(bi, _)| bi < keep_blocks)
+                .map(|(bi, blk)| (*bi, Arc::clone(blk)))
+                .collect();
             if let Some(slot_v) = self.slot_win_blocks.get_mut(seq_slot) {
                 *slot_v = inherited;
             }
@@ -1549,11 +1702,10 @@ impl Gb300ModelRunner {
                 let (cand_len, is_exact) = if lcp == slen {
                     (slen, true)
                 } else {
-                    let blk_cov = snap.window_blocks.len() * PREFIX_WIN_BLOCK;
-                    let even_lcp = compute_partial_prefix_restore_len(
+                    let even_lcp = compute_partial_prefix_restore_len_blocks(
                         lcp,
                         snap.tail_valid_from,
-                        blk_cov,
+                        &snap.window_blocks,
                         &snap.image_spans,
                         image_keys,
                     );
@@ -1791,11 +1943,15 @@ impl Gb300ModelRunner {
         if self.tp.rank == 0 {
             let keep_blocks = (snap_len / PREFIX_WIN_BLOCK)
                 .min(MAX_PREFIX_WIN_BLOCKS_PER_SNAP);
-            let src_blocks: Vec<Arc<WindowBlock>> = self
+            let src_blocks: Vec<(usize, Arc<WindowBlock>)> = self
                 .slot_win_blocks
                 .get(src_slot)
-                .map(|v| v[..v.len().min(keep_blocks)].to_vec())
-                .unwrap_or_default();
+                .map_or_default(|v| {
+                    v.iter()
+                        .take_while(|&&(bi, _)| bi < keep_blocks)
+                        .map(|(bi, blk)| (*bi, Arc::clone(blk)))
+                        .collect()
+                });
             let src_wf = self
                 .slot_win_valid_from
                 .get(src_slot)
@@ -1969,6 +2125,9 @@ impl Gb300ModelRunner {
         local_res.and(follow_res)?;
         self.slot_kv_high_water.fill(0);
         self.slot_live_kv_prefix.fill(None);
+        self.pending_discarded_vram_bytes = 0;
+        self.pending_discarded_vram_at = None;
+        self.last_observed_free_vram_bytes = None;
         // Refresh physical GDDR7 KV capacity after CUDA graph captures & workspaces are resident.
         self.recompute_kv_vram_capacity_blocks();
         Ok(())
@@ -2331,5 +2490,92 @@ impl Gb300ModelRunner {
         let _ = pos_uva;
         self.step_arena.reset();
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::vision::ImageSpanKey;
+
+    use super::{
+        MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, compute_partial_prefix_restore_len,
+        should_capture_win_block,
+    };
+    use crate::model::prefill_completed_window_blocks;
+
+    #[test]
+    fn test_sparse_prefix_checkpoints_cover_1m() {
+        let blocks_1m: Vec<usize> = (0..MAX_PREFIX_WIN_BLOCKS_PER_SNAP)
+            .filter(|&b| should_capture_win_block(b))
+            .collect();
+        // 128 dense (0..16K) + 56 mid (16K..131K, stride 2K) + 224 far (131K..1M, stride 4K) = 408.
+        assert_eq!(blocks_1m.len(), 408, "1M tiered sparse checkpoints must capture 408 blocks");
+        assert!(blocks_1m.len() <= 410, "1M tiered sparse checkpoint count must stay <= 410");
+        assert!(
+            !should_capture_win_block(MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+            "blocks at or past 1M (block 8192) must not be captured"
+        );
+
+        // Exact alignment at 16K (16,384), 131K (131,072), 512K (524,288), and 1M (1,048,576).
+        for &(tok_boundary, label) in &[
+            (16_384usize, "16K"),
+            (131_072usize, "131K"),
+            (524_288usize, "512K"),
+            (1_048_576usize, "1M"),
+        ] {
+            let b_idx = tok_boundary / PREFIX_WIN_BLOCK - 1;
+            assert!(should_capture_win_block(b_idx), "{label} boundary must be a checkpoint");
+            assert_eq!(
+                compute_partial_prefix_restore_len(tok_boundary, usize::MAX, &blocks_1m, &[], &[]),
+                tok_boundary,
+                "exact restore at {label} checkpoint must hit {tok_boundary}"
+            );
+        }
+
+        // Arbitrary divergence points in the 131K..1M sparse tier must land within <= 4096 tokens.
+        for &div_pos in &[150_000usize, 475_000usize, 990_000usize] {
+            let restored = compute_partial_prefix_restore_len(div_pos, usize::MAX, &blocks_1m, &[], &[]);
+            assert!(restored > 0 && restored <= div_pos, "restored {restored} out of (0..={div_pos}]");
+            assert!(
+                div_pos - restored <= 4_096,
+                "sparse 4K restore at {div_pos} landed too far back at {restored}"
+            );
+            assert!(
+                restored.is_multiple_of(PREFIX_WIN_BLOCK),
+                "sparse tier restore {restored} must align to a 128-token checkpoint block"
+            );
+            let b_idx = restored / PREFIX_WIN_BLOCK - 1;
+            assert!(
+                blocks_1m.binary_search(&b_idx).is_ok(),
+                "restored checkpoint block {b_idx} must exist in blocks_1m"
+            );
+        }
+
+        // Dense region (0..16,384) still restores arbitrary even positions (e.g., 10,002).
+        assert_eq!(
+            compute_partial_prefix_restore_len(10_003, usize::MAX, &blocks_1m, &[], &[]),
+            10_002,
+            "dense region <= 16K must preserve arbitrary even-token partial restore"
+        );
+
+        // Image span straddling 147,456 (block 1151) must clamp cleanly to 143,360 (block 1119).
+        let img = ImageSpanKey { start: 147_400, end: 147_600, hash: [9, 9] };
+        assert_eq!(
+            compute_partial_prefix_restore_len(150_000, usize::MAX, &blocks_1m, &[img], &[img]),
+            143_360,
+            "image span straddling 147,456 checkpoint must step back to 143,360"
+        );
+
+        // Batch prefill capture over 8K chunks in sparse tiers produces strictly ascending checkpoints.
+        assert_eq!(
+            prefill_completed_window_blocks(128, 16_384, 8_192, 100_000, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+            vec![143, 159, 175, 191],
+            "16K..24K chunk must capture only 2K-aligned checkpoints"
+        );
+        assert_eq!(
+            prefill_completed_window_blocks(1024, 131_072, 8_192, 1_048_576, MAX_PREFIX_WIN_BLOCKS_PER_SNAP),
+            vec![1055, 1087],
+            "131K..139K chunk must capture only 4K-aligned checkpoints"
+        );
     }
 }

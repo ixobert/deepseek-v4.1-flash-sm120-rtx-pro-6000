@@ -135,7 +135,7 @@ impl Debug for ChatSseJob {
             .finish_non_exhaustive()
     }
 }
-pub(crate) fn create_chat_completion_route(state: &AppState, body: &[u8]) -> DispatchResult {
+pub(crate) async fn create_chat_completion_route(state: &AppState, body: &[u8]) -> DispatchResult {
     let trace_body = ds_engine::trace_elapsed_ms()
         .map(|ms| (ms, String::from_utf8_lossy(body).into_owned()));
     let chat_req: ChatCompletionRequest = match sonic_rs::from_slice(body) {
@@ -187,7 +187,7 @@ pub(crate) fn create_chat_completion_route(state: &AppState, body: &[u8]) -> Dis
         prompt_tokens: prompt_tokens_len,
         thinking_enabled,
         has_tools,
-    } = match prepare_generation(state, &resp_req, completion_id.clone()) {
+    } = match prepare_generation(state, &resp_req, completion_id.clone()).await {
         Ok(v) => v,
         Err(resp) => return DispatchResult::Response(resp),
     };

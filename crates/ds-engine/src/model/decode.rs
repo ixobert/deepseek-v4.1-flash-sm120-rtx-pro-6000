@@ -803,6 +803,18 @@ impl Gb300ModelRunner {
             };
             local_res.and(follow_res)?;
         }
+        // Single-source-of-truth DSpark MTP KV range accounting across both CUDA-graph replay and
+        // eager execution: `record_layer_post_moe_opts` overlaps `dspark_seed_wkv_aux` on
+        // `aux_stream` whenever `real_step_overlaps_dspark_seed(b)` holds.
+        if self.tp.rank == 0 && self.real_step_overlaps_dspark_seed(b) {
+            for (&slot_i32, &pos_i32) in seq_slots.iter().zip(pos_ids.iter()) {
+                if let (Ok(slot_u), Ok(pos_u)) =
+                    (usize::try_from(slot_i32), usize::try_from(pos_i32))
+                {
+                    self.mark_slot_mtp_seeded(slot_u, pos_u, pos_u.saturating_add(1));
+                }
+            }
+        }
         if !self.pending_swaps.is_empty() || b <= 16 {
             flight.set_subop(FlightSubop::HotSwap);
             // 12 swaps * 18.8MB = 225MB / 275GB/s = 0.82ms -> finishes 100% inside 0.82ms draft_graph
@@ -1195,6 +1207,15 @@ impl Gb300ModelRunner {
         } else {
             (0, [0u32; 6])
         };
+        if self.tp.rank == 0 && self.real_step_overlaps_dspark_seed(b) {
+            for (&slot_i32, &pos_i32) in seq_slots[..cnt].iter().zip(pos_ids[..cnt].iter()) {
+                if let (Ok(slot_u), Ok(pos_u)) =
+                    (usize::try_from(slot_i32), usize::try_from(pos_i32))
+                {
+                    self.mark_slot_mtp_seeded(slot_u, pos_u, pos_u.saturating_add(1));
+                }
+            }
+        }
         self.step_arena.reset();
         Ok((cnt, toks))
     }

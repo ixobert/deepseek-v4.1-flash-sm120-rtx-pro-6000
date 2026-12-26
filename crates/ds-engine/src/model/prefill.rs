@@ -4459,6 +4459,9 @@ impl Gb300ModelRunner {
         }
         let verify_us = total_u64(t1.elapsed().as_micros());
         let consumed = emitted.len();
+        // Clamp `slot_mtp_valid_range` to `[.. pos + consumed)` so rejected draft tokens (or
+        // `EOS`/`max_emit` truncation) can never overhang `seq.pos` or bridge a future gap.
+        self.clamp_slot_mtp_valid_end(idx_usize(seq_slot), pos.saturating_add(consumed));
         // DSpark KV for all accepted positions already seeded on aux_stream behind Layer 39 lm_head!
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
     }
@@ -4749,6 +4752,7 @@ impl Gb300ModelRunner {
                 }
             }
             let consumed = emitted.len();
+            self.clamp_slot_mtp_valid_end(idx_usize(it.seq_slot), it.pos.saturating_add(consumed));
             results.push((emitted, after_hists[s_idx][consumed - 1], n_accepted, [draft_us, 0, 0]));
         }
         let verify_us = total_u64(t1.elapsed().as_micros());

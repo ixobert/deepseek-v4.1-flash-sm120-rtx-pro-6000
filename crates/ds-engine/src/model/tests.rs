@@ -549,15 +549,15 @@
         use super::prefix_cache::compute_partial_prefix_restore_len;
 
         // Case 1: Image clamp pushes `pos` from inside tail-ring (398, tail_valid_from=244) down to 200
-        // (outside tail-ring!) when blk_cov == 0 -> must clamp to 0 instead of panicking on empty blocks.
+        // (outside tail-ring!) when window_blocks is empty -> must clamp to 0 instead of panicking on empty blocks.
         let img = ImageSpanKey { start: 200, end: 400, hash: [1, 2] };
         assert_eq!(
-            compute_partial_prefix_restore_len(398, 244, 0, &[img], &[img]),
+            compute_partial_prefix_restore_len(398, 244, &[], &[img], &[img]),
             0
         );
-        // With blk_cov = 256 (>= 200), 200 is even, outside image, and covered by window_blocks -> 200.
+        // With blocks [0, 1] (covering 0..256 >= 200), 200 is even, outside image, and covered -> 200.
         assert_eq!(
-            compute_partial_prefix_restore_len(398, 244, 256, &[img], &[img]),
+            compute_partial_prefix_restore_len(398, 244, &[0, 1], &[img], &[img]),
             200
         );
 
@@ -566,20 +566,20 @@
         let img1 = ImageSpanKey { start: 100, end: 151, hash: [3, 4] };
         let img2 = ImageSpanKey { start: 151, end: 200, hash: [5, 6] };
         assert_eq!(
-            compute_partial_prefix_restore_len(170, 244, 512, &[img1, img2], &[img1, img2]),
+            compute_partial_prefix_restore_len(170, 244, &[0, 1, 2, 3], &[img1, img2], &[img1, img2]),
             100
         );
 
         // Case 3 (C1 Scenario A/B): Snapshot saved at slen=576 after block-restore at 512 has
         // tail_valid_from = 384 (NOT 576-256=320). A Turn 3 match at lcp=480 needs [352..480),
-        // which is < 384 -> must NOT use tail ring and must clamp to blk_cov=384!
+        // which is < 384 -> must NOT use tail ring and must clamp to block boundary 384!
         assert_eq!(
-            compute_partial_prefix_restore_len(480, 384, 384, &[], &[]),
+            compute_partial_prefix_restore_len(480, 384, &[0, 1, 2], &[], &[]),
             384
         );
         // Match at lcp=520 needs [392..520), and 392 >= 384 -> safe to use tail ring -> 520!
         assert_eq!(
-            compute_partial_prefix_restore_len(520, 384, 384, &[], &[]),
+            compute_partial_prefix_restore_len(520, 384, &[0, 1, 2], &[], &[]),
             520
         );
     }
@@ -656,49 +656,54 @@
             }
         }
 
-        // Tiered KV VRAM caps for C=32 specialist (bounds 32-slot simultaneous live GDDR7 <= 7.03 GiB/GPU).
+        // Tiered KV VRAM caps with Slot-0 512K headroom (`1×512K + 3×256K` fits Rank 0 headroom).
         assert_eq!(
-            slot_kv_vram_max_toks(0, 262_144),
-            262_144,
-            "slot 0 must get full 262K GDDR7 KV cap"
+            slot_kv_vram_max_toks(0, 262_144, 524_288),
+            524_288,
+            "slot 0 must get full 512K GDDR7 KV cap by default"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(3, 262_144),
+            slot_kv_vram_max_toks(0, 1_048_576, 524_288),
+            1_048_576,
+            "slot 0 must floor at base_max_toks when DS_KV_VRAM_MAX_TOKS=1M"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(3, 262_144, 524_288),
             262_144,
             "slot 3 must get full 262K GDDR7 KV cap for c4_256k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(4, 262_144),
+            slot_kv_vram_max_toks(4, 262_144, 524_288),
             131_072,
             "slot 4 must cap at 128K GDDR7 KV for c8_128k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(7, 262_144),
+            slot_kv_vram_max_toks(7, 262_144, 524_288),
             131_072,
             "slot 7 must cap at 128K GDDR7 KV for c8_128k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(8, 262_144),
+            slot_kv_vram_max_toks(8, 262_144, 524_288),
             32_768,
             "slot 8 must cap at 32K GDDR7 KV"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(31, 262_144),
+            slot_kv_vram_max_toks(31, 262_144, 524_288),
             32_768,
             "slot 31 must cap at 32K GDDR7 KV"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(32, 262_144),
+            slot_kv_vram_max_toks(32, 262_144, 524_288),
             16_384,
             "overflow slot 32 must cap at 16K GDDR7 KV"
         );
         let max_c32_live_bytes: usize = (0..32)
-            .map(|s| slot_kv_vram_max_toks(s, 262_144) * 3_200)
+            .map(|s| slot_kv_vram_max_toks(s, 262_144, 524_288) * 3_200)
             .sum();
         assert_eq!(
             max_c32_live_bytes,
-            7_549_747_200,
-            "worst-case 32-slot live GDDR7 KV must be exactly 7.03 GiB/GPU"
+            8_388_608_000,
+            "worst-case 32-slot live GDDR7 KV (1x512K + 3x256K + 4x128K + 24x32K) must be exactly 7.81 GiB/GPU"
         );
     }
 
