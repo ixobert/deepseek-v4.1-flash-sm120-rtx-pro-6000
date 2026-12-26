@@ -3626,10 +3626,12 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
 
 // Fast exact 2-pass 12-bit (4096-bucket) vectorized float4 Radix Top-K + 0-global-read SMEM finish.
 // Cuts global score reads 2.5x (5 passes -> 2 passes), cand_block loads 8x (1 per 8 floats),
-// collapses exact-0.0f warp collisions via 1-cycle __ballot_sync (direct SMEM atomicAdd for non-zero
-// buckets, avoiding SM120 __match_any_sync overhead), unions hist[4096] with tie_k/tie_i (17.2 KiB
-// SMEM -> 4 CTAs/SM), short-circuits all-zero tie buckets in O(1), and scales across all 188 SMs for
-// small decode batches via self-cleaning CUDA-Graph-safe multi-CTA split mode (32K L2 tie buffer).
+// accumulates exact ±0.0f in a per-thread register (0 SMEM atomics, 0 bank conflicts, 0 warp votes
+// inside the hot loop; flushed once per warp after Pass 0), uses predicated SMEM atomicAdd for
+// non-zero buckets (avoiding SM120 __match_any_sync & __ballot_sync overhead), unions hist[4096]
+// with tie_k/tie_i (17.2 KiB SMEM -> 4 CTAs/SM), short-circuits all-zero tie buckets in O(1), and
+// scales across all 188 SMs for small decode batches via self-cleaning CUDA-Graph-safe multi-CTA
+// split mode (32K L2 tie buffer).
 static constexpr int IDX_RADIX12_BUCKETS       = 4096;
 static constexpr int IDX_RADIX12_TIE_CAP       = 2048;
 static constexpr int IDX_SPLIT_GLOBAL_TIE_CAP  = 32768;
@@ -3700,24 +3702,28 @@ static inline IdxSplitWorkspace* try_get_idx_split_ws(cudaStream_t st) {
     return ptr;
 }
 
-// Fast 12-bit histogram update: collapses exact +0.0f (key == 0x80000000u, bucket 2048) via 1-cycle
-// __ballot_sync (32x less bank contention on ReLU-clamped zeros) and counts exact zeros to enable
-// O(1) zero-scan tie-finish when bucket 2048 contains solely +0.0f. Non-zero keys use 1-instruction
-// direct SMEM atomicAdd (2x faster than __match_any_sync on high-entropy 4096-bucket scores).
+// Fast 12-bit histogram update: exact ±0.0f (key == 0x80000000u, bucket 2048) accumulates purely in
+// a per-thread register (0 SMEM atomics, 0 bank conflicts, 0 warp votes inside the hot loop);
+// non-zero keys execute a single predicated SMEM atomicAdd. Flushed once per warp after Pass 0 via
+// idx_hist12_flush_zeros() into both s_hist[2048u] and s_zero_cnt.
 __device__ __forceinline__ void idx_hist12_add_key(
-    uint32_t* s_hist, uint32_t* s_zero_cnt, uint32_t key) {
-    const unsigned active = __activemask();
-    const bool is_z = (key == 0x80000000u);
-    const unsigned zmask = __ballot_sync(active, is_z);
-    if (is_z) {
-        const int leader = __ffs(zmask) - 1;
-        if ((threadIdx.x & 31) == leader) {
-            const uint32_t cnt = static_cast<uint32_t>(__popc(zmask));
-            atomicAdd(&s_hist[2048u], cnt);
-            atomicAdd(s_zero_cnt, cnt);
-        }
+    uint32_t* s_hist, uint32_t& z_local, uint32_t key) {
+    if (key == 0x80000000u) {
+        ++z_local;
     } else {
         atomicAdd(&s_hist[key >> 20], 1u);
+    }
+}
+
+__device__ __forceinline__ void idx_hist12_flush_zeros(
+    uint32_t* s_hist, uint32_t* s_zero_cnt, uint32_t z_local) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        z_local += __shfl_down_sync(0xFFFFFFFFu, z_local, off);
+    }
+    if ((threadIdx.x & 31) == 0 && z_local != 0u) {
+        atomicAdd(&s_hist[2048u], z_local);
+        atomicAdd(s_zero_cnt, z_local);
     }
 }
 
@@ -3984,7 +3990,8 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
     if (tid == 0) sm.zero_cnt = 0u;
     __syncthreads();
 
-    // PASS 0: Vectorized float4 12-bit histogram (zero-ballot + direct SMEM atomicAdd)
+    // PASS 0: Vectorized float4 12-bit histogram (register-accumulated ±0.0f + predicated SMEM atomicAdd)
+    uint32_t z_local = 0u;
     if constexpr (FULL_SCORE_STRIDE && HAS_CANDS) {
         if (use_cands) {
             for (int b = tid; b < cand_topk_blocks; b += 256) {
@@ -3993,20 +4000,20 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
                 if (aligned4 && blk >= 0 && base + 8 <= compress_len) {
                     float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + base));
                     float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + base + 4));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.x));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.y));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.z));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.w));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.x));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.y));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.z));
-                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.w));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v0.x));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v0.y));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v0.z));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v0.w));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v1.x));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v1.y));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v1.z));
+                    idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v1.w));
                 } else {
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         int orig_t = base + j;
                         float v = (blk >= 0 && orig_t < compress_len) ? __ldg(scores + orig_t) : -INFINITY;
-                        idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v));
+                        idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v));
                     }
                 }
             }
@@ -4015,17 +4022,17 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = tid; i < n4; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.x));
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.y));
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.z));
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.w));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.x));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.y));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.z));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.w));
             }
             for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(__ldg(scores + t)));
             }
         } else {
             for (int t = tid; t < scan_len; t += 256) {
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     } else {
@@ -4034,20 +4041,21 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = tid; i < n4; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.x));
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.y));
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.z));
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.w));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.x));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.y));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.z));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(v.w));
             }
             for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(__ldg(scores + t)));
             }
         } else {
             for (int t = tid; t < scan_len; t += 256) {
-                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     }
+    idx_hist12_flush_zeros(sm.hist, &sm.zero_cnt, z_local);
     __syncthreads();
 
     idx_find_best_b12(sm, index_topk, tid, warp, lane);
@@ -4391,8 +4399,8 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
 }
 
 // Multi-CTA split Radix-12 Top-K Kernel 1 (Histogram):
-// grid = (S, n_tokens), block = 256. Each CTA builds a 4096-bucket warp-aggregated SMEM histogram
-// over its disjoint slice and flushes only non-zero buckets to ws->hist[tok].
+// grid = (S, n_tokens), block = 256. Each CTA builds a 4096-bucket SMEM histogram (register-accumulated
+// ±0.0f + predicated atomicAdd) over its disjoint slice and flushes only non-zero buckets to ws->hist[tok].
 template <bool FULL_SCORE_STRIDE, bool HAS_CANDS>
 __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel(
     const int32_t* __restrict__ pos_ids,
@@ -4433,6 +4441,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
     if (tid == 0) s_zero_cnt = 0u;
     __syncthreads();
 
+    uint32_t z_local = 0u;
     if constexpr (HAS_CANDS) {
         if (use_cands) {
             const int blk_per = (cand_topk_blocks + num_splits - 1) / num_splits;
@@ -4445,20 +4454,20 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
                     if (aligned4 && blk >= 0 && base + 8 <= compress_len) {
                         float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + base));
                         float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + base + 4));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.x));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.y));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.z));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.w));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.x));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.y));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.z));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.w));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.x));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.y));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.z));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.w));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.x));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.y));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.z));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.w));
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             int orig_t = base + j;
                             float v = (blk >= 0 && orig_t < compress_len) ? __ldg(scores + orig_t) : -INFINITY;
-                            idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v));
+                            idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v));
                         }
                     }
                 } else {
@@ -4466,18 +4475,18 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
                     if (aligned4) {
                         float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + s_base));
                         float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + s_base + 4));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.x));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.y));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.z));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.w));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.x));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.y));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.z));
-                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.w));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.x));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.y));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.z));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v0.w));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.x));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.y));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.z));
+                        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v1.w));
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + s_base + j)));
+                            idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(__ldg(scores + s_base + j)));
                         }
                     }
                 }
@@ -4490,14 +4499,14 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = i4_begin + tid; i < i4_end; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.x));
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.y));
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.z));
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.w));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.x));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.y));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.z));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.w));
             }
             if (split_id == 0) {
                 for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                    idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                    idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(__ldg(scores + t)));
                 }
             }
         } else {
@@ -4505,7 +4514,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const int t_begin = min(scan_len, split_id * t_per);
             const int t_end = min(scan_len, t_begin + t_per);
             for (int t = t_begin + tid; t < t_end; t += 256) {
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     } else {
@@ -4517,14 +4526,14 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = i4_begin + tid; i < i4_end; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.x));
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.y));
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.z));
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.w));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.x));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.y));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.z));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(v.w));
             }
             if (split_id == 0) {
                 for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                    idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                    idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(__ldg(scores + t)));
                 }
             }
         } else {
@@ -4532,10 +4541,11 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const int t_begin = min(scan_len, split_id * t_per);
             const int t_end = min(scan_len, t_begin + t_per);
             for (int t = t_begin + tid; t < t_end; t += 256) {
-                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
+                idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     }
+    idx_hist12_flush_zeros(s_hist, &s_zero_cnt, z_local);
     __syncthreads();
 
     uint32_t* g_hist_tok = ws->hist[tok];
@@ -5501,8 +5511,8 @@ __device__ __forceinline__ float idx_cand_blk8_max(
 }
 
 // Fast single-CTA Radix-12 candidate block selector for cand_block_size == 8 && cand_topk_blocks <= 2048.
-// Fuses vectorized 2x float4 block-max into Pass 0's warp-aggregated 12-bit histogram, then runs
-// 1-pass emit + 0-global-read SMEM tie-finish + in-SMEM ascending bitonic sort.
+// Fuses vectorized 2x float4 block-max into Pass 0's 12-bit histogram (register-accumulated ±0.0f
+// + predicated atomicAdd), then runs 1-pass emit + 0-global-read SMEM tie-finish + in-SMEM ascending bitonic sort.
 __global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_v2_kernel(
     const int32_t* __restrict__ pos_ids,
     const float* __restrict__ score_scratch,
@@ -5556,11 +5566,13 @@ __global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_v2_kernel(
     __syncthreads();
 
     // PASS 0: Fused vectorized block-max + write blk_scores + 12-bit histogram
+    uint32_t z_local = 0u;
     for (int b = tid; b < num_blocks; b += 256) {
         float mv = idx_cand_blk8_max(scores, b, last_blk, compress_len, aligned4);
         blk_scores[b] = mv;
-        idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(mv));
+        idx_hist12_add_key(sm.hist, z_local, indexer_score_to_key(mv));
     }
+    idx_hist12_flush_zeros(sm.hist, &sm.zero_cnt, z_local);
     __syncthreads();
 
     idx_find_best_b12(sm, cand_topk_blocks, tid, warp, lane);
@@ -5823,11 +5835,13 @@ __global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_split_hist
     if (tid == 0) s_zero_cnt = 0u;
     __syncthreads();
 
+    uint32_t z_local = 0u;
     for (int b = b_begin + tid; b < b_end; b += 256) {
         float mv = idx_cand_blk8_max(scores, b, last_blk, compress_len, aligned4);
         blk_scores[b] = mv;
-        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(mv));
+        idx_hist12_add_key(s_hist, z_local, indexer_score_to_key(mv));
     }
+    idx_hist12_flush_zeros(s_hist, &s_zero_cnt, z_local);
     __syncthreads();
 
     uint32_t* g_hist_tok = ws->hist[tok];
