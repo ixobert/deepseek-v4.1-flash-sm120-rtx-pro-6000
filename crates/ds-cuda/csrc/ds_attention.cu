@@ -109,14 +109,20 @@ __device__ __forceinline__ int mla_fresh_tid() {
 }
 
 __device__ __forceinline__ uint4 mla_unpack_nvfp4_u32_to_bf16_u4(uint32_t p8, uint8_t sf_b) {
-    float s_val = fp8x2_e4m3_to_float2(static_cast<uint16_t>(sf_b)).x;
-    float2 sv2 = make_float2(s_val, s_val);
+    // Exact FP16-domain scaling: every finite E4M3 (4-bit sig, exp [-9..8]) x E2M1 (2-bit sig,
+    // exp [-1..2]) has <= 6 sig bits and exp in [-10..11], strictly inside FP16 normal (11-bit sig,
+    // [-14..15]) and BF16 exact (8-bit sig) ranges -> 100% bit-exact with FP32 mul, compiling on
+    // SM120 to native F2FP.F16.E2M1.UNPACK_B + HMUL2 R, R, R0.H0_H0 (10 regs vs 18, 5 fewer ops).
+    __half2_raw sf_raw = __nv_cvt_fp8x2_to_halfraw2(static_cast<uint16_t>(sf_b), __NV_E4M3);
+    __half2 sf_h2 = __half2half2(__low2half(__half2(sf_raw)));
     uint4 out4;
     __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&out4);
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
-        float2 f2 = fp4x2_e2m1_to_float2(static_cast<uint8_t>((p8 >> (b * 8)) & 0xFFu));
-        float2 scaled = attn_mul_f32x2(f2, sv2);
+        __half2_raw fp4_raw = __nv_cvt_fp4x2_to_halfraw2(
+            static_cast<uint8_t>((p8 >> (b * 8)) & 0xFFu), __NV_E2M1);
+        __half2 scaled_h2 = __hmul2(__half2(fp4_raw), sf_h2);
+        float2 scaled = __half22float2(scaled_h2);
         o2[b] = __floats2bfloat162_rn(scaled.x, scaled.y);
     }
     return out4;
@@ -1167,23 +1173,7 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
     const size_t sp_stride = static_cast<size_t>(n_heads) * 512;
     const float* base_src = split_o + (base_slot * n_heads + h_idx) * 512 + d_off;
 
-    if (__popc(active_mask) == num_splits && (num_splits & 3) == 0) {
-        // Fast decode path: 4x-unrolled parallel float4 loads hide L2/HBM latency!
-        for (int sp = 0; sp < num_splits; sp += 4) {
-            float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
-            float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 1);
-            float sc2 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 2);
-            float sc3 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 3);
-            float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
-            float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 1) * sp_stride));
-            float4 a2 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 2) * sp_stride));
-            float4 a3 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 3) * sp_stride));
-            v0 = fmaf(sc3, a3.x, fmaf(sc2, a2.x, fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0))));
-            v1 = fmaf(sc3, a3.y, fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1))));
-            v2 = fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2))));
-            v3 = fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3))));
-        }
-    } else if (__popc(active_mask) == num_splits && num_splits == 7) {
+    if (__popc(active_mask) == num_splits && num_splits == 7) {
         // B=5 DSpark draft fast path: all 7 float4 loads in flight simultaneously (100% bit-exact fmaf order!)
         float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, 0);
         float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, 1);
@@ -1221,16 +1211,52 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         v1 = fmaf(sc5, a5.y, fmaf(sc4, a4.y, fmaf(sc3, a3.y, fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1))))));
         v2 = fmaf(sc5, a5.z, fmaf(sc4, a4.z, fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2))))));
         v3 = fmaf(sc5, a5.w, fmaf(sc4, a4.w, fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3))))));
-    } else if (__popc(active_mask) == num_splits && num_splits == 2) {
-        // B=16 fast path: both float4 loads in flight simultaneously (100% bit-exact!)
-        float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, 0);
-        float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, 1);
-        float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + 0 * sp_stride));
-        float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + 1 * sp_stride));
-        v0 = fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0));
-        v1 = fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1));
-        v2 = fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2));
-        v3 = fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3));
+    } else if (__popc(active_mask) == num_splits) {
+        // Generalized 4x-unrolled parallel float4 path for ALL full-active num_splits (incl. 3, 5, 9, 10, 12, 16, 20)!
+        int sp = 0;
+        for (; sp + 4 <= num_splits; sp += 4) {
+            float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
+            float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 1);
+            float sc2 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 2);
+            float sc3 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 3);
+            float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
+            float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 1) * sp_stride));
+            float4 a2 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 2) * sp_stride));
+            float4 a3 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 3) * sp_stride));
+            v0 = fmaf(sc3, a3.x, fmaf(sc2, a2.x, fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0))));
+            v1 = fmaf(sc3, a3.y, fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1))));
+            v2 = fmaf(sc3, a3.z, fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2))));
+            v3 = fmaf(sc3, a3.w, fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3))));
+        }
+        int rem = num_splits - sp;
+        if (rem == 3) {
+            float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
+            float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 1);
+            float sc2 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 2);
+            float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
+            float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 1) * sp_stride));
+            float4 a2 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 2) * sp_stride));
+            v0 = fmaf(sc2, a2.x, fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0)));
+            v1 = fmaf(sc2, a2.y, fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1)));
+            v2 = fmaf(sc2, a2.z, fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2)));
+            v3 = fmaf(sc2, a2.w, fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3)));
+        } else if (rem == 2) {
+            float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
+            float sc1 = __shfl_sync(0xFFFFFFFFu, my_sc, sp + 1);
+            float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
+            float4 a1 = __ldg(reinterpret_cast<const float4*>(base_src + (sp + 1) * sp_stride));
+            v0 = fmaf(sc1, a1.x, fmaf(sc0, a0.x, v0));
+            v1 = fmaf(sc1, a1.y, fmaf(sc0, a0.y, v1));
+            v2 = fmaf(sc1, a1.z, fmaf(sc0, a0.z, v2));
+            v3 = fmaf(sc1, a1.w, fmaf(sc0, a0.w, v3));
+        } else if (rem == 1) {
+            float sc0 = __shfl_sync(0xFFFFFFFFu, my_sc, sp);
+            float4 a0 = __ldg(reinterpret_cast<const float4*>(base_src + sp * sp_stride));
+            v0 = fmaf(sc0, a0.x, v0);
+            v1 = fmaf(sc0, a0.y, v1);
+            v2 = fmaf(sc0, a0.z, v2);
+            v3 = fmaf(sc0, a0.w, v3);
+        }
     } else {
         while (active_mask) {
             int sp = __ffs(active_mask) - 1;
@@ -1279,11 +1305,12 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         uint8_t ue8m0 = static_cast<uint8_t>(max(1, min(254, exp_u + 127)));
         float inv_s = __uint_as_float(static_cast<uint32_t>(254 - ue8m0) << 23);
 
-        uint8_t qbytes[4];
-        qbytes[0] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v0 * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-        qbytes[1] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v1 * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-        qbytes[2] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v2 * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
-        qbytes[3] = static_cast<uint8_t>(__nv_cvt_float_to_fp8(fminf(fmaxf(v3 * inv_s, -448.0f), 448.0f), __NV_SATFINITE, __NV_E4M3));
+        // Native SM120 2-wide FP32 -> E4M3FN saturating convert (replaces 4 scalar cvt + 8 clamp ops).
+        // PTX operand order: cvt.rn.satfinite.e4m3x2.f32 dst, hi, lo -> dst[7:0]=lo, dst[15:8]=hi.
+        uint16_t q01, q23;
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q01) : "f"(v1 * inv_s), "f"(v0 * inv_s));
+        asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(q23) : "f"(v3 * inv_s), "f"(v2 * inv_s));
+        uint32_t qpacked = static_cast<uint32_t>(q01) | (static_cast<uint32_t>(q23) << 16);
 
         int heads_per_g = n_heads / o_groups;
         int g = h_idx / heads_per_g;
@@ -1298,7 +1325,7 @@ __global__ void __launch_bounds__(64, 16) sparse_mla_tc_splitkv_merge_kernel(
         uint8_t* dst_sf = o_sf_grouped + g * per_g_sa_bytes;
 
         int col = h_in_g * 512 + d_off;
-        *reinterpret_cast<uint32_t*>(dst_fp8 + col) = *reinterpret_cast<const uint32_t*>(qbytes);
+        *reinterpret_cast<uint32_t*>(dst_fp8 + col) = qpacked;
         if ((lane & 7) == 0) {
             int blk = col >> 5;
             dst_sf[mla_swizzle_sf_idx(global_m, blk, pad_k)] = ue8m0;
