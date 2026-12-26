@@ -1885,7 +1885,7 @@ pub struct DsparkState {
     pub markov_head: DeviceBuf<u16>,
     /// `[VOCAB_SIZE / tp_world_size]` `F32` exact row L2-norm upper bounds (`||h_v||_2 * 1.001 + 1e-4`) for bit-exact Cauchy-Schwarz Markov pruning.
     pub markov_head_norm: DeviceBuf<f32>,
-    /// `[5]` `U32` base logit argmax indices (`v0`) per draft position for pruned Markov argmax.
+    /// `[max_draft_b]` `U32` base logit argmax indices (`v0`) per draft position for pruned Markov argmax.
     pub d_base_v0: DeviceBuf<u32>,
     /// 3 MTP layers
     pub layers: Vec<DsparkLayerWeights>,
@@ -1899,23 +1899,23 @@ pub struct DsparkState {
     pub main_kv_raw: DeviceBuf<u16>,
     /// [3, `max_batch`, 256, 512] `BF16`
     pub window_kv: DeviceBuf<u16>,
-    /// `[5, 512]` `BF16`
+    /// `[max_draft_b, 512]` `BF16`
     pub self_kv: DeviceBuf<u16>,
     /// [`max_batch`]
     pub d_seed_pos: UvaPinnedBuf<i32>,
     /// [`max_batch`]
     pub d_seed_slots: UvaPinnedBuf<i32>,
-    /// `[5]`
+    /// `[max_draft_b]`
     pub d_draft_tids: UvaPinnedBuf<u32>,
-    /// `[5]`
+    /// `[max_draft_b]`
     pub d_draft_pos: UvaPinnedBuf<i32>,
-    /// `[5]`
+    /// `[max_draft_b]`
     pub d_draft_slots: UvaPinnedBuf<i32>,
-    /// `[1]`
+    /// `[max_draft_streams]`
     pub d_start_pos: UvaPinnedBuf<i32>,
-    /// `[5, 128 + 5]`
+    /// `[max_draft_b, 128 + 5]`
     pub d_topk_idxs: DeviceBuf<i32>,
-    /// `[6]`: `[0]`=`first_tok`, `[1..6]`=draft`[0..5]`
+    /// `[6, max_draft_streams]`: row `0`=`first_tok`, rows `1..=5`=draft`[0..5]`
     pub d_out_ids: UvaPinnedBuf<u32>,
     /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
@@ -1942,8 +1942,11 @@ pub struct DsparkState {
     pub draft_batch_graphs: HashMap<(usize, usize), CudaGraphExec>,
     /// Batched probabilistic draft graphs keyed by `(nb_streams, k_steps)` for `T>0` `C=2..16` drafting!
     pub draft_batch_prob_graphs: HashMap<(usize, usize), CudaGraphExec>,
-    /// Maximum streams per single batched DSpark launch (`(max_batch / 5).clamp(1, 6)`).
+    /// Maximum streams per single batched `DSpark` launch (`(max_batch / 2).clamp(1, DSPARK_BATCH_MAX_STREAMS)`).
     pub max_draft_streams: usize,
+    /// Maximum total draft tokens (`nb * block`) per single batched `DSpark` launch
+    /// (`max_batch.clamp(DSPARK_BLOCK_SIZE, DSPARK_BATCH_MAX_TOKENS)`).
+    pub max_draft_b: usize,
     /// Exact non-greedy draft graph, lauched to propose one token (`k = 5`).
     pub draft_prob_graph: Option<CudaGraphExec>,
     /// Exact non-greedy draft graph for `k = 4` candidate tokens.
@@ -2794,6 +2797,74 @@ const UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES: usize = 3 * 1024 * 1024 * 1024;
 pub const DSPARK_BATCH_MAX_STREAMS: usize = 16;
 /// Maximum total stashed draft logit rows across one batched DSpark step (`5 * 5 = 25`).
 pub const DSPARK_BATCH_MAX_DRAFT_LOGITS: usize = 25;
+/// Maximum total draft tokens (`nb * block`) per single batched `DSpark` launch (`B <= 32` fused
+/// router+Sinkhorn megakernel, fused TP=4 P2P `AllReduce`+HC, zero-atomic `MoE`, and 32-row active
+/// `ws->meta[96..128]` window).
+pub(super) const DSPARK_BATCH_MAX_TOKENS: usize = 32;
+
+/// Compact `DSpark` draft block size for batched multi-stream drafting (`dspark_draft_batch_*`):
+/// clamps `k_steps` to `1..=DSPARK_BLOCK_SIZE` and returns `(ks + 1).min(DSPARK_BLOCK_SIZE)`
+/// (`k=1 -> 2`, `k=2 -> 3`, `k=3 -> 4`, `k=4..=5 -> 5`).
+///
+/// Single-stream `dspark_draft_5` and `dspark_draft_k_prob` remain at `block = DSPARK_BLOCK_SIZE` (`5`).
+#[inline]
+#[must_use]
+pub(super) const fn dspark_batch_block_size(k_steps: usize) -> usize {
+    let ks = if k_steps < 1 {
+        1
+    } else if k_steps > ds41::DSPARK_BLOCK_SIZE {
+        ds41::DSPARK_BLOCK_SIZE
+    } else {
+        k_steps
+    };
+    let block = ks + 1;
+    if block > ds41::DSPARK_BLOCK_SIZE {
+        ds41::DSPARK_BLOCK_SIZE
+    } else {
+        block
+    }
+}
+
+/// Compute `(max_draft_b, max_draft_streams)` for [`DsparkState`] given `max_batch`.
+#[inline]
+#[must_use]
+pub(super) const fn dspark_draft_limits(max_batch: usize) -> (usize, usize) {
+    let max_draft_b = if max_batch < ds41::DSPARK_BLOCK_SIZE {
+        ds41::DSPARK_BLOCK_SIZE
+    } else if max_batch > DSPARK_BATCH_MAX_TOKENS {
+        DSPARK_BATCH_MAX_TOKENS
+    } else {
+        max_batch
+    };
+    let half = max_batch / 2;
+    let max_draft_streams = if half < 1 {
+        1
+    } else if half > DSPARK_BATCH_MAX_STREAMS {
+        DSPARK_BATCH_MAX_STREAMS
+    } else {
+        half
+    };
+    (max_draft_b, max_draft_streams)
+}
+
+/// Maximum concurrent streams per single batched `DSpark` launch for `k_steps` given
+/// `(max_draft_b, max_draft_streams)` and [`dspark_batch_block_size`].
+#[inline]
+#[must_use]
+pub(super) const fn dspark_max_draft_streams_for(
+    max_draft_b: usize,
+    max_draft_streams: usize,
+    k_steps: usize,
+) -> usize {
+    let block = dspark_batch_block_size(k_steps);
+    let by_tokens = max_draft_b / block;
+    let cap = if by_tokens < max_draft_streams {
+        by_tokens
+    } else {
+        max_draft_streams
+    };
+    if cap < 1 { 1 } else { cap }
+}
 
 /// Default runtime cap on batched DSpark streams (`B = 2..=16`). With the lifted `B <= 32`
 /// megakernel, step-major `nb*ks` DSpark LM head compaction, batched Markov/rejection sampling,
@@ -4096,6 +4167,14 @@ fn load_layer_slabs(
 }
 
 impl DsparkState {
+    /// Maximum concurrent streams per single batched `DSpark` launch for `k_steps` using the
+    /// compact block size [`dspark_batch_block_size`].
+    #[inline]
+    #[must_use]
+    pub const fn max_draft_streams_for(&self, k_steps: usize) -> usize {
+        dspark_max_draft_streams_for(self.max_draft_b, self.max_draft_streams, k_steps)
+    }
+
     #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
@@ -4149,8 +4228,7 @@ impl DsparkState {
                 .collect();
             DeviceBuf::from_slice(&norms, stream)?
         };
-        let max_draft_streams = (max_batch / ds41::DSPARK_BLOCK_SIZE).clamp(1, 6);
-        let max_draft_b = max_draft_streams * ds41::DSPARK_BLOCK_SIZE;
+        let (max_draft_b, max_draft_streams) = dspark_draft_limits(max_batch);
         let d_base_v0 = DeviceBuf::<u32>::alloc(max_draft_b)?;
 
         let n_exp = ds41::DSPARK_N_ROUTED_EXPERTS; // 128
@@ -4451,6 +4529,7 @@ impl DsparkState {
             draft_batch_graphs: HashMap::new(),
             draft_batch_prob_graphs: HashMap::new(),
             max_draft_streams,
+            max_draft_b,
             draft_prob_graph: None,
             draft_prob_graph_k4: None,
             draft_prob_graph_k3: None,
@@ -6987,6 +7066,111 @@ mod phase1_policy_tests {
             vec![(1, 1_048_576)],
             "a single 1M FP4 LRU slot (~0.86 GiB) must cover a 0.5 GiB watermark deficit without touching MRU slots"
         );
+    }
+}
+
+#[cfg(test)]
+mod dspark_option1_tests {
+    use super::{
+        DSPARK_BATCH_MAX_DRAFT_LOGITS, DSPARK_BATCH_MAX_STREAMS, DSPARK_BATCH_MAX_TOKENS,
+        dspark_batch_block_size, dspark_batch_k_drafts, dspark_draft_limits,
+        dspark_max_draft_streams_for,
+    };
+
+    #[test]
+    fn test_dspark_batch_block_size_clamping() {
+        assert_eq!(dspark_batch_block_size(0), 2, "k=0 must clamp to ks=1 -> block=2");
+        assert_eq!(dspark_batch_block_size(1), 2, "k=1 must use block=2");
+        assert_eq!(dspark_batch_block_size(2), 3, "k=2 must use block=3");
+        assert_eq!(dspark_batch_block_size(3), 4, "k=3 must use block=4");
+        assert_eq!(dspark_batch_block_size(4), 5, "k=4 must use block=5");
+        assert_eq!(dspark_batch_block_size(5), 5, "k=5 must use block=5");
+        assert_eq!(dspark_batch_block_size(9), 5, "k>5 must clamp to block=5");
+    }
+
+    #[test]
+    fn test_dspark_max_draft_streams_for_sizes() {
+        let (b32, s32) = dspark_draft_limits(32);
+        assert_eq!(
+            (b32, s32),
+            (32, 16),
+            "max_batch=32 must yield max_draft_b=32, max_draft_streams=16"
+        );
+        assert_eq!(dspark_max_draft_streams_for(b32, s32, 1), 16, "max_batch=32 k=1 -> 16 streams");
+        assert_eq!(dspark_max_draft_streams_for(b32, s32, 2), 10, "max_batch=32 k=2 -> 10 streams");
+        assert_eq!(dspark_max_draft_streams_for(b32, s32, 3), 8, "max_batch=32 k=3 -> 8 streams");
+        assert_eq!(dspark_max_draft_streams_for(b32, s32, 4), 6, "max_batch=32 k=4 -> 6 streams");
+        assert_eq!(dspark_max_draft_streams_for(b32, s32, 5), 6, "max_batch=32 k=5 -> 6 streams");
+
+        let (b16, s16) = dspark_draft_limits(16);
+        assert_eq!(
+            (b16, s16),
+            (16, 8),
+            "max_batch=16 must yield max_draft_b=16, max_draft_streams=8"
+        );
+        assert_eq!(dspark_max_draft_streams_for(b16, s16, 1), 8, "max_batch=16 k=1 -> 8 streams");
+        assert_eq!(dspark_max_draft_streams_for(b16, s16, 2), 5, "max_batch=16 k=2 -> 5 streams");
+        assert_eq!(dspark_max_draft_streams_for(b16, s16, 3), 4, "max_batch=16 k=3 -> 4 streams");
+        assert_eq!(dspark_max_draft_streams_for(b16, s16, 4), 3, "max_batch=16 k=4 -> 3 streams");
+        assert_eq!(dspark_max_draft_streams_for(b16, s16, 5), 3, "max_batch=16 k=5 -> 3 streams");
+
+        let (b8, s8) = dspark_draft_limits(8);
+        assert_eq!(
+            (b8, s8),
+            (8, 4),
+            "max_batch=8 must yield max_draft_b=8, max_draft_streams=4"
+        );
+        assert_eq!(dspark_max_draft_streams_for(b8, s8, 1), 4, "max_batch=8 k=1 -> 4 streams");
+        assert_eq!(dspark_max_draft_streams_for(b8, s8, 2), 2, "max_batch=8 k=2 -> 2 streams");
+        assert_eq!(dspark_max_draft_streams_for(b8, s8, 3), 2, "max_batch=8 k=3 -> 2 streams");
+        assert_eq!(dspark_max_draft_streams_for(b8, s8, 4), 1, "max_batch=8 k=4 -> 1 stream");
+        assert_eq!(dspark_max_draft_streams_for(b8, s8, 5), 1, "max_batch=8 k=5 -> 1 stream");
+
+        let (b64, s64) = dspark_draft_limits(64);
+        assert_eq!(
+            (b64, s64),
+            (32, 16),
+            "max_batch=64 must cap draft tokens at 32 (fused B<=32 path)"
+        );
+        let (b1, s1) = dspark_draft_limits(1);
+        assert_eq!(
+            (b1, s1),
+            (5, 1),
+            "tiny max_batch=1 must still allocate 5-row DSpark buffers with max_draft_streams=1"
+        );
+    }
+
+    #[test]
+    fn test_dspark_option1_single_chunk_all_schedules() {
+        for max_batch in [16usize, 32, 64] {
+            let (max_draft_b, max_draft_streams) = dspark_draft_limits(max_batch);
+            let upper = if max_batch >= 32 {
+                DSPARK_BATCH_MAX_STREAMS
+            } else {
+                6
+            };
+            for nb in 2..=upper {
+                let ks = dspark_batch_k_drafts(nb, max_batch)
+                    .expect("supported concurrency must return Some(k_drafts)");
+                let block = dspark_batch_block_size(ks);
+                let max_s = dspark_max_draft_streams_for(max_draft_b, max_draft_streams, ks);
+                let n_chunks = nb.div_ceil(max_s);
+                assert_eq!(
+                    n_chunks, 1,
+                    "max_batch={max_batch} nb={nb} ks={ks} must launch in 1 chunk (max_s={max_s})"
+                );
+                assert!(
+                    nb * block <= max_draft_b
+                        && nb * block <= DSPARK_BATCH_MAX_TOKENS
+                        && nb * block <= max_batch,
+                    "draft rows overflow: nb={nb} block={block} max_draft_b={max_draft_b} max_batch={max_batch}"
+                );
+                assert!(
+                    nb * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS && 96 + nb * ks <= 128,
+                    "draft logits/meta overflow: nb={nb} ks={ks}"
+                );
+            }
+        }
     }
 }
 

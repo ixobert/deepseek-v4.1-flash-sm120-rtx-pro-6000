@@ -186,6 +186,62 @@ __global__ void engram_cache_gather_dequant_bf16_kernel(
     }
 }
 
+// Prefill-optimized 16-CTA ring-bijection gather/dequant (`n_ops >= 1024 && world_size > 1`):
+// Splits local (`dst0`) and remote P2P peers (`dst1..dst3`) into sequential single-target passes
+// using at most 16 CTAs (8.5% of SM120's 188 SMs). Eliminates both SM starvation of concurrent
+// MoE/MLA/HC kernels and 3-peer interleaved PCIe Gen5 Write-Combining thrashing against P2P AR.
+__global__ void engram_cache_gather_dequant_bf16_prefill_kernel(
+    const uint8_t* __restrict__ cache_weights,
+    const uint8_t* __restrict__ cache_scales,
+    const uint32_t* __restrict__ cache_slots,
+    const uint32_t* __restrict__ out_rows,
+    uint16_t* dst0,
+    uint16_t* dst1,
+    uint16_t* dst2,
+    uint16_t* dst3,
+    int world_size,
+    int n_ops) {
+    const int warp_id = static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31);
+    const int op_start = static_cast<int>(blockIdx.x) * 4 + warp_id;
+    const int op_stride = static_cast<int>(gridDim.x) * 4;
+    const int blk = lane >> 2;  // 8 elements/lane / 32 elements/scale_block = lane / 4 in 0..7
+
+    uint16_t* dsts[4] = {dst0, dst1, dst2, dst3};
+    const int n_peers = (world_size < 4) ? world_size : 4;
+
+    for (int peer = 0; peer < n_peers; ++peer) {
+        uint16_t* dst = dsts[peer];
+        if (dst == nullptr) continue;
+        for (int op = op_start; op < n_ops; op += op_stride) {
+            uint64_t slot = static_cast<uint64_t>(__ldg(cache_slots + op));
+            uint64_t out_row = static_cast<uint64_t>(__ldg(out_rows + op));
+
+            const uint2 w8 = __ldg(reinterpret_cast<const uint2*>(cache_weights + slot * kHeadDim) + lane);
+            uint2 s8 = (lane == 0)
+                ? __ldg(reinterpret_cast<const uint2*>(cache_scales + slot * kScaleBytes))
+                : make_uint2(0u, 0u);
+            s8.x = __shfl_sync(0xFFFFFFFFu, s8.x, 0);
+            s8.y = __shfl_sync(0xFFFFFFFFu, s8.y, 0);
+            uint32_t s_word = (blk < 4) ? s8.x : s8.y;
+            uint8_t s_byte = static_cast<uint8_t>((s_word >> ((blk & 3) * 8)) & 0xFFu);
+
+            uint4 out_v;
+            out_v.x = dequant_pair_u32(w8.x, 0, s_byte);
+            out_v.y = dequant_pair_u32(w8.x, 16, s_byte);
+            out_v.z = dequant_pair_u32(w8.y, 0, s_byte);
+            out_v.w = dequant_pair_u32(w8.y, 16, s_byte);
+
+            uint64_t v4_off = out_row * (kHeadDim / 8) + static_cast<uint64_t>(lane);
+            if (peer == 0) {
+                reinterpret_cast<uint4*>(dst)[v4_off] = out_v;
+            } else {
+                st_global_wt_v4(reinterpret_cast<uint4*>(dst) + v4_off, out_v);
+            }
+        }
+    }
+}
+
 // Bypass kernel for rare set-saturation overflows (all 4 ways already pinned in the same launch).
 __global__ void engram_bypass_dequant_bf16_kernel(
     const uint8_t* __restrict__ bypass_weights,
@@ -270,11 +326,19 @@ int ds_engram_cache_gather_dequant_bf16(
     int n_ops,
     ds_stream_t stream) {
     if (n_ops <= 0) return 0;
-    uint32_t grid = static_cast<uint32_t>((n_ops + 3) / 4);
-    engram_cache_gather_dequant_bf16_kernel<<<dim3(grid), dim3(128), 0,
-                                              reinterpret_cast<cudaStream_t>(stream)>>>(
-        cache_weights, cache_scales, cache_slots, out_rows, dst0, dst1, dst2, dst3, world_size,
-        n_ops);
+    uint32_t full_grid = static_cast<uint32_t>((n_ops + 3) / 4);
+    if (n_ops >= 1024 && world_size > 1) {
+        uint32_t grid = (full_grid < 16u) ? full_grid : 16u;
+        engram_cache_gather_dequant_bf16_prefill_kernel<<<dim3(grid), dim3(128), 0,
+                                                          reinterpret_cast<cudaStream_t>(stream)>>>(
+            cache_weights, cache_scales, cache_slots, out_rows, dst0, dst1, dst2, dst3, world_size,
+            n_ops);
+    } else {
+        engram_cache_gather_dequant_bf16_kernel<<<dim3(full_grid), dim3(128), 0,
+                                                  reinterpret_cast<cudaStream_t>(stream)>>>(
+            cache_weights, cache_scales, cache_slots, out_rows, dst0, dst1, dst2, dst3, world_size,
+            n_ops);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
