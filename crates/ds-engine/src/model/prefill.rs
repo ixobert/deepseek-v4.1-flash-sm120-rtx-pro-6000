@@ -20,6 +20,36 @@ use super::{
     prefill_completed_window_blocks, prefill_indexer_compact_plan, size_f32, tp4,
 };
 
+/// Typed error returned identically by all TP ranks when Rank 0's background GPU Engram thread
+/// fails and broadcasts [`PrefillGpuEngramSync::FAILED`] in lockstep.
+///
+/// Every rank exits at the exact same layer barrier (`eng_idx = 0` or `1`) before entering the
+/// next P2P collective, so this abort is symmetric and must NOT trigger
+/// [`tp4::abort_on_asymmetric_p2p_fault`].
+#[derive(Debug)]
+pub(super) struct SymmetricPrefillEngramAbort {
+    eng_idx: usize,
+}
+
+impl std::fmt::Display for SymmetricPrefillEngramAbort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "background GPU Engram population failed for layer {}",
+            self.eng_idx
+        )
+    }
+}
+
+impl std::error::Error for SymmetricPrefillEngramAbort {}
+
+/// Returns `true` when `err` represents a symmetric lockstep prefill Engram abort across all ranks.
+#[inline]
+pub(super) fn is_symmetric_prefill_engram_abort(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(<dyn std::error::Error + 'static>::is::<SymmetricPrefillEngramAbort>)
+}
+
 /// Lock-free per-layer readiness barrier for Chunk-0 overlapped GPU Engram population.
 /// Rank 0's background thread populates `eng_idx = 0` while all 4 GPUs execute Layer 0,
 /// and `eng_idx = 1` while all 4 GPUs execute Layers 1..13, eliminating synchronous
@@ -80,10 +110,9 @@ impl PrefillGpuEngramSync {
                 std::thread::yield_now();
             }
         };
-        ensure!(
-            state == Self::READY,
-            "background GPU Engram population failed for layer {eng_idx}"
-        );
+        if state != Self::READY {
+            return Err(anyhow::Error::new(SymmetricPrefillEngramAbort { eng_idx }));
+        }
         Ok(())
     }
 }
@@ -201,6 +230,15 @@ impl Gb300ModelRunner {
         Ok(out)
     }
 
+    /// Clear one-shot per-step logit-mask and readout-capture flags while preserving any
+    /// already-copied `last_readout_hidden_bf16` payload until `extract_readout` / `clear_readout_capture`.
+    #[inline]
+    fn clear_one_shot_step_flags(&mut self) {
+        self.logit_mask_rows = 0;
+        self.force_full_logits = false;
+        self.capture_readout_hidden = false;
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "the prefill chunk needs the slot, the strip range, the tokens, the Engram history and the stream in one call site"
@@ -232,97 +270,103 @@ impl Gb300ModelRunner {
         encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(Option<u32>, [i64; 3])> {
-        let k = tokens.len();
-        let max_k = self.max_prefill_chunk();
-        ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
-        let chunk_end = start_pos.saturating_add(k);
-        if let Ok(slot_idx) = usize::try_from(seq_slot) {
-            self.invalidate_slot_live_kv_if_below(slot_idx, start_pos);
-            self.record_slot_kv_high_water(slot_idx, chunk_end);
-        }
-        let has_img = encoded_images.is_some_and(|imgs| {
-            imgs.iter()
-                .any(|im| im.start < chunk_end && im.start.saturating_add(im.data.span_len) > start_pos)
-        });
-        // Keep short prompts (k < 64) on the warm B<=16 CUDA-Graph path for lowest short-TTFT
-        // and hot-swap warmup; dispatch large chunks (or any chunk with image spans) to PrefillScratch.
-        if (k >= 64 || has_img) && self.prefill_scratch.is_some() {
-            let (tok, final_hist) = self.forward_real_prefill_large(
-                seq_slot,
-                start_pos,
-                tokens,
-                next_tokens,
-                init_hist,
-                temperature,
-                top_p,
-                is_final,
-                prompt_len,
-                shared_target,
-                encoded_images,
-                rng_state,
-            )?;
-            return Ok((if is_final { Some(tok) } else { None }, final_hist));
-        }
-        ensure!(
-            !has_img,
-            "multimodal prefill requires PrefillScratch (image spans cannot use small-chunk fallback)"
-        );
-        let seed_dspark =
-            is_final || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
-        ensure!(k <= 16, "prefill chunk {k} > 16 without PrefillScratch");
-        let mut pos_ids = [0i32; 16];
-        let mut seq_slots = [seq_slot; 16];
-        let mut hists = [[0i64; 3]; 16];
-        let pad_cid = self
-            .engram_hasher
-            .as_ref()
-            .map_or(2, |h| h.pad_compressed_id());
-        let mut cur_h = init_hist;
-        for i in 0..k {
-            pos_ids[i] = count_i32(start_pos + i);
-            seq_slots[i] = seq_slot;
-            hists[i] = cur_h;
-            let cid = self
-                .engram_hasher
-                .as_deref()
-                .map_or(pad_cid, |h| h.compress_id(tokens[i]));
-            cur_h = [cur_h[1], cur_h[2], cid];
-        }
-
-        let pred_tok = if is_final {
-            let mut temps = [0.0f32; 16];
-            let mut top_ps = [1.0f32; 16];
-            temps[k - 1] = temperature;
-            top_ps[k - 1] = top_p;
-            let preds = self.forward_real_step(
-                tokens,
-                &pos_ids[..k],
-                &seq_slots[..k],
-                &hists[..k],
-                &temps[..k],
-                &top_ps[..k],
-                rng_state,
-            )?;
-            Some(preds[k - 1])
-        } else {
-            self.forward_real_prefill_step(
-                tokens,
-                &pos_ids[..k],
-                &seq_slots[..k],
-                &hists[..k],
-            )?;
-            None
-        };
-
-        if is_final {
-            // `forward_real_step` already overlaps DSpark KV seeding for all b in 1..=16 (H6/LOW-1).
-            if self.tp.rank == 0 && self.dspark.is_some() && seq_slot >= 0 {
-                self.mark_slot_mtp_seeded(idx_usize(seq_slot), start_pos, start_pos + k);
+        let res = (|| -> Result<(Option<u32>, [i64; 3])> {
+            let k = tokens.len();
+            let max_k = self.max_prefill_chunk();
+            ensure!(k > 0 && k <= max_k, "prefill chunk {k} must be in 1..={max_k}");
+            let chunk_end = start_pos.saturating_add(k);
+            if let Ok(slot_idx) = usize::try_from(seq_slot) {
+                self.invalidate_slot_live_kv_if_below(slot_idx, start_pos);
+                self.record_slot_kv_high_water(slot_idx, chunk_end);
             }
-        } else if seed_dspark {
-            self.dspark_seed_kv(seq_slot, count_i32(start_pos), k)?;
+            let has_img = encoded_images.is_some_and(|imgs| {
+                imgs.iter()
+                    .any(|im| im.start < chunk_end && im.start.saturating_add(im.data.span_len) > start_pos)
+            });
+            // Keep short prompts (k < 64) on the warm B<=16 CUDA-Graph path for lowest short-TTFT
+            // and hot-swap warmup; dispatch large chunks (or any chunk with image spans) to PrefillScratch.
+            if (k >= 64 || has_img) && self.prefill_scratch.is_some() {
+                let (tok, final_hist) = self.forward_real_prefill_large(
+                    seq_slot,
+                    start_pos,
+                    tokens,
+                    next_tokens,
+                    init_hist,
+                    temperature,
+                    top_p,
+                    is_final,
+                    prompt_len,
+                    shared_target,
+                    encoded_images,
+                    rng_state,
+                )?;
+                return Ok((if is_final { Some(tok) } else { None }, final_hist));
+            }
+            ensure!(
+                !has_img,
+                "multimodal prefill requires PrefillScratch (image spans cannot use small-chunk fallback)"
+            );
+            let seed_dspark =
+                is_final || prefill_chunk_needs_dspark_seed(start_pos, k, prompt_len, shared_target);
+            ensure!(k <= 16, "prefill chunk {k} > 16 without PrefillScratch");
+            let mut pos_ids = [0i32; 16];
+            let mut seq_slots = [seq_slot; 16];
+            let mut hists = [[0i64; 3]; 16];
+            let pad_cid = self
+                .engram_hasher
+                .as_ref()
+                .map_or(2, |h| h.pad_compressed_id());
+            let mut cur_h = init_hist;
+            for i in 0..k {
+                pos_ids[i] = count_i32(start_pos + i);
+                seq_slots[i] = seq_slot;
+                hists[i] = cur_h;
+                let cid = self
+                    .engram_hasher
+                    .as_deref()
+                    .map_or(pad_cid, |h| h.compress_id(tokens[i]));
+                cur_h = [cur_h[1], cur_h[2], cid];
+            }
+
+            let pred_tok = if is_final {
+                let mut temps = [0.0f32; 16];
+                let mut top_ps = [1.0f32; 16];
+                temps[k - 1] = temperature;
+                top_ps[k - 1] = top_p;
+                let preds = self.forward_real_step(
+                    tokens,
+                    &pos_ids[..k],
+                    &seq_slots[..k],
+                    &hists[..k],
+                    &temps[..k],
+                    &top_ps[..k],
+                    rng_state,
+                )?;
+                Some(preds[k - 1])
+            } else {
+                self.forward_real_prefill_step(
+                    tokens,
+                    &pos_ids[..k],
+                    &seq_slots[..k],
+                    &hists[..k],
+                )?;
+                None
+            };
+
+            if is_final {
+                // `forward_real_step` already overlaps DSpark KV seeding for all b in 1..=16 (H6/LOW-1).
+                if self.tp.rank == 0 && self.dspark.is_some() && seq_slot >= 0 {
+                    self.mark_slot_mtp_seeded(idx_usize(seq_slot), start_pos, start_pos + k);
+                }
+            } else if seed_dspark {
+                self.dspark_seed_kv(seq_slot, count_i32(start_pos), k)?;
+            }
+            Ok((pred_tok, cur_h))
+        })();
+        if is_final && res.is_err() {
+            self.clear_one_shot_step_flags();
         }
-        Ok((pred_tok, cur_h))
+        res
     }
 
     /// Dedicated large-chunk (`64 <= k <= PREFILL_MAX_M = 2048`) causal prefill path using
@@ -363,6 +407,28 @@ impl Gb300ModelRunner {
         encoded_images: Option<&[crate::vision::EncodedImage]>,
         rng_state: &mut u64,
     ) -> Result<(u32, [i64; 3])> {
+        let res = (|| -> Result<(u32, [i64; 3])> {
+        ensure!(
+            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_batch,
+            "prefill seq_slot ({seq_slot}) out of bounds [0, {})",
+            self.scratch.max_batch
+        );
+        ensure!(
+            self.prefill_scratch.is_some(),
+            "forward_real_prefill_large requires PrefillScratch"
+        );
+        let max_k = self.max_prefill_chunk();
+        ensure!(
+            !tokens.is_empty() && tokens.len() <= max_k,
+            "prefill chunk len ({}) out of bounds [1, {max_k}]",
+            tokens.len()
+        );
+        ensure!(
+            start_pos + tokens.len() <= self.scratch.max_seq_len,
+            "prefill range [{start_pos}..{}) exceeds max_seq_len ({})",
+            start_pos + tokens.len(),
+            self.scratch.max_seq_len
+        );
         if let Ok(slot_idx) = usize::try_from(seq_slot) {
             self.invalidate_slot_live_kv_if_below(slot_idx, start_pos);
             self.record_slot_kv_high_water(slot_idx, start_pos.saturating_add(tokens.len()));
@@ -719,6 +785,11 @@ impl Gb300ModelRunner {
                 None,
             )
         }
+        })();
+        if is_final && res.is_err() {
+            self.clear_one_shot_step_flags();
+        }
+        res
     }
 
     #[expect(
@@ -751,6 +822,16 @@ impl Gb300ModelRunner {
         gpu_engram_bank: Option<usize>,
         gpu_engram_sync: Option<&PrefillGpuEngramSync>,
     ) -> Result<(u32, [i64; 3])> {
+        // Consume one-shot final-chunk readout/mask flags at entry so early `?` errors cannot
+        // leak armed flags into a later batch (`HIGH-1`).
+        let (masked, capture_hidden) = if is_final {
+            let m = std::mem::take(&mut self.logit_mask_rows) > 0;
+            self.force_full_logits = false;
+            let ch = std::mem::take(&mut self.capture_readout_hidden);
+            (m, ch)
+        } else {
+            (false, false)
+        };
         let k = tokens.len();
         ensure!(
             seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_batch,
@@ -763,6 +844,10 @@ impl Gb300ModelRunner {
             "prefill range [{start_pos}..{}) exceeds max_seq_len ({})",
             start_pos + k,
             self.scratch.max_seq_len
+        );
+        let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+            "ForwardRealPrefillLarge",
+            self.tp_followers.as_ref(),
         );
 
         // Commit any background hot-swaps completed before this chunk so expert tables stay consistent.
@@ -2656,6 +2741,13 @@ impl Gb300ModelRunner {
                 Ok(())
                 })();
                 if let Err(err) = mb_res {
+                    if self.tp_followers.is_some() && !is_symmetric_prefill_engram_abort(&err) {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealPrefillLarge",
+                            0,
+                            &format!("Rank 0 micro-batch prefill failed: {err:#}"),
+                        );
+                    }
                     // Drain all three participating streams before propagating the error so no
                     // async kernel on `prefill_compute_stream` or `aux_stream` can race with
                     // subsequent requests or scratch reuse on `self.stream`.
@@ -4304,13 +4396,23 @@ impl Gb300ModelRunner {
             self.win_bounce = Some(pool);
             self.slot_win_blocks = slot_win_blocks;
         }
-        if scope_res.is_err() {
-            // Drain any in-flight GPU work on `aux_stream` / `stream` (covers both micro-batch
-            // and non-micro-batch early returns before `in_bank` scratch can be reused).
+        if let Err(ref err) = scope_res {
+            if is_symmetric_prefill_engram_abort(err) {
+                p2p_guard.disarm();
+            } else {
+                p2p_guard.fault(err);
+            }
+            // Drain any in-flight GPU work on `aux_stream` / `swap_stream` / `stream` (covers both
+            // micro-batch and non-micro-batch early returns before `in_bank` / cold staging scratch
+            // can be reused, `LOW-2`).
             let _ = self.aux_stream.sync();
+            let _ = self.swap_stream.sync();
             let _ = self.stream.sync();
         }
         scope_res?;
+        if let Err(ref err) = bg_win_res {
+            p2p_guard.fault(err);
+        }
         bg_win_res?;
 
         let prefill = self
@@ -4391,7 +4493,7 @@ impl Gb300ModelRunner {
                         "prefill_argmax_last_tok",
                     )?;
                 }
-                if self.capture_readout_hidden && self.tp.rank == 0 {
+                if capture_hidden && self.tp.rank == 0 {
                     let mut h_bf16 = vec![0u16; ds41::HIDDEN_SIZE];
                     prefill.h_norm.copy_prefix_to_host(&mut h_bf16, &self.stream)?;
                     self.last_readout_hidden_bf16 = h_bf16;
@@ -4598,7 +4700,11 @@ impl Gb300ModelRunner {
         if is_final {
             flight.set_layer(None);
             flight.set_subop(FlightSubop::StreamSync);
-            self.stream.sync()?;
+            if let Err(err) = self.stream.sync() {
+                p2p_guard.fault(&err);
+                return Err(err);
+            }
+            p2p_guard.disarm();
             if let Some(ref mut ps) = self.prefill_scratch {
                 ps.input_banks[in_bank_idx].in_flight = false;
                 ps.input_banks[in_bank_idx].in_flight_images.clear();
@@ -4606,10 +4712,6 @@ impl Gb300ModelRunner {
             flight.set_subop(FlightSubop::WinBounceDrain);
             self.flush_pending_win_blocks()?;
             self.prefill_async_in_flight = false;
-            let masked = self.logit_mask_rows > 0;
-            self.logit_mask_rows = 0;
-            self.force_full_logits = false;
-            self.capture_readout_hidden = false;
             if self.head_weight.is_some() && self.tp.rank == 0 {
                 if masked {
                     let s = self.stream.raw();
@@ -4648,6 +4750,7 @@ impl Gb300ModelRunner {
             // while Grace CPU advances to drain older bounce bank & prepare the next chunk!
             self.prefill_async_in_flight = true;
             let _ = self.stream.is_idle();
+            p2p_guard.disarm();
         }
 
         if need_dspark_seed && self.tp.rank == 0 {
@@ -5114,6 +5217,7 @@ impl Gb300ModelRunner {
         &mut self,
         items: &[PackedPrefillItem<'_>],
     ) -> Result<Vec<(u32, [i64; 3], u64)>> {
+        self.clear_one_shot_step_flags();
         let n_seqs = items.len();
         ensure!(
             n_seqs >= 1 && n_seqs <= self.scratch.max_batch,
@@ -5291,6 +5395,10 @@ impl Gb300ModelRunner {
                 gpu_engram_bank,
             })?;
         }
+        let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+            "ForwardRealPrefillPackedBatch",
+            self.tp_followers.as_ref(),
+        );
         let res = self.forward_real_prefill_packed_batch_impl(
             &flat_tokens,
             &flat_pos_ids,
@@ -5300,6 +5408,10 @@ impl Gb300ModelRunner {
             pregathered.as_deref(),
             gpu_engram_bank,
         );
+        match &res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         if let Some(ref followers) = self.tp_followers {
             let f_res = followers.wait_all();
             res.and_then(|()| f_res)?;
@@ -5361,6 +5473,7 @@ impl Gb300ModelRunner {
         pregathered_engram: Option<&[Vec<u16>; 2]>,
         gpu_engram_bank: Option<usize>,
     ) -> Result<()> {
+        self.clear_one_shot_step_flags();
         let k = flat_tokens.len();
         let n_seqs = last_tok_idxs.len();
         if !self.pending_swaps.is_empty() {
@@ -6641,7 +6754,6 @@ impl Gb300ModelRunner {
             ps.input_banks[in_bank_idx].in_flight_images.clear();
         }
         self.prefill_async_in_flight = false;
-        self.logit_mask_rows = 0;
         Ok(())
     }
 }

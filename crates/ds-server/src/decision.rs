@@ -1213,6 +1213,7 @@ async fn collect_thinking_tokens(
     let mut prompt_tokens = 0usize;
     let mut cached_tokens = 0usize;
     let mut saw_override = false;
+    let mut saw_terminal = false;
 
     while let Ok(ev) = rx.recv_async().await {
         match ev {
@@ -1228,12 +1229,14 @@ async fn collect_thinking_tokens(
                 text_override,
             } => {
                 if token_id == think_end_id {
+                    saw_terminal = true;
                     break;
                 }
                 if let Some(chunk) = text_override {
                     saw_override = true;
                     if let Some(pos) = chunk.find(THINK_END) {
                         text.push_str(&chunk[..pos]);
+                        saw_terminal = true;
                         break;
                     }
                     text.push_str(&chunk);
@@ -1253,6 +1256,7 @@ async fn collect_thinking_tokens(
             } => {
                 prompt_tokens = pt;
                 cached_tokens = ct;
+                saw_terminal = true;
                 break;
             }
             StreamEvent::Error(msg) => {
@@ -1265,6 +1269,16 @@ async fn collect_thinking_tokens(
                 ));
             }
         }
+    }
+
+    if !saw_terminal {
+        return Err(error_response(
+            500,
+            "engine stream closed unexpectedly",
+            "server_error",
+            None,
+            "engine_closed",
+        ));
     }
 
     if !saw_override && !token_ids.is_empty() {
@@ -1882,5 +1896,41 @@ mod tests {
         assert_eq!(resp["answers"]["adapt_q"]["mode"], "slow", "adapt_q escalated");
         assert_eq!(resp["answers"]["adapt_q"]["escalated"], true, "adapt_q marked escalated");
         assert!(resp["answers"]["adapt_q"]["features"]["max_prob"].is_f64(), "features attached");
+    }
+
+    #[test]
+    fn collect_thinking_tokens_fails_closed_on_abrupt_engine_drop() {
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("build monoio runtime");
+        let tok = decision_test_tokenizer();
+
+        for send_partial in [false, true] {
+            let (tx, rx) = flume::unbounded::<StreamEvent>();
+            if send_partial {
+                tx.send(StreamEvent::Token {
+                    token_id: 16,
+                    text_override: Some("thinking".into()),
+                })
+                .expect("send partial thinking token");
+            }
+            drop(tx);
+
+            let res = rt.block_on(collect_thinking_tokens(rx, &tok, 106));
+            let Err(resp) = res else {
+                panic!("abrupt engine drop must fail closed (send_partial={send_partial})");
+            };
+            assert_eq!(
+                resp.status, 500,
+                "abrupt drop must return HTTP 500 (send_partial={send_partial})"
+            );
+            let body: Value =
+                serde_json::from_slice(&resp.body).expect("parse error JSON response");
+            assert_eq!(
+                body["error"]["code"], "engine_closed",
+                "error code must be engine_closed (send_partial={send_partial})"
+            );
+        }
     }
 }

@@ -87,6 +87,7 @@ int ds_cuda_stream_wait_event(ds_stream_t stream, ds_event_t ev);
 typedef void* ds_graph_exec_t;
 int ds_cuda_graph_begin_capture(ds_stream_t stream);
 int ds_cuda_graph_end_capture(ds_stream_t stream, ds_graph_exec_t* out_exec);
+int ds_cuda_graph_abort_capture(ds_stream_t stream);
 int ds_cuda_graph_launch(ds_graph_exec_t exec, ds_stream_t stream);
 int ds_cuda_graph_destroy(ds_graph_exec_t exec);
 

@@ -291,13 +291,37 @@ int ds_cuda_graph_begin_capture(ds_stream_t stream) {
 int ds_cuda_graph_end_capture(ds_stream_t stream, ds_graph_exec_t* out_exec) {
     cudaGraph_t graph = nullptr;
     cudaError_t err = cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph);
-    if (err != cudaSuccess) return static_cast<int>(err);
+    if (err != cudaSuccess) {
+        if (graph != nullptr) {
+            cudaGraphDestroy(graph);
+        }
+        return static_cast<int>(err);
+    }
     cudaGraphExec_t exec = nullptr;
     err = cudaGraphInstantiate(&exec, graph, 0);
     cudaGraphDestroy(graph);
-    if (err != cudaSuccess) return static_cast<int>(err);
+    if (err != cudaSuccess) {
+        if (exec != nullptr) {
+            cudaGraphExecDestroy(exec);
+        }
+        return static_cast<int>(err);
+    }
     *out_exec = static_cast<ds_graph_exec_t>(exec);
     return 0;
+}
+
+int ds_cuda_graph_abort_capture(ds_stream_t stream) {
+    cudaGraph_t graph = nullptr;
+    cudaError_t err = cudaStreamEndCapture(static_cast<cudaStream_t>(stream), &graph);
+    if (graph != nullptr) {
+        cudaGraphDestroy(graph);
+    }
+    if (err != cudaSuccess) {
+        // Drain any sticky thread-local capture error (e.g. cudaErrorStreamCaptureInvalidated)
+        // so subsequent kernel launches on this thread are never poisoned.
+        (void)cudaGetLastError();
+    }
+    return static_cast<int>(err);
 }
 
 int ds_cuda_graph_launch(ds_graph_exec_t exec, ds_stream_t stream) {

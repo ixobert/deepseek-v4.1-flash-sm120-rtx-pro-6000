@@ -63,28 +63,108 @@ unsafe fn uva_store_release(ptr: *mut u32, val: u32) {
     }
 }
 
-struct EngramFlagGuard {
+/// Multi-rank RAII guard ensuring both Engram readiness flag words (`eng_idx = 0, 1`) on Rank 0
+/// and all TP followers are release-stored to `epoch` on early `Err`, unwind panic, or explicit
+/// signaling so no GPU ever deadlocks inside `ds_wait_uva_flag_u32` (`CRITICAL-1c`).
+pub(crate) struct EngramFlagGuard {
     ready_ptr: *mut u32,
+    follower_ready_ptrs: [usize; 3],
+    n_followers: usize,
     epoch: u32,
     done0: bool,
     done1: bool,
 }
 
-impl Drop for EngramFlagGuard {
-    fn drop(&mut self) {
-        #[expect(
-            clippy::multiple_unsafe_ops_per_block,
-            reason = "the two engram flag words are signalled together for one step, and the second store offset belongs to the same release"
-        )]
-        // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
-        unsafe {
-            if !self.done0 {
-                uva_store_release(self.ready_ptr, self.epoch);
-            }
-            if !self.done1 {
-                uva_store_release(self.ready_ptr.add(1), self.epoch);
+impl EngramFlagGuard {
+    /// Construct a multi-rank guard from Rank 0's `d_engram_ready` pointer and optional TP followers.
+    #[inline]
+    fn new(
+        ready_ptr: *mut u32,
+        followers: Option<&tp4::TpFollowers>,
+        epoch: u32,
+    ) -> Self {
+        let mut ptrs = [0usize; 3];
+        let mut n = 0usize;
+        if let Some(f) = followers {
+            for sink in f.engram_sinks().iter().take(3) {
+                ptrs[n] = sink.ready_ptr;
+                n += 1;
             }
         }
+        Self::from_raw(ready_ptr, &ptrs[..n], epoch)
+    }
+
+    /// Construct a guard directly from Rank 0's ready-flag pointer and exposed follower addresses.
+    #[inline]
+    pub(crate) fn from_raw(ready_ptr: *mut u32, follower_ready_ptrs: &[usize], epoch: u32) -> Self {
+        let mut ptrs = [0usize; 3];
+        let n = follower_ready_ptrs.len().min(3);
+        ptrs[..n].copy_from_slice(&follower_ready_ptrs[..n]);
+        Self {
+            ready_ptr,
+            follower_ready_ptrs: ptrs,
+            n_followers: n,
+            epoch,
+            done0: false,
+            done1: false,
+        }
+    }
+
+    /// Mark Engram layer `eng_idx` (`0` or `1`) as already populated and signaled across all ranks.
+    #[inline]
+    pub(crate) const fn mark_done(&mut self, eng_idx: usize) {
+        if eng_idx == 0 {
+            self.done0 = true;
+        } else {
+            self.done1 = true;
+        }
+    }
+
+    #[inline]
+    fn signal_layer(&self, eng_idx: usize) {
+        // SAFETY: `self.ready_ptr` points to Rank 0's live 2-word `d_engram_ready` pinned array
+        // and `eng_idx < 2`.
+        let rp0 = unsafe { self.ready_ptr.add(eng_idx) };
+        // SAFETY: `rp0` is a live `u32` flag cell owned by Rank 0; release-store unblocks GPU 0.
+        unsafe {
+            uva_store_release(rp0, self.epoch);
+        }
+        for &addr in &self.follower_ready_ptrs[..self.n_followers] {
+            let base = std::ptr::with_exposed_provenance_mut::<u32>(addr);
+            // SAFETY: each follower's `d_engram_ready` is a live 2-word pinned host array kept
+            // alive for the entire lifetime of `TpFollowers`, and `eng_idx < 2`.
+            let rp = unsafe { base.add(eng_idx) };
+            // SAFETY: `rp` points to that follower's live pinned host ready flag word.
+            unsafe {
+                uva_store_release(rp, self.epoch);
+            }
+        }
+    }
+
+    #[inline]
+    fn signal_remaining(&mut self) {
+        if !self.done0 {
+            self.signal_layer(0);
+            self.done0 = true;
+        }
+        if !self.done1 {
+            self.signal_layer(1);
+            self.done1 = true;
+        }
+    }
+
+    /// Release-store `epoch` to every unsignaled Engram layer across Rank 0 and all followers,
+    /// then disarm the guard so its `Drop` is a no-op.
+    #[inline]
+    pub(crate) fn signal_and_disarm(mut self) {
+        self.signal_remaining();
+    }
+}
+
+impl Drop for EngramFlagGuard {
+    #[inline]
+    fn drop(&mut self) {
+        self.signal_remaining();
     }
 }
 
@@ -199,7 +279,7 @@ pub fn parse_kv_dtype(raw: Option<&str>) -> KvDtype {
 }
 
 /// Read `DS_KV_DTYPE` from the process environment (defaulting to [`KvDtype::Fp4`]).
-fn configured_kv_dtype() -> KvDtype {
+pub fn configured_kv_dtype() -> KvDtype {
     let raw = std::env::var("DS_KV_DTYPE").ok();
     parse_kv_dtype(raw.as_deref())
 }
@@ -2520,8 +2600,18 @@ pub struct Gb300ModelRunner {
     commit_ptr_stage: [UvaPinnedBuf<ffi::DsExpertPtrPatch>; 2],
     commit_mask_stage: [UvaPinnedBuf<ffi::DsMaskPatch>; 2],
     commit_stage_bank: usize,
+    /// Per-bank completion events recorded on `self.stream` after `commit_completed_hot_swaps`
+    /// reads `commit_{ptr,mask}_stage[bank]`, synced before the bank is overwritten (`HIGH-4`).
+    commit_stage_done_ev: [CudaEvent; 2],
+    /// Tracks whether `commit_stage_done_ev[bank]` was recorded and must be synced before reuse.
+    commit_stage_used: [bool; 2],
     evict_ptr_stage: UvaPinnedBuf<ffi::DsExpertPtrPatch>,
     evict_mask_stage: UvaPinnedBuf<ffi::DsMaskPatch>,
+    /// Cross-stream fence recorded on `self.stream` after eviction patching and waited on by
+    /// `self.swap_stream` before H2D DMA overwrites evicted HBM expert slots (`HIGH-4`).
+    ev_evict_patch_done: CudaEvent,
+    /// Tracks whether `ev_evict_patch_done` was recorded and must be synced before reusing `evict_*_stage`.
+    evict_stage_used: bool,
     /// Round-robin starting layer for fair cross-layer hot-swap promotion.
     pub swap_layer_cursor: usize,
     /// Event that forks the attention branch off `stream`.
@@ -4528,8 +4618,12 @@ impl Gb300ModelRunner {
             commit_ptr_stage: [UvaPinnedBuf::alloc(1)?, UvaPinnedBuf::alloc(1)?],
             commit_mask_stage: [UvaPinnedBuf::alloc(1)?, UvaPinnedBuf::alloc(1)?],
             commit_stage_bank: 0,
+            commit_stage_done_ev: [CudaEvent::new()?, CudaEvent::new()?],
+            commit_stage_used: [false; 2],
             evict_ptr_stage: UvaPinnedBuf::alloc(1)?,
             evict_mask_stage: UvaPinnedBuf::alloc(1)?,
+            ev_evict_patch_done: CudaEvent::new()?,
+            evict_stage_used: false,
             swap_layer_cursor: 0,
             ev_fork_attn: CudaEvent::new()?,
             ev_join_kv: CudaEvent::new()?,
@@ -5377,8 +5471,12 @@ impl Gb300ModelRunner {
                 UvaPinnedBuf::alloc(ds41::NUM_HIDDEN_LAYERS)?,
             ],
             commit_stage_bank: 0,
+            commit_stage_done_ev: [CudaEvent::new()?, CudaEvent::new()?],
+            commit_stage_used: [false; 2],
             evict_ptr_stage: UvaPinnedBuf::alloc(32)?,
             evict_mask_stage: UvaPinnedBuf::alloc(ds41::NUM_HIDDEN_LAYERS)?,
+            ev_evict_patch_done: CudaEvent::new()?,
+            evict_stage_used: false,
             swap_layer_cursor: 0,
             ev_fork_attn: CudaEvent::new()?,
             ev_join_kv: CudaEvent::new()?,
@@ -5518,100 +5616,103 @@ impl Gb300ModelRunner {
         token_ids: &[u32],
         hidden: ReadoutHiddenCapture,
     ) -> Result<(Vec<f32>, Option<Vec<f32>>)> {
-        ensure!(
-            self.tp.rank == 0 && self.head_weight.is_some(),
-            "decision readout requires Rank 0 with loaded LM head"
-        );
-        let vocab = ds41::VOCAB_SIZE;
-        let row_off = row_idx
-            .checked_mul(vocab)
-            .ok_or_else(|| anyhow::anyhow!("readout row offset overflow for row {row_idx}"))?;
-        ensure!(
-            row_off.saturating_add(vocab) <= self.scratch.logits.len(),
-            "readout row {row_idx} exceeds scratch.logits capacity"
-        );
-        if self.readout_logits_host.len() != vocab {
-            self.readout_logits_host.resize(vocab, 0.0);
-        }
-        let logits_bytes = std::mem::size_of_val(self.readout_logits_host.as_slice());
-        // SAFETY: `row_off + vocab <= scratch.logits.len()` is checked above; `readout_logits_host`
-        // is a disjoint `[vocab]` host buffer synced on `self.stream` before being read below.
-        let src_ptr = unsafe { self.scratch.logits.as_ptr().add(row_off) };
-        check_cuda(
-            // SAFETY: valid device and host pointers for `logits_bytes` on `self.stream`.
-            unsafe {
-                ffi::ds_cuda_memcpy_d2h(
-                    self.readout_logits_host.as_mut_ptr().cast(),
-                    src_ptr.cast(),
-                    logits_bytes,
-                    self.stream.raw(),
-                )
-            },
-            "extract_readout_logits_d2h",
-        )?;
-        self.stream.sync()?;
-
-        let mut out_logits = Vec::with_capacity(token_ids.len());
-        for &tid in token_ids {
-            let idx = id_usize(tid);
+        let res = (|| -> Result<(Vec<f32>, Option<Vec<f32>>)> {
             ensure!(
-                idx < vocab,
-                "readout token_id {tid} exceeds vocab size {vocab}"
+                self.tp.rank == 0 && self.head_weight.is_some(),
+                "decision readout requires Rank 0 with loaded LM head"
             );
-            out_logits.push(self.readout_logits_host[idx]);
-        }
-
-        let hidden_state = match hidden {
-            ReadoutHiddenCapture::Skip => None,
-            ReadoutHiddenCapture::Capture => {
-                let d = ds41::HIDDEN_SIZE;
-                let bf16_vec: Vec<u16> = match source {
-                    ReadoutBufferSource::LargePrefill => {
-                        ensure!(
-                            self.last_readout_hidden_bf16.len() >= d,
-                            "captured prefill hidden state missing (got {} elements, expected {d})",
-                            self.last_readout_hidden_bf16.len()
-                        );
-                        self.last_readout_hidden_bf16[..d].to_vec()
-                    }
-                    ReadoutBufferSource::SmallChunk => {
-                        let h_off = row_idx
-                            .checked_mul(d)
-                            .ok_or_else(|| anyhow::anyhow!("readout hidden row offset overflow"))?;
-                        ensure!(
-                            h_off.saturating_add(d) <= self.scratch.h_norm.len(),
-                            "readout hidden row {row_idx} exceeds scratch.h_norm capacity"
-                        );
-                        let mut h_bf16 = vec![0u16; d];
-                        let h_bytes = std::mem::size_of_val(h_bf16.as_slice());
-                        // SAFETY: `h_off + d <= scratch.h_norm.len()` is checked above.
-                        let h_src = unsafe { self.scratch.h_norm.as_ptr().add(h_off) };
-                        check_cuda(
-                            // SAFETY: valid device and host pointers for `h_bytes` on `self.stream`.
-                            unsafe {
-                                ffi::ds_cuda_memcpy_d2h(
-                                    h_bf16.as_mut_ptr().cast(),
-                                    h_src.cast(),
-                                    h_bytes,
-                                    self.stream.raw(),
-                                )
-                            },
-                            "extract_readout_hidden_d2h",
-                        )?;
-                        self.stream.sync()?;
-                        h_bf16
-                    }
-                };
-                let h_f32: Vec<f32> = bf16_vec
-                    .into_iter()
-                    .map(|bits| half::bf16::from_bits(bits).to_f32())
-                    .collect();
-                Some(h_f32)
+            let vocab = ds41::VOCAB_SIZE;
+            let row_off = row_idx
+                .checked_mul(vocab)
+                .ok_or_else(|| anyhow::anyhow!("readout row offset overflow for row {row_idx}"))?;
+            ensure!(
+                row_off.saturating_add(vocab) <= self.scratch.logits.len(),
+                "readout row {row_idx} exceeds scratch.logits capacity"
+            );
+            if self.readout_logits_host.len() != vocab {
+                self.readout_logits_host.resize(vocab, 0.0);
             }
-        };
+            let logits_bytes = std::mem::size_of_val(self.readout_logits_host.as_slice());
+            // SAFETY: `row_off + vocab <= scratch.logits.len()` is checked above; `readout_logits_host`
+            // is a disjoint `[vocab]` host buffer synced on `self.stream` before being read below.
+            let src_ptr = unsafe { self.scratch.logits.as_ptr().add(row_off) };
+            check_cuda(
+                // SAFETY: valid device and host pointers for `logits_bytes` on `self.stream`.
+                unsafe {
+                    ffi::ds_cuda_memcpy_d2h(
+                        self.readout_logits_host.as_mut_ptr().cast(),
+                        src_ptr.cast(),
+                        logits_bytes,
+                        self.stream.raw(),
+                    )
+                },
+                "extract_readout_logits_d2h",
+            )?;
+            self.stream.sync()?;
 
+            let mut out_logits = Vec::with_capacity(token_ids.len());
+            for &tid in token_ids {
+                let idx = id_usize(tid);
+                ensure!(
+                    idx < vocab,
+                    "readout token_id {tid} exceeds vocab size {vocab}"
+                );
+                out_logits.push(self.readout_logits_host[idx]);
+            }
+
+            let hidden_state = match hidden {
+                ReadoutHiddenCapture::Skip => None,
+                ReadoutHiddenCapture::Capture => {
+                    let d = ds41::HIDDEN_SIZE;
+                    let bf16_vec: Vec<u16> = match source {
+                        ReadoutBufferSource::LargePrefill => {
+                            ensure!(
+                                self.last_readout_hidden_bf16.len() >= d,
+                                "captured prefill hidden state missing (got {} elements, expected {d})",
+                                self.last_readout_hidden_bf16.len()
+                            );
+                            self.last_readout_hidden_bf16[..d].to_vec()
+                        }
+                        ReadoutBufferSource::SmallChunk => {
+                            let h_off = row_idx
+                                .checked_mul(d)
+                                .ok_or_else(|| anyhow::anyhow!("readout hidden row offset overflow"))?;
+                            ensure!(
+                                h_off.saturating_add(d) <= self.scratch.h_norm.len(),
+                                "readout hidden row {row_idx} exceeds scratch.h_norm capacity"
+                            );
+                            let mut h_bf16 = vec![0u16; d];
+                            let h_bytes = std::mem::size_of_val(h_bf16.as_slice());
+                            // SAFETY: `h_off + d <= scratch.h_norm.len()` is checked above.
+                            let h_src = unsafe { self.scratch.h_norm.as_ptr().add(h_off) };
+                            check_cuda(
+                                // SAFETY: valid device and host pointers for `h_bytes` on `self.stream`.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_d2h(
+                                        h_bf16.as_mut_ptr().cast(),
+                                        h_src.cast(),
+                                        h_bytes,
+                                        self.stream.raw(),
+                                    )
+                                },
+                                "extract_readout_hidden_d2h",
+                            )?;
+                            self.stream.sync()?;
+                            h_bf16
+                        }
+                    };
+                    let h_f32: Vec<f32> = bf16_vec
+                        .into_iter()
+                        .map(|bits| half::bf16::from_bits(bits).to_f32())
+                        .collect();
+                    Some(h_f32)
+                }
+            };
+
+            Ok((out_logits, hidden_state))
+        })();
         self.clear_readout_capture();
-        Ok((out_logits, hidden_state))
+        res
     }
 
     /// Synchronize any in-flight asynchronous intermediate prefill chunk (`!is_final`) before

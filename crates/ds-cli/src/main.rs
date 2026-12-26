@@ -1097,6 +1097,7 @@ fn cmd_serve(
     let mut stats_panel = ServeStatsPanel::new(Arc::clone(&server.metrics));
     serve_stats_loop(&server.stats_rx, &mut stats_panel);
     server.server.shutdown_and_join();
+    ds_server::shutdown_d1_sidecar();
     drop(stats_panel);
     drop(pid_guard);
 
@@ -1633,6 +1634,7 @@ impl SessionEndpoint {
 
         if let Some(srv) = bridge {
             srv.shutdown_and_join();
+            ds_server::shutdown_d1_sidecar();
         }
         status
     }

@@ -1231,94 +1231,139 @@ pub unsafe fn inject_images_into_chunk(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
     use std::io::Write as _;
+    use std::sync::Arc;
+
+    use super::{CachedImageData, VisionLruCache};
+
+    fn dummy_cached_image(tag: u16) -> Arc<CachedImageData> {
+        Arc::new(CachedImageData {
+            span_len: 1,
+            aligner: vec![tag],
+            types: vec![0],
+            img_idxs: vec![-1],
+        })
+    }
+
+    fn vision_cache_trace_state(
+        cache: &VisionLruCache,
+        encoding_key: u64,
+        pinned: &[(u64, Arc<CachedImageData>)],
+    ) -> String {
+        let arena_busy = encoding_key != 0;
+        let arena_cursor = u8::from(arena_busy);
+        let mut p_sorted: Vec<u64> = pinned.iter().map(|(id, _)| *id).collect();
+        p_sorted.sort_unstable();
+        p_sorted.dedup();
+        let c_str = cache
+            .entries
+            .iter()
+            .map(|(k, _, _)| k[0].to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let p_str = p_sorted
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            r#"{{"state":{{"cache":[{c_str}],"arenaBusy":{arena_busy},"arenaCursor":{arena_cursor},"encodingKey":{encoding_key},"pinned":[{p_str}],"arenaViolation":false}}}}"#
+        )
+    }
 
     #[test]
     fn everystate_conform_vision_cache_trace() {
-        let mut cache: VecDeque<u64> = VecDeque::with_capacity(2);
-        let cap = 2usize;
-        let mut pinned: Vec<u64> = Vec::new();
+        let mut cache = VisionLruCache::with_limits(2, 1024);
+        let mut pinned: Vec<(u64, Arc<CachedImageData>)> = Vec::new();
         let mut trace = Vec::new();
 
-        let snap = |cache: &VecDeque<u64>,
-                    arena_busy: bool,
-                    arena_cursor: u8,
-                    encoding_key: u64,
-                    pinned: &[u64]| {
-            let mut p_sorted = pinned.to_vec();
-            p_sorted.sort_unstable();
-            p_sorted.dedup();
-            let c_str = cache
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            let p_str = p_sorted
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(",");
-            format!(
-                r#"{{"state":{{"cache":[{c_str}],"arenaBusy":{arena_busy},"arenaCursor":{arena_cursor},"encodingKey":{encoding_key},"pinned":[{p_str}],"arenaViolation":false}}}}"#
-            )
-        };
-
         // Init
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Miss img 1 -> encode -> insert
-        trace.push(snap(&cache, true, 1, 1, &pinned));
-        cache.push_back(1);
-        pinned.push(1);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Miss img 2 -> encode -> insert
-        trace.push(snap(&cache, true, 1, 2, &pinned));
-        cache.push_back(2);
-        pinned.push(2);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Cache hit on img 1 -> promote to MRU (no arena touch!)
-        let pos = cache.iter().position(|&k| k == 1).unwrap();
-        let k = cache.remove(pos).unwrap();
-        cache.push_back(k);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Miss img 3 -> evict LRU (img 2, still pinned via Arc!) -> insert img 3
-        trace.push(snap(&cache, true, 1, 3, &pinned));
-        if cache.len() >= cap {
-            cache.pop_front();
-        }
-        cache.push_back(3);
-        pinned.push(3);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
-        // Release pin on evicted img 2
-        pinned.retain(|&x| x != 2);
-        trace.push(snap(&cache, false, 0, 0, &pinned));
+        assert!(cache.entries.is_empty(), "fresh VisionLruCache must be empty");
+        assert_eq!(cache.total_bytes, 0, "fresh VisionLruCache must hold 0 bytes");
+        trace.push(vision_cache_trace_state(&cache, 0, &pinned));
 
-        let tmp = std::env::temp_dir().join("ds_vision_cache_conform.jsonl");
-        let mut f = std::fs::File::create(&tmp).expect("create trace file");
-        for state in &trace {
-            writeln!(f, "{state}").expect("write trace line");
-        }
-        drop(f);
+        // Miss img 1 -> encode -> insert
+        assert!(cache.get([1, 0]).is_none(), "img 1 must initially miss VisionLruCache");
+        trace.push(vision_cache_trace_state(&cache, 1, &pinned));
+        let data1 = dummy_cached_image(1);
+        assert_eq!(cache.insert([1, 0], Arc::clone(&data1), 100), 0, "img 1 insert must not evict");
+        assert_eq!(cache.entries.len(), 1, "cache len must be 1 after inserting img 1");
+        assert_eq!(cache.total_bytes, 100, "cache total_bytes must be 100 after img 1");
+        pinned.push((1, data1));
+        trace.push(vision_cache_trace_state(&cache, 0, &pinned));
+
+        // Miss img 2 -> encode -> insert
+        assert!(cache.get([2, 0]).is_none(), "img 2 must initially miss VisionLruCache");
+        trace.push(vision_cache_trace_state(&cache, 2, &pinned));
+        let data2 = dummy_cached_image(2);
+        assert_eq!(cache.insert([2, 0], Arc::clone(&data2), 100), 0, "img 2 insert must not evict");
+        assert_eq!(cache.entries.len(), 2, "cache len must be 2 after inserting img 2");
+        assert_eq!(cache.total_bytes, 200, "cache total_bytes must be 200 after img 2");
+        pinned.push((2, data2));
+        trace.push(vision_cache_trace_state(&cache, 0, &pinned));
+
+        // Cache hit on img 1 -> promote to MRU via real VisionLruCache::get (no arena touch!)
+        let hit1 = cache.get([1, 0]).expect("img 1 must hit VisionLruCache");
+        assert!(Arc::ptr_eq(&hit1, &pinned[0].1), "cache hit must return the same Arc");
+        drop(hit1);
+        assert_eq!(cache.entries[0].0, [2, 0], "img 2 must become LRU after hitting img 1");
+        assert_eq!(cache.entries[1].0, [1, 0], "img 1 must move to MRU after cache hit");
+        trace.push(vision_cache_trace_state(&cache, 0, &pinned));
+
+        // Miss img 3 -> evict LRU (img 2, still pinned via Arc!) -> insert img 3
+        assert!(cache.get([3, 0]).is_none(), "img 3 must initially miss VisionLruCache");
+        trace.push(vision_cache_trace_state(&cache, 3, &pinned));
+        let data3 = dummy_cached_image(3);
+        assert_eq!(cache.insert([3, 0], Arc::clone(&data3), 100), 1, "img 3 must evict 1 LRU entry");
+        assert_eq!(cache.entries.len(), 2, "cache len must remain capped at 2");
+        assert_eq!(cache.total_bytes, 200, "cache total_bytes must stay 200 after eviction");
+        assert_eq!(cache.entries[0].0, [1, 0], "img 1 must survive eviction as older resident");
+        assert_eq!(cache.entries[1].0, [3, 0], "img 3 must be MRU after insertion");
+        assert!(cache.get([2, 0]).is_none(), "evicted img 2 must no longer be in cache");
+        assert_eq!(Arc::strong_count(&pinned[1].1), 1, "evicted img 2 stays valid while pinned");
+        pinned.push((3, data3));
+        trace.push(vision_cache_trace_state(&cache, 0, &pinned));
+
+        // Release pin on evicted img 2
+        pinned.retain(|(id, _)| *id != 2);
+        trace.push(vision_cache_trace_state(&cache, 0, &pinned));
 
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let out = std::process::Command::new("everystate")
-            .args([
-                "conform",
-                "-config",
-                root.join("specs/VisionCache.cfg").to_str().unwrap(),
-                "-trace",
-                tmp.to_str().unwrap(),
-                root.join("specs/VisionCache.tla").to_str().unwrap(),
-            ])
-            .output()
-            .expect("invoke everystate conform");
-        let _ = std::fs::remove_file(&tmp);
-        assert!(
-            out.status.success(),
-            "VisionCache conform failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let spec_path = root.join("specs/VisionCache.tla");
+        let cfg_path = root.join("specs/VisionCache.cfg");
+        if spec_path.exists()
+            && cfg_path.exists()
+            && std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_ok()
+        {
+            let tmp = std::env::temp_dir().join(format!(
+                "ds-vision-cache-conform-{}.jsonl",
+                std::process::id()
+            ));
+            {
+                let mut f = std::fs::File::create(&tmp).expect("create trace file");
+                for state in &trace {
+                    writeln!(f, "{state}").expect("write trace line");
+                }
+            }
+            let out = std::process::Command::new("everystate")
+                .args(["conform", "-config"])
+                .arg(&cfg_path)
+                .arg("-trace")
+                .arg(&tmp)
+                .arg(&spec_path)
+                .output()
+                .expect("invoke everystate conform");
+            let _ = std::fs::remove_file(&tmp);
+            assert!(
+                out.status.success(),
+                "VisionCache conform failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
     }
 
     #[test]

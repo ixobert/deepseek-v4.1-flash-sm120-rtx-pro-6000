@@ -73,6 +73,87 @@ fn panic_payload_to_string(payload: &(dyn Any + Send)) -> String {
     }
 }
 
+/// Fail-fast handler for asymmetric TP4 P2P collective faults (`CRITICAL-1b`).
+///
+/// Once a P2P-collective command has been dispatched across TP ranks and any rank fails or panics
+/// asymmetrically, peer GPUs may already be spinning indefinitely inside `p2p_barrier_wait` (with
+/// no hardware timeout, burning ~600 W). Under non-test builds this logs a fatal diagnostic and
+/// calls `std::process::abort()` so the OS immediately tears down all 4 CUDA contexts and the
+/// supervisor restarts cleanly. Under `#[cfg(test)]` it logs and returns so unit tests exercising
+/// mailbox error/panic propagation remain intact.
+pub(super) fn abort_on_asymmetric_p2p_fault(cmd_name: &str, rank: usize, detail: &str) {
+    tracing::error!(
+        cmd = cmd_name,
+        rank,
+        detail,
+        "FATAL asymmetric TP4 P2P collective fault: peer GPUs may be permanently wedged in p2p_barrier_wait; aborting process to tear down CUDA contexts cleanly"
+    );
+    #[cfg(not(test))]
+    {
+        std::process::abort();
+    }
+}
+
+/// RAII guard for Rank 0 while TP followers are executing a P2P-collective command (`CRITICAL-1b`).
+///
+/// If Rank 0 exits early (via `?` or unwind panic) before calling [`Self::disarm`], peer GPUs may
+/// already be spinning indefinitely in `p2p_barrier_wait`; dropping an armed guard or invoking
+/// [`Self::fault`] calls [`abort_on_asymmetric_p2p_fault`].
+pub(super) struct P2pCollectiveGuard {
+    cmd_name: &'static str,
+    armed: bool,
+}
+
+impl P2pCollectiveGuard {
+    /// Create a guard armed iff TP followers are active on this rank.
+    #[inline]
+    pub(super) const fn for_followers(
+        cmd_name: &'static str,
+        followers: Option<&TpFollowers>,
+    ) -> Self {
+        Self {
+            cmd_name,
+            armed: followers.is_some(),
+        }
+    }
+
+    /// Disarm once all P2P collectives for this step have completed (or aborted symmetrically).
+    #[inline]
+    pub(super) const fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    /// Report an asymmetric Rank-0 error while followers are running and disarm to avoid double log.
+    #[inline]
+    pub(super) fn fault(&mut self, err: &anyhow::Error) {
+        if self.armed {
+            self.armed = false;
+            abort_on_asymmetric_p2p_fault(self.cmd_name, 0, &format!("{err:#}"));
+        }
+    }
+}
+
+impl Drop for P2pCollectiveGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.armed {
+            abort_on_asymmetric_p2p_fault(
+                self.cmd_name,
+                0,
+                "Rank 0 exited early or panicked while followers were executing P2P collective",
+            );
+        }
+    }
+}
+
+/// Command metadata queried by [`MailboxWorker`] to distinguish GPU P2P-collective broadcasts from
+/// purely local or test commands.
+trait MailboxCmd {
+    /// Returns the collective name when asymmetric failure can wedge peer GPUs in
+    /// `p2p_barrier_wait`, or `None` for non-P2P commands.
+    fn p2p_collective_name(&self) -> Option<&'static str>;
+}
+
 /// Cache-line wrapper preventing false sharing between rank 0 and follower ranks `1..world_size`.
 #[repr(align(64))]
 struct CachePadded<T>(T);
@@ -101,7 +182,7 @@ pub(super) type DsparkBatchProbItem = (i32, i32, u32, f32, f32, [f32; 5]);
 /// Rank 0 writes only `[..len]` elements while no command is in flight, then publishes via
 /// `cmd_seq`. All followers read immutable slices concurrently until every follower acknowledges.
 #[repr(align(64))]
-struct InlinePayloadSlot {
+pub(super) struct InlinePayloadSlot {
     token_ids: [u32; INLINE_STEP_CAP],
     pos_ids: [i32; INLINE_STEP_CAP],
     seq_slots: [i32; INLINE_STEP_CAP],
@@ -231,6 +312,29 @@ impl<C, I> MailboxHub<C, I> {
             }
         }
         None
+    }
+
+    /// Verify the hub is idle (`HUB_IDLE`), not shut down, and all followers are alive before
+    /// Rank 0 launches a warm P2P-collective CUDA graph (`CRITICAL-1a`).
+    fn ensure_ready(&self) -> Result<()> {
+        let state = self.hub_state.load(Ordering::Acquire);
+        if state != HUB_IDLE {
+            anyhow::bail!(
+                "TP mailbox hub is not idle (state={state}); call wait_all() before launching"
+            );
+        }
+        if let Some(dead_rank) = self.find_dead_follower() {
+            anyhow::bail!("TP follower rank {dead_rank} exited unexpectedly");
+        }
+        let cur_cmd = self.shared.cmd_seq.0.load(Ordering::Acquire);
+        if (cur_cmd & CMD_SEQ_SHUTDOWN_BIT) != 0 {
+            anyhow::bail!("TP mailbox has already shut down");
+        }
+        let next_seq = self.dispatched_seq.load(Ordering::Relaxed).wrapping_add(1);
+        if (next_seq & CMD_SEQ_SHUTDOWN_BIT) != 0 {
+            anyhow::bail!("TP mailbox sequence counter overflow");
+        }
+        Ok(())
     }
 
     /// Populate inline payload + command once and publish to all followers with zero syscalls
@@ -428,6 +532,42 @@ impl<C, I> MailboxHub<C, I> {
     }
 }
 
+/// Defense-in-depth unwind guard for [`MailboxWorker::run_loop`].
+struct WorkerPanicGuard<'a, C, I> {
+    shared: &'a TpMailbox<C, I>,
+    worker_idx: usize,
+    rank: usize,
+    cur_seq: u64,
+    cur_p2p_cmd: Option<&'static str>,
+    exited_cleanly: bool,
+}
+
+impl<C, I> Drop for WorkerPanicGuard<'_, C, I> {
+    fn drop(&mut self) {
+        if !self.exited_cleanly {
+            if let Some(cmd_name) = self.cur_p2p_cmd {
+                abort_on_asymmetric_p2p_fault(
+                    cmd_name,
+                    self.rank,
+                    "follower thread unwound unexpectedly outside exec",
+                );
+            }
+            let slot = &self.shared.acks[self.worker_idx];
+            {
+                let mut guard = slot.err.lock();
+                if guard.is_none() {
+                    *guard = Some(anyhow::anyhow!(
+                        "TP follower rank {} panicked unexpectedly",
+                        self.rank
+                    ));
+                }
+            }
+            slot.ack_seq
+                .store(self.cur_seq | ACK_DEAD_BIT, Ordering::Release);
+        }
+    }
+}
+
 /// Follower-side receiver handle for [`TpMailbox`].
 struct MailboxWorker<C, I> {
     shared: Arc<TpMailbox<C, I>>,
@@ -520,47 +660,33 @@ impl<C, I> MailboxWorker<C, I> {
     /// published immediately so rank 0 never deadlocks, and this thread parks until shutdown so
     /// caller-owned pinned host buffers remain valid until `TpFollowers::drop`. A `Drop` guard
     /// remains in place as defense-in-depth for any unexpected unwind outside `exec`.
+    ///
+    /// When `exec` fails asymmetrically or panics while running a GPU P2P-collective command
+    /// (`MailboxCmd::p2p_collective_name().is_some()`), [`abort_on_asymmetric_p2p_fault`] fires so
+    /// peer GPUs cannot spin indefinitely inside `p2p_barrier_wait` (`CRITICAL-1b`).
     fn run_loop<F>(mut self, mut exec: F)
     where
+        C: MailboxCmd,
         F: FnMut(&C, &I) -> Result<()>,
     {
-        struct WorkerPanicGuard<'a, C, I> {
-            shared: &'a TpMailbox<C, I>,
-            worker_idx: usize,
-            rank: usize,
-            cur_seq: u64,
-            exited_cleanly: bool,
-        }
-        impl<C, I> Drop for WorkerPanicGuard<'_, C, I> {
-            fn drop(&mut self) {
-                if !self.exited_cleanly {
-                    let slot = &self.shared.acks[self.worker_idx];
-                    {
-                        let mut guard = slot.err.lock();
-                        if guard.is_none() {
-                            *guard = Some(anyhow::anyhow!(
-                                "TP follower rank {} panicked unexpectedly",
-                                self.rank
-                            ));
-                        }
-                    }
-                    slot.ack_seq
-                        .store(self.cur_seq | ACK_DEAD_BIT, Ordering::Release);
-                }
-            }
-        }
-
         let mut panic_guard = WorkerPanicGuard {
             shared: &self.shared,
             worker_idx: self.worker_idx,
             rank: self.rank,
             cur_seq: 0,
+            cur_p2p_cmd: None,
             exited_cleanly: false,
         };
 
         while self.wait_for_cmd(self.next_seq) {
             let seq = self.next_seq;
             panic_guard.cur_seq = seq;
+
+            // SAFETY: `wait_for_cmd` observed `cmd_seq == seq` (`Acquire`/`SeqCst`), so rank 0
+            // finished writing `cmd_slot` and will not mutate it until all followers ack `seq`.
+            let p2p_cmd_name = unsafe { (*self.shared.cmd_slot.get()).as_ref() }
+                .and_then(MailboxCmd::p2p_collective_name);
+            panic_guard.cur_p2p_cmd = p2p_cmd_name;
 
             let exec_res = catch_unwind(AssertUnwindSafe(|| {
                 // SAFETY: `wait_for_cmd` observed `cmd_seq == seq` (`Acquire`/`SeqCst`), so rank 0
@@ -576,17 +702,30 @@ impl<C, I> MailboxWorker<C, I> {
                 }
             }));
 
+            panic_guard.cur_p2p_cmd = None;
             let slot = &self.shared.acks[self.worker_idx];
             match exec_res {
                 Ok(Ok(())) => {
                     slot.ack_seq.store(seq, Ordering::Release);
                 }
                 Ok(Err(err)) => {
+                    if let Some(cmd_name) = p2p_cmd_name
+                        && !super::prefill::is_symmetric_prefill_engram_abort(&err)
+                    {
+                        abort_on_asymmetric_p2p_fault(cmd_name, self.rank, &format!("{err:#}"));
+                    }
                     *slot.err.lock() = Some(err);
                     slot.ack_seq.store(seq | ACK_ERR_BIT, Ordering::Release);
                 }
                 Err(payload) => {
                     let detail = panic_payload_to_string(payload.as_ref());
+                    if let Some(cmd_name) = p2p_cmd_name {
+                        abort_on_asymmetric_p2p_fault(
+                            cmd_name,
+                            self.rank,
+                            &format!("follower panicked: {detail}"),
+                        );
+                    }
                     *slot.err.lock() = Some(anyhow::anyhow!(
                         "TP follower rank {} panicked unexpectedly: {detail}",
                         self.rank
@@ -801,6 +940,51 @@ pub(super) enum TpCmd {
     AllGatherLogits {
         b: usize,
     },
+}
+
+impl TpCmd {
+    /// Returns the collective name when this command invokes GPU `p2p_barrier_wait` across all TP
+    /// ranks (so an asymmetric fault/panic on one rank can wedge peer GPUs indefinitely), or
+    /// `None` for purely local commands.
+    #[inline]
+    pub(super) const fn p2p_collective_name(&self) -> Option<&'static str> {
+        match self {
+            Self::ForwardStepInline { .. } | Self::ForwardStep(_) => Some("ForwardStep"),
+            Self::ForwardRealStepInline { .. } | Self::ForwardRealStep(_) => {
+                Some("ForwardRealStep")
+            }
+            Self::ForwardRealVerifyProbB6Inline { .. } => Some("ForwardRealVerifyProbB6"),
+            Self::ForwardRealPrefillStepInline { .. } | Self::ForwardRealPrefillStep(_) => {
+                Some("ForwardRealPrefillStep")
+            }
+            Self::ForwardRealPrefillLarge { .. } => Some("ForwardRealPrefillLarge"),
+            Self::ForwardRealPrefillPackedBatch { .. } => Some("ForwardRealPrefillPackedBatch"),
+            Self::DsparkDraft5 { .. } => Some("DsparkDraft5"),
+            Self::DsparkDraftBatchGreedyInline { .. } | Self::DsparkDraftBatchGreedy { .. } => {
+                Some("DsparkDraftBatchGreedy")
+            }
+            Self::DsparkDraftBatchProbInline { .. } | Self::DsparkDraftBatchProb { .. } => {
+                Some("DsparkDraftBatchProb")
+            }
+            Self::DsparkDraftKProb { .. } => Some("DsparkDraftKProb"),
+            Self::AllGatherLogits { .. } => Some("AllGatherLogits"),
+            Self::SetEngramGpuActive(_)
+            | Self::FlushAsyncPrefill
+            | Self::DsparkSeedKv { .. }
+            | Self::RestorePrefixSnapshot { .. }
+            | Self::RestorePrefixSnapshotBatch { .. }
+            | Self::CloneSlotPrefixD2d { .. }
+            | Self::ZeroKvCaches
+            | Self::DiscardIdleSlotsKv { .. } => None,
+        }
+    }
+}
+
+impl MailboxCmd for TpCmd {
+    #[inline]
+    fn p2p_collective_name(&self) -> Option<&'static str> {
+        Self::p2p_collective_name(self)
+    }
 }
 
 /// Execute one broadcast command on a follower rank using immutable references into the shared
@@ -1232,6 +1416,53 @@ impl TpFollowers {
         &self.engram_sinks
     }
 
+    /// Verify the mailbox hub is idle, not shut down, and every follower thread is alive before
+    /// Rank 0 launches a warm P2P-collective CUDA graph (`CRITICAL-1a`).
+    #[inline]
+    pub(crate) fn ensure_ready(&self) -> Result<()> {
+        self.hub.ensure_ready()
+    }
+
+    /// Construct a CPU-only [`TpFollowers`] pool backed by custom closures for unit tests.
+    #[cfg(test)]
+    pub(super) fn from_test_workers<F>(
+        n_followers: usize,
+        spin_us: u64,
+        engram_sinks: Vec<FollowerEngramSink>,
+        make_exec: F,
+    ) -> Self
+    where
+        F: Fn(usize) -> Box<dyn FnMut(&TpCmd, &InlinePayloadSlot) -> Result<()> + Send>,
+    {
+        let mailbox = TpMailbox::new(n_followers, InlinePayloadSlot::new(), spin_us);
+        let mut workers = Vec::with_capacity(n_followers);
+        for idx in 0..n_followers {
+            let rank = idx + 1;
+            let worker = MailboxWorker::new(Arc::clone(&mailbox), idx, rank);
+            let mut exec = make_exec(rank);
+            workers.push(
+                thread::Builder::new()
+                    .name(format!("tp-followers-test-{rank}"))
+                    .spawn(move || {
+                        worker.run_loop(|cmd, inline| exec(cmd, inline));
+                    })
+                    .expect("spawn TpFollowers test worker"),
+            );
+        }
+        Self {
+            hub: MailboxHub::new(mailbox),
+            engram_sinks,
+            workers,
+        }
+    }
+
+    /// Signal hub shutdown without dropping [`TpFollowers`] so tests can verify `ensure_ready()`
+    /// rejects a shut-down hub.
+    #[cfg(test)]
+    pub(super) fn shutdown_for_test(&self) {
+        self.hub.shutdown();
+    }
+
     /// Clear non-owning follower GPU Engram shard & target handles after disabling GDDR7 Engram
     /// across the TP world so stale CUDA handles cannot be touched on a repeat disable (C2).
     pub(super) fn clear_engram_gpu_shards(&mut self) {
@@ -1537,8 +1768,8 @@ mod tests {
     use super::super::ds41;
     use super::{
         CMD_SEQ_SHUTDOWN_BIT, FOLLOWER_SPIN_US, Gb300ModelRunner, HUB_IDLE, InlinePayloadSlot,
-        MailboxHub, MailboxWorker, SafetensorsStore, Tp4Layer0BenchRow, TpConfig, TpMailbox,
-        init_p2p_world,
+        MailboxCmd, MailboxHub, MailboxWorker, SafetensorsStore, Tp4Layer0BenchRow, TpCmd,
+        TpConfig, TpMailbox, init_p2p_world,
     };
     use anyhow::{Result, ensure};
     use ds_cuda::{CudaGraphExec, ffi};
@@ -1556,10 +1787,6 @@ mod tests {
     #[expect(
         clippy::too_many_lines,
         reason = "end-to-end 4-GPU Layer-0 parity and CUDA-graph benchmark harness"
-    )]
-    #[expect(
-        clippy::print_stderr,
-        reason = "prints tabular 4-GPU Layer-0 parity and speed sweep results when run with --nocapture"
     )]
     fn test_tp4_vs_tp1_layer0_parity_and_speed() {
         let mut dev_count = 0i32;
@@ -1777,6 +2004,12 @@ mod tests {
         DsparkProbInline { len: u8, k_steps: usize },
         FailRank { target_rank: usize, msg: &'static str },
         PanicRank { target_rank: usize, live_delay_ms: u64 },
+    }
+
+    impl MailboxCmd for TestCmd {
+        fn p2p_collective_name(&self) -> Option<&'static str> {
+            None
+        }
     }
 
     fn spawn_test_workers<F>(
@@ -2186,6 +2419,11 @@ mod tests {
         // A panicking `Drop` on the command payload during `wait_all()` must NOT wedge
         // `hub_state` in `HUB_DRAINING` because `HUB_IDLE` is restored BEFORE `drop(old_cmd)`.
         struct PanicOnDrop(bool);
+        impl MailboxCmd for PanicOnDrop {
+            fn p2p_collective_name(&self) -> Option<&'static str> {
+                None
+            }
+        }
         impl Drop for PanicOnDrop {
             fn drop(&mut self) {
                 assert!(!self.0, "intentional payload drop panic");
@@ -2306,5 +2544,84 @@ mod tests {
         for h in handles {
             h.join().expect("worker joined cleanly on shutdown");
         }
+    }
+
+    #[test]
+    fn test_tp_cmd_p2p_collective_classification() {
+        assert_eq!(
+            TpCmd::ForwardRealStepInline {
+                len: 1,
+                allgather_logits: false,
+                engram_epoch: 1,
+            }
+            .p2p_collective_name(),
+            Some("ForwardRealStep"),
+            "ForwardRealStepInline enters GPU p2p_barrier_wait"
+        );
+        assert_eq!(
+            TpCmd::ForwardRealVerifyProbB6Inline {
+                temperature: 0.7,
+                top_p: 0.95,
+                rng_state: 1,
+                engram_epoch: 1,
+            }
+            .p2p_collective_name(),
+            Some("ForwardRealVerifyProbB6"),
+            "ForwardRealVerifyProbB6Inline enters GPU p2p_barrier_wait"
+        );
+        assert_eq!(
+            TpCmd::ForwardRealPrefillStepInline {
+                len: 4,
+                engram_epoch: 1,
+            }
+            .p2p_collective_name(),
+            Some("ForwardRealPrefillStep"),
+            "ForwardRealPrefillStepInline enters GPU p2p_barrier_wait"
+        );
+        assert_eq!(
+            TpCmd::DsparkDraft5 {
+                seq_slot: 0,
+                start_pos: 1,
+                first_tok: 2,
+            }
+            .p2p_collective_name(),
+            Some("DsparkDraft5"),
+            "DsparkDraft5 enters GPU p2p_barrier_wait"
+        );
+        assert_eq!(
+            TpCmd::AllGatherLogits { b: 1 }.p2p_collective_name(),
+            Some("AllGatherLogits"),
+            "AllGatherLogits enters GPU p2p_barrier_wait"
+        );
+        assert_eq!(
+            TpCmd::DsparkSeedKv {
+                seq_slot: 0,
+                start_pos: 0,
+                n_tokens: 1,
+            }
+            .p2p_collective_name(),
+            None,
+            "DsparkSeedKv is purely local"
+        );
+        assert_eq!(
+            TpCmd::SetEngramGpuActive(false).p2p_collective_name(),
+            None,
+            "SetEngramGpuActive is purely local"
+        );
+        assert_eq!(
+            TpCmd::FlushAsyncPrefill.p2p_collective_name(),
+            None,
+            "FlushAsyncPrefill is purely local"
+        );
+        assert_eq!(
+            TpCmd::ZeroKvCaches.p2p_collective_name(),
+            None,
+            "ZeroKvCaches is purely local"
+        );
+        assert_eq!(
+            TpCmd::DiscardIdleSlotsKv { slots: Vec::new() }.p2p_collective_name(),
+            None,
+            "DiscardIdleSlotsKv is purely local"
+        );
     }
 }

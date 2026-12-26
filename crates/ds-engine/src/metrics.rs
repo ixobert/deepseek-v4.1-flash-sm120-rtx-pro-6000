@@ -878,6 +878,11 @@ impl EngineMetrics {
         kv_total: usize,
     ) {
         if kv_total > 0 {
+            let raw_kv_dtype = std::env::var("DS_KV_DTYPE").ok();
+            let cache_dtype = match crate::model::parse_kv_dtype(raw_kv_dtype.as_deref()) {
+                crate::model::KvDtype::Fp4 => "fp4",
+                crate::model::KvDtype::Bf16 => "bf16",
+            };
             let _ = writeln!(
                 out,
                 "# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig"
@@ -885,7 +890,7 @@ impl EngineMetrics {
             let _ = writeln!(out, "# TYPE vllm:cache_config_info gauge");
             let _ = writeln!(
                 out,
-                "vllm:cache_config_info{{{labels},block_size=\"{}\",cache_dtype=\"bf16\",enable_prefix_caching=\"True\",num_gpu_blocks=\"{kv_total}\"}} 1.0",
+                "vllm:cache_config_info{{{labels},block_size=\"{}\",cache_dtype=\"{cache_dtype}\",enable_prefix_caching=\"True\",num_gpu_blocks=\"{kv_total}\"}} 1.0",
                 crate::kv_cache::KV_BLOCK_TOKENS
             );
         }
@@ -1501,6 +1506,23 @@ mod tests {
         assert!(
             prom.contains("vllm:request_params_max_tokens_sum{engine=\"0\",model_name=\"deepseek-ai/DeepSeek-V4.1-Flash-1214\"} 8208.000000\n"),
             "expected sum 8208.0"
+        );
+    }
+
+    #[test]
+    fn renders_cache_config_info_with_active_kv_dtype() {
+        let m = EngineMetrics::new();
+        m.update_scheduler_gauges(0, 0, 0, 128, 0);
+        let prom = m.render_prometheus("deepseek-ai/DeepSeek-V4.1-Flash-1214");
+        let raw_kv_dtype = std::env::var("DS_KV_DTYPE").ok();
+        let expected_dtype = match crate::model::parse_kv_dtype(raw_kv_dtype.as_deref()) {
+            crate::model::KvDtype::Fp4 => "fp4",
+            crate::model::KvDtype::Bf16 => "bf16",
+        };
+        let expected_label = format!("cache_dtype=\"{expected_dtype}\"");
+        assert!(
+            prom.contains(&expected_label),
+            "vllm:cache_config_info must report active {expected_label}:\n{prom}"
         );
     }
 }

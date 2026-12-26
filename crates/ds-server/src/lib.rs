@@ -26,7 +26,7 @@ use std::fmt::{self, Debug};
 use sse_fsm::{SequencedSsePayload, SseEffect, SseInput, SseMachine, TerminalStatus};
 use uuid::Uuid;
 
-pub use d1_proxy::shutdown_d1_sidecar;
+pub use d1_proxy::{SidecarKind, shutdown_d1_sidecar, sidecar_enabled, sidecars_enabled};
 pub use http::{
     DEFAULT_MONOIO_WORKERS, MonoioServerHandle, preflight_bind_addr, spawn_monoio_server,
 };
@@ -116,20 +116,20 @@ pub(crate) async fn dispatch_request(state: Arc<AppState>, req: HttpRequest) -> 
         }
         ("POST", "/v1/decisions" | "/v1/systemone") => {
             if decision::targets_legacy_d1_sidecar(&req.body) {
-                d1_proxy::forward_decision_route(&req.path, req.body).await
+                d1_proxy::forward_decision_route(&req.path, &req.body).await
             } else {
                 decision::create_decision_route(&state, &req.body)
             }
         }
         ("POST", "/v1/decisions/batch") => {
             if decision::targets_legacy_d1_sidecar(&req.body) {
-                d1_proxy::forward_decision_route(&req.path, req.body).await
+                d1_proxy::forward_decision_route(&req.path, &req.body).await
             } else {
                 decision::create_batch_decision_route(&state, &req.body)
             }
         }
         ("POST", "/v1/embeddings") => {
-            d1_proxy::forward_embedding_route(&req.path, req.body).await
+            d1_proxy::forward_embedding_route(&req.path, &req.body).await
         }
         _ => DispatchResult::Response(error_response(
             404,
@@ -776,28 +776,42 @@ fn model_card(state: &AppState, id: &str, created: u64) -> Value {
     })
 }
 
+struct SidecarModelEntry {
+    kind: d1_proxy::SidecarKind,
+    id: &'static str,
+    owned_by: &'static str,
+    max_model_len: usize,
+    endpoint: &'static str,
+}
+
 /// Auxiliary RTX PRO 2000 sidecar models exposed alongside the primary GB300 model in `/v1/models`.
-const SIDECAR_MODELS: [(&str, &str, usize, &str); 2] = [
-    ("LiquidAI/d1-3B", "liquid-ai", 32_768, "/v1/decisions"),
-    ("Qwen/Qwen3-Embedding-8B", "qwen", 32_768, "/v1/embeddings"),
+const SIDECAR_MODELS: [SidecarModelEntry; 2] = [
+    SidecarModelEntry {
+        kind: d1_proxy::SidecarKind::D1,
+        id: "LiquidAI/d1-3B",
+        owned_by: "liquid-ai",
+        max_model_len: 32_768,
+        endpoint: "/v1/decisions",
+    },
+    SidecarModelEntry {
+        kind: d1_proxy::SidecarKind::Embed,
+        id: "Qwen/Qwen3-Embedding-8B",
+        owned_by: "qwen",
+        max_model_len: 32_768,
+        endpoint: "/v1/embeddings",
+    },
 ];
 
-fn sidecar_model_card(
-    id: &str,
-    owned_by: &str,
-    max_model_len: usize,
-    endpoint: &str,
-    created: u64,
-) -> Value {
+fn sidecar_model_card(entry: &SidecarModelEntry, created: u64) -> Value {
     json!({
-        "id": id,
+        "id": entry.id,
         "object": "model",
         "created": created,
-        "owned_by": owned_by,
-        "root": id,
+        "owned_by": entry.owned_by,
+        "root": entry.id,
         "parent": Value::Null,
-        "max_model_len": max_model_len,
-        "endpoint": endpoint,
+        "max_model_len": entry.max_model_len,
+        "endpoint": entry.endpoint,
     })
 }
 
@@ -808,9 +822,11 @@ fn list_models(state: &AppState) -> HttpResponse {
         .iter()
         .map(|id| model_card(state, id, now))
         .collect();
-    for &(id, owned_by, max_len, endpoint) in &SIDECAR_MODELS {
-        if !state.served_models.iter().any(|m| m == id) {
-            data.push(sidecar_model_card(id, owned_by, max_len, endpoint, now));
+    for entry in &SIDECAR_MODELS {
+        if d1_proxy::sidecar_enabled(entry.kind)
+            && !state.served_models.iter().any(|m| m == entry.id)
+        {
+            data.push(sidecar_model_card(entry, now));
         }
     }
     HttpResponse::json(
@@ -827,13 +843,10 @@ fn get_model(state: &AppState, id: &str) -> HttpResponse {
     if let Some(found) = state.served_models.iter().find(|m| m.as_str() == requested) {
         return HttpResponse::json(200, &model_card(state, found, unix_ts()));
     }
-    if let Some(&(sid, owned_by, max_len, endpoint)) =
-        SIDECAR_MODELS.iter().find(|&&(sid, _, _, _)| sid == requested)
+    if let Some(entry) = SIDECAR_MODELS.iter().find(|e| e.id == requested)
+        && d1_proxy::sidecar_enabled(entry.kind)
     {
-        return HttpResponse::json(
-            200,
-            &sidecar_model_card(sid, owned_by, max_len, endpoint, unix_ts()),
-        );
+        return HttpResponse::json(200, &sidecar_model_card(entry, unix_ts()));
     }
     error_response(
         404,
@@ -1157,15 +1170,28 @@ pub(crate) async fn collect_non_streaming_response(job: ResponsesSseJob) -> Http
     };
     let mut acc = NonStreamingAccum::new(fallback_prompt_tokens);
 
+    let mut saw_terminal = false;
     while let Ok(ev) = rx.recv_async().await {
         match pipe.apply(ev, &mut acc) {
             Ok(true) => {}
-            Ok(false) => break,
+            Ok(false) => {
+                saw_terminal = true;
+                break;
+            }
             Err(msg) => return error_response(500, msg, "server_error", None, "server_error"),
         }
     }
-    // Disconnect the engine receiver as soon as the stream is done, so generation stop s early.
+    // Disconnect the engine receiver as soon as the stream is done, so generation stops early.
     drop(rx);
+    if !saw_terminal {
+        return error_response(
+            500,
+            "engine stream closed unexpectedly",
+            "server_error",
+            None,
+            "engine_closed",
+        );
+    }
     if !pipe.stopper.is_stopped() {
         acc.flush_remaining(&mut pipe.stopper);
     }
@@ -1223,6 +1249,7 @@ struct SseDrain {
     reasoning_tokens: usize,
     known_prompt_tokens: usize,
     known_cached_tokens: usize,
+    saw_terminal: bool,
 }
 
 impl SseDrain {
@@ -1316,6 +1343,63 @@ async fn dispatch_parsed(
     (true, false)
 }
 
+fn mark_sse_failed(d: &mut SseDrain, message: &str) {
+    d.final_status = TerminalStatus::Failed;
+    d.final_usage = None;
+    d.final_incomplete = None;
+    d.final_error = Some(json!({ "code": "server_error", "message": message }));
+}
+
+async fn finish_responses_sse_drain(
+    d: &mut SseDrain,
+    fsm: &mut SseMachine,
+    writer: &mut SseWriter,
+    finish_reason: &str,
+    counts: (usize, usize, usize),
+) -> bool {
+    let (prompt_tokens, cached_tokens, output_tokens) = counts;
+    let tail = d.dec.flush();
+    if !tail.is_empty() {
+        d.parser.push(&tail, &mut d.parsed_events);
+    }
+    d.parser.finish(&mut d.parsed_events);
+    let (open, hit) = dispatch_parsed(
+        &mut d.parsed_events,
+        fsm,
+        &mut d.stopper,
+        writer,
+    )
+    .await;
+    if !open {
+        return false;
+    }
+    if !hit {
+        let rem = d.stopper.flush();
+        if !rem.is_empty()
+            && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(rem))).await
+        {
+            return false;
+        }
+    }
+    if !hit && finish_reason == "length" {
+        d.final_status = TerminalStatus::Incomplete;
+        d.final_incomplete = Some(IncompleteDetails {
+            reason: "max_output_tokens",
+        });
+    }
+    d.final_usage = Some(ResponseUsage {
+        input_tokens: prompt_tokens,
+        input_tokens_details: InputTokensDetails { cached_tokens },
+        output_tokens,
+        output_tokens_details: OutputTokensDetails {
+            reasoning_tokens: d.reasoning_tokens,
+        },
+        total_tokens: prompt_tokens + output_tokens,
+    });
+    d.saw_terminal = true;
+    true
+}
+
 /// Drian engine events into the SSE machine until the stream closests.
 ///
 /// Returns `true` when the caller still has to emit the terminal `response.*` + `[DONE]` frames,
@@ -1329,7 +1413,12 @@ async fn drian_sse_events(
     loop {
         let ev = match writer.next_event(rx).await {
             SseNext::Event(ev) => ev,
-            SseNext::StreamClosed => return true,
+            SseNext::StreamClosed => {
+                if !d.saw_terminal {
+                    mark_sse_failed(d, "engine stream closed unexpectedly");
+                }
+                return true;
+            }
             SseNext::ClientDisconnected => return false,
         };
         match ev {
@@ -1356,6 +1445,7 @@ async fn drian_sse_events(
                     return false;
                 }
                 if hit {
+                    d.saw_terminal = true;
                     d.final_usage = Some(d.usage_snapshot());
                     return true;
                 }
@@ -1366,51 +1456,18 @@ async fn drian_sse_events(
                 cached_tokens,
                 output_tokens,
             } => {
-                let tail = d.dec.flush();
-                if !tail.is_empty() {
-                    d.parser.push(&tail, &mut d.parsed_events);
-                }
-                d.parser.finish(&mut d.parsed_events);
-                let (open, hit) = dispatch_parsed(
-                    &mut d.parsed_events,
+                return finish_responses_sse_drain(
+                    d,
                     fsm,
-                    &mut d.stopper,
                     writer,
+                    finish_reason,
+                    (prompt_tokens, cached_tokens, output_tokens),
                 )
                 .await;
-                if !open {
-                    return false;
-                }
-                if !hit {
-                    let rem = d.stopper.flush();
-                    if !rem.is_empty()
-                        && !perform_sse_effects(writer, fsm.step(SseInput::TextDelta(rem))).await
-                    {
-                        return false;
-                    }
-                }
-                if !hit && finish_reason == "length" {
-                    d.final_status = TerminalStatus::Incomplete;
-                    d.final_incomplete = Some(IncompleteDetails {
-                        reason: "max_output_tokens",
-                    });
-                }
-                d.final_usage = Some(ResponseUsage {
-                    input_tokens: prompt_tokens,
-                    input_tokens_details: InputTokensDetails { cached_tokens },
-                    output_tokens,
-                    output_tokens_details: OutputTokensDetails {
-                        reasoning_tokens: d.reasoning_tokens,
-                    },
-                    total_tokens: prompt_tokens + output_tokens,
-                });
-                return true;
             }
             StreamEvent::Error(msg) => {
-                d.final_status = TerminalStatus::Failed;
-                d.final_usage = None;
-                d.final_incomplete = None;
-                d.final_error = Some(json!({ "code": "server_error", "message": msg }));
+                d.saw_terminal = true;
+                mark_sse_failed(d, &msg);
                 return true;
             }
         }
@@ -1456,6 +1513,7 @@ pub(crate) async fn run_responses_sse_stream(mut writer: SseWriter, job: Respons
         reasoning_tokens: 0,
         known_prompt_tokens: fallback_prompt_tokens,
         known_cached_tokens: 0,
+        saw_terminal: false,
     };
     let drain_finished = drian_sse_events(&mut d, &mut fsm, &mut writer, &rx).await;
     drop(rx);
@@ -1486,10 +1544,40 @@ pub(crate) fn unix_ts() -> u64 {
 }
 
 #[cfg(test)]
+pub(crate) fn test_tiny_tokenizer() -> DeepSeekTokenizer {
+    let json = r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [
+            {"id": 100, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 101, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 102, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 103, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 104, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 105, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 106, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 107, "content": "｜DSML｜", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+            {"id": 108, "content": "<｜deepseek_image｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+        ],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "Whitespace"},
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": {"<unk>": 0, "hello": 1, "sys": 2, "kernel": 3, "tma": 4, "fib": 5},
+            "unk_token": "<unk>"
+        }
+    }"#;
+    DeepSeekTokenizer::from_json_str(json).expect("build tiny test tokenizer")
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use ds_engine::{EngineMode, GB300_ACTUAL_MAX_CONTEXT_TOKENS};
-    use std::io::{BufRead, BufReader, Write as _};
+    use std::io::{BufRead, BufReader, Read as _, Write as _};
     use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -1678,32 +1766,7 @@ mod tests {
     }
 
     fn tiny_test_tokenizer() -> DeepSeekTokenizer {
-        let json = r#"{
-            "version": "1.0",
-            "truncation": null,
-            "padding": null,
-            "added_tokens": [
-                {"id": 100, "content": "<｜begin▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 101, "content": "<｜end▁of▁sentence｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 102, "content": "<｜System｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 103, "content": "<｜User｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 104, "content": "<｜Assistant｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 105, "content": "<think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 106, "content": "</think>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 107, "content": "｜DSML｜", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
-                {"id": 108, "content": "<｜deepseek_image｜>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
-            ],
-            "normalizer": null,
-            "pre_tokenizer": {"type": "Whitespace"},
-            "post_processor": null,
-            "decoder": null,
-            "model": {
-                "type": "WordLevel",
-                "vocab": {"<unk>": 0, "hello": 1, "sys": 2, "kernel": 3, "tma": 4, "fib": 5},
-                "unk_token": "<unk>"
-            }
-        }"#;
-        DeepSeekTokenizer::from_json_str(json).expect("build tiny test tokenizer")
+        crate::test_tiny_tokenizer()
     }
 
     fn spawn_test_server(mode: EngineMode, admission_override: Option<EngineMode>) -> (MonoioServerHandle, ureq::Agent) {
@@ -2067,98 +2130,286 @@ mod tests {
         srv.shutdown_and_join();
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum UsageCheck {
+        Valid,
+        Violated,
+    }
+
+    fn http_surface_state(
+        server_phase: &str,
+        slot_route: [&str; 2],
+        slot_state: [&str; 2],
+        counts: (usize, usize, usize),
+        last: (&str, u16),
+        usage_check: UsageCheck,
+    ) -> Value {
+        let (http2xx, http4xx, http5xx) = counts;
+        json!({
+            "serverPhase": server_phase,
+            "slotRoute": slot_route,
+            "slotState": slot_state,
+            "http2xx": http2xx,
+            "http4xx": http4xx,
+            "http5xx": http5xx,
+            "httpTotal": http2xx + http4xx + http5xx,
+            "admissionRejects": 0,
+            "lastRoute": last.0,
+            "lastStatus": last.1,
+            "usageViolation": matches!(usage_check, UsageCheck::Violated),
+            "validationViolation": false,
+            "reloadDropViolation": false,
+        })
+    }
+
+    fn make_responses_job(rx: flume::Receiver<StreamEvent>) -> ResponsesSseJob {
+        ResponsesSseJob {
+            response_id: "resp_drop_test".into(),
+            created_at: 0,
+            model: "current".into(),
+            reasoning_cfg: None,
+            fallback_prompt_tokens: 4,
+            thinking_enabled: false,
+            has_tools: false,
+            stop_sequences: Vec::new(),
+            tokenizer: tiny_test_tokenizer(),
+            rx,
+        }
+    }
+
+    #[test]
+    fn responses_non_streaming_fails_closed_on_abrupt_engine_drop() {
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("build monoio runtime");
+
+        for send_partial in [false, true] {
+            let (tx, rx) = flume::unbounded::<StreamEvent>();
+            if send_partial {
+                tx.send(StreamEvent::Token {
+                    token_id: 1,
+                    text_override: Some("partial ".into()),
+                })
+                .expect("send partial token");
+            }
+            drop(tx);
+
+            let resp = rt.block_on(collect_non_streaming_response(make_responses_job(rx)));
+            assert_eq!(
+                resp.status, 500,
+                "abrupt engine drop must return 500 (send_partial={send_partial})"
+            );
+            let body: Value = serde_json::from_slice(&resp.body).expect("parse error JSON body");
+            assert_eq!(
+                body["error"]["code"], "engine_closed",
+                "error code must be engine_closed (send_partial={send_partial})"
+            );
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum DropAfter {
+        ZeroTokens,
+        OneToken,
+    }
+
+    fn run_responses_sse_abrupt_drop(drop_after: DropAfter) -> String {
+        let (tx, rx) = flume::unbounded::<StreamEvent>();
+        if matches!(drop_after, DropAfter::OneToken) {
+            tx.send(StreamEvent::Token {
+                token_id: 1,
+                text_override: Some("partial ".into()),
+            })
+            .expect("send partial token");
+        }
+        drop(tx);
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<SocketAddr>(1);
+        let worker = std::thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .expect("build monoio runtime");
+            rt.block_on(async move {
+                let listener = monoio::net::TcpListener::bind("127.0.0.1:0").expect("monoio bind");
+                addr_tx
+                    .send(listener.local_addr().expect("local addr"))
+                    .expect("send addr");
+                let (stream, _) = listener.accept().await.expect("accept client");
+                let writer = SseWriter::start(stream, Vec::with_capacity(1024))
+                    .await
+                    .expect("start SSE writer");
+                run_responses_sse_stream(writer, make_responses_job(rx)).await;
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive bound addr");
+        let mut tcp = std::net::TcpStream::connect(addr).expect("connect SSE test");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut raw = String::new();
+        tcp.read_to_string(&mut raw).expect("read SSE stream");
+        worker.join().expect("join SSE worker");
+        raw
+    }
+
+    #[test]
+    fn responses_streaming_emits_failed_on_abrupt_engine_drop() {
+        for drop_after in [DropAfter::ZeroTokens, DropAfter::OneToken] {
+            let wire = run_responses_sse_abrupt_drop(drop_after);
+            assert!(
+                wire.contains("event: response.failed\n"),
+                "SSE must emit response.failed on abrupt drop ({drop_after:?}): {wire}"
+            );
+            assert!(
+                wire.contains("engine stream closed unexpectedly"),
+                "SSE failure payload must explain abrupt close ({drop_after:?}): {wire}"
+            );
+            assert!(
+                wire.contains("data: [DONE]"),
+                "SSE must emit [DONE] after response.failed ({drop_after:?}): {wire}"
+            );
+            assert!(
+                !wire.contains("response.completed"),
+                "abrupt drop must never emit response.completed ({drop_after:?}): {wire}"
+            );
+        }
+    }
+
+    fn run_everystate_conform(spec: &str, cfg: &str, tmp_prefix: &str, trace: &[Value]) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let spec_path = root.join(spec);
+        let cfg_path = root.join(cfg);
+        if !spec_path.exists()
+            || !cfg_path.exists()
+            || std::process::Command::new("everystate")
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("{tmp_prefix}-{}.jsonl", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&tmp).expect("create everystate trace");
+            for line in trace {
+                writeln!(f, "{line}").expect("write everystate trace line");
+            }
+        }
+        let out = std::process::Command::new("everystate")
+            .args(["conform", "-config"])
+            .arg(&cfg_path)
+            .arg("-trace")
+            .arg(&tmp)
+            .arg(&spec_path)
+            .output()
+            .expect("run everystate conform");
+        let _ = std::fs::remove_file(&tmp);
+        assert!(
+            out.status.success(),
+            "everystate conform failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Exercises the live Monoio HTTP routes and projects observed HTTP statuses, usage bounds,
+    /// and clean `shutdown_and_join()` completion into `specs/HttpApiSurface.tla` (`MaxCompletedReqs = 3`).
     #[test]
     fn everystate_conform_http_api_surface_trace() {
         let (srv, agent) = spawn_test_server(EngineMode::Mock, None);
         let addr = srv.local_addr();
 
-        // Exercise ALL 9 real HTTP routes on Monoio `io_uring` and record real observed statuses!
         for path in [
             "/",
             "/pi.sh",
             "/pi-status",
-            "/health",
             "/metrics",
             "/v1/models",
             "/v1/models/current",
         ] {
-            let r = agent.get(&format!("http://{addr}{path}")).call().unwrap();
+            let r = agent
+                .get(&format!("http://{addr}{path}"))
+                .call()
+                .expect("GET read-only route");
             assert_eq!(r.status(), 200, "GET {path} failed");
         }
         match agent.get(&format!("http://{addr}/v1/models/no-such-model")).call() {
             Err(ureq::Error::Status(404, _)) => {}
             other => panic!("expected 404, got {other:?}"),
         }
-        match agent
+
+        // Record the 3 live HTTP outcomes that drive the bounded `MaxCompletedReqs = 3` trace.
+        let health_status = agent
+            .get(&format!("http://{addr}/health"))
+            .call()
+            .expect("GET /health")
+            .status();
+        assert_eq!(health_status, 200, "GET /health must return 200");
+
+        let invalid_status = match agent
             .post(&format!("http://{addr}/v1/responses"))
             .send_json(json!({"model": "current", "input": "hi", "temperature": -1.0}))
         {
-            Err(ureq::Error::Status(400, _)) => {}
-            other => panic!("expected 400, got {other:?}"),
-        }
-        let r_resp: Value = agent
+            Err(ureq::Error::Status(code, _)) => code,
+            other => panic!("expected HTTP 400 status, got {other:?}"),
+        };
+        assert_eq!(invalid_status, 400, "negative temperature must return 400");
+
+        let gen_http = agent
             .post(&format!("http://{addr}/v1/responses"))
             .send_json(json!({"model": "current", "input": "hello", "stream": false}))
-            .unwrap()
-            .into_json()
-            .unwrap();
+            .expect("POST /v1/responses");
+        let gen_status = gen_http.status();
+        assert_eq!(gen_status, 200, "valid POST /v1/responses must return 200");
+        let r_resp: Value = gen_http.into_json().expect("parse /v1/responses json");
         let u = &r_resp["usage"];
-        assert!(
-            u["input_tokens_details"]["cached_tokens"].as_u64().unwrap()
-                <= u["input_tokens"].as_u64().unwrap()
-        );
+        let in_tok = u["input_tokens"].as_u64().expect("input_tokens u64");
+        let cached_tok = u["input_tokens_details"]["cached_tokens"]
+            .as_u64()
+            .expect("cached_tokens u64");
+        let out_tok = u["output_tokens"].as_u64().expect("output_tokens u64");
+        let reason_tok = u["output_tokens_details"]["reasoning_tokens"]
+            .as_u64()
+            .expect("reasoning_tokens u64");
+        let total_tok = u["total_tokens"].as_u64().expect("total_tokens u64");
+        let usage_check =
+            if cached_tok <= in_tok && reason_tok <= out_tok && total_tok == in_tok + out_tok {
+                UsageCheck::Valid
+            } else {
+                UsageCheck::Violated
+            };
         assert_eq!(
-            u["total_tokens"].as_u64().unwrap(),
-            u["input_tokens"].as_u64().unwrap() + u["output_tokens"].as_u64().unwrap()
+            usage_check,
+            UsageCheck::Valid,
+            "observed usage must satisfy cached<=input, reasoning<=output, total=input+output"
         );
 
-        let trace = vec![
-            json!({"state": {"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":0,"http4xx":0,"http5xx":0,"httpTotal":0,"admissionRejects":0,"lastRoute":"none","lastStatus":0,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-            json!({"action":"HandleReadOnlyGet","state":{"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":1,"http4xx":0,"http5xx":0,"httpTotal":1,"admissionRejects":0,"lastRoute":"/health","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-            json!({"action":"RejectInvalidPost","state":{"serverPhase":"serving","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":400,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-            json!({"action":"AdmitGenerationPost","state":{"serverPhase":"serving","slotRoute":["responses_json","idle"],"slotState":["running","idle"],"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":400,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-            json!({"action":"BeginSighupDrain","state":{"serverPhase":"draining","slotRoute":["responses_json","idle"],"slotState":["running","idle"],"http2xx":1,"http4xx":1,"http5xx":0,"httpTotal":2,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":400,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-            json!({"action":"CompleteGenerationOk","state":{"serverPhase":"draining","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":2,"http4xx":1,"http5xx":0,"httpTotal":3,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-            json!({"action":"FinishReloadExec","state":{"serverPhase":"reloaded","slotRoute":["idle","idle"],"slotState":["idle","idle"],"http2xx":2,"http4xx":1,"http5xx":0,"httpTotal":3,"admissionRejects":0,"lastRoute":"/v1/responses","lastStatus":200,"usageViolation":false,"validationViolation":false,"reloadDropViolation":false}}),
-        ];
-
-        let spec_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../specs/HttpApiSurface.tla");
-        let cfg_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../specs/HttpApiSurface.cfg");
-        if spec_path.exists()
-            && cfg_path.exists()
-            && std::process::Command::new("everystate")
-                .arg("--version")
-                .output()
-                .is_ok()
-        {
-            let tmp = std::env::temp_dir().join(format!(
-                "ds-http-api-surface-conform-{}.jsonl",
-                std::process::id()
-            ));
-            {
-                let mut f = std::fs::File::create(&tmp).unwrap();
-                for line in &trace {
-                    writeln!(f, "{line}").unwrap();
-                }
-            }
-            let out = std::process::Command::new("everystate")
-                .args(["conform", "-config"])
-                .arg(&cfg_path)
-                .arg("-trace")
-                .arg(&tmp)
-                .arg(&spec_path)
-                .output()
-                .expect("run everystate conform");
-            let _ = std::fs::remove_file(&tmp);
-            assert!(
-                out.status.success(),
-                "everystate conform failed:\nstdout: {}\nstderr: {}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
         srv.shutdown_and_join();
+
+        let h2xx_1 = usize::from((200..300).contains(&health_status));
+        let h4xx_1 = usize::from((400..500).contains(&invalid_status));
+        let h2xx_2 = h2xx_1 + usize::from((200..300).contains(&gen_status));
+        let idle = ["idle", "idle"];
+        let running = ["running", "idle"];
+        let resp_route = ["responses_json", "idle"];
+        let trace = [
+            json!({"state": http_surface_state("serving", idle, idle, (0, 0, 0), ("none", 0), UsageCheck::Valid)}),
+            json!({"action": "HandleReadOnlyGet", "state": http_surface_state("serving", idle, idle, (h2xx_1, 0, 0), ("/health", health_status), UsageCheck::Valid)}),
+            json!({"action": "RejectInvalidPost", "state": http_surface_state("serving", idle, idle, (h2xx_1, h4xx_1, 0), ("/v1/responses", invalid_status), UsageCheck::Valid)}),
+            json!({"action": "AdmitGenerationPost", "state": http_surface_state("serving", resp_route, running, (h2xx_1, h4xx_1, 0), ("/v1/responses", invalid_status), UsageCheck::Valid)}),
+            json!({"action": "BeginSighupDrain", "state": http_surface_state("draining", resp_route, running, (h2xx_1, h4xx_1, 0), ("/v1/responses", invalid_status), UsageCheck::Valid)}),
+            json!({"action": "CompleteGenerationOk", "state": http_surface_state("draining", idle, idle, (h2xx_2, h4xx_1, 0), ("/v1/responses", gen_status), usage_check)}),
+            json!({"action": "FinishReloadExec", "state": http_surface_state("reloaded", idle, idle, (h2xx_2, h4xx_1, 0), ("/v1/responses", gen_status), usage_check)}),
+        ];
+        run_everystate_conform(
+            "specs/HttpApiSurface.tla",
+            "specs/HttpApiSurface.cfg",
+            "ds-http-api-surface-conform",
+            &trace,
+        );
     }
 }

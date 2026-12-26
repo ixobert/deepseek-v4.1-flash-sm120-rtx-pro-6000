@@ -2,6 +2,38 @@
 use super::{ensure, Gb300ModelRunner, Result, ds41, save_hot_expert_cache, idx_usize, EXP_STRIDE, pack_expert_into_slot, ffi, EXP_W1_OFF, EXP_W1_SC_OFF, EXP_W2_OFF, EXP_W2_SC_OFF, EXP_W3_OFF, EXP_W3_SC_OFF, check_cuda, GB300_ACTUAL_MAX_CONTEXT_TOKENS, validate_forward_step_inputs, CudaGraphExec, init_rng_state, Context, validate_forward_real_step_inputs, FlightGuard, FlightPhase, FlightSubop, uva_store_release, EngramFlagGuard, next_uniform_f32, MAX_RUNNER_TOKENS, CudaStream, WINDOW_RING_CAP, tp4};
 use crate::nums::{count_i32, dim_usize, dim_i16, id_usize};
 
+/// Staged Phase-1 hot-swap eviction/promotion descriptor collected before patching GPU tables.
+#[derive(Clone, Copy)]
+struct EvictSwapJob {
+    dst_hbm_ptr: *mut u8,
+    src_uva_ptr: *const u8,
+    ptr_uva: ffi::DsMxfp4ExpertPtrs,
+    lid: usize,
+    e_cold: usize,
+    e_evict: usize,
+    hbm_slot: usize,
+}
+
+const EMPTY_EVICT_PTRS: ffi::DsMxfp4ExpertPtrs = ffi::DsMxfp4ExpertPtrs {
+    w1: std::ptr::null(),
+    w1_scale: std::ptr::null(),
+    w2: std::ptr::null(),
+    w2_scale: std::ptr::null(),
+    w3: std::ptr::null(),
+    w3_scale: std::ptr::null(),
+    is_hbm: 0,
+};
+
+const EMPTY_EVICT_JOB: EvictSwapJob = EvictSwapJob {
+    dst_hbm_ptr: std::ptr::null_mut(),
+    src_uva_ptr: std::ptr::null(),
+    ptr_uva: EMPTY_EVICT_PTRS,
+    lid: 0,
+    e_cold: 0,
+    e_evict: 0,
+    hbm_slot: 0,
+};
+
 
 impl Gb300ModelRunner {
     /// Zero-stall 2-phase async DMA hot-swap promotion (hardware Copy Engine, ZERO D2H, ZERO CPU memcpy,
@@ -74,8 +106,8 @@ impl Gb300ModelRunner {
         let allow_new_swaps = self.pending_swaps.is_empty() && max_sw > 0;
         let misses = self.scratch.d_layer_uva_miss.as_mut_slice();
         let mut started = 0usize;
-        let mut dma_jobs: [(*mut u8, *const u8, usize, usize, usize); 32] =
-            [(std::ptr::null_mut(), std::ptr::null(), 0, 0, 0); 32];
+        let mut dma_jobs = [EMPTY_EVICT_JOB; 32];
+        let mut staged_masks = [[0u64; 6]; ds41::NUM_HIDDEN_LAYERS];
         let start_lid = if n_layers > 0 { self.swap_layer_cursor % n_layers } else { 0 };
         for off in 0..n_layers {
             let lid = (start_lid + off) % n_layers;
@@ -97,7 +129,11 @@ impl Gb300ModelRunner {
                 if layer.hbm_slot_of[e_cold] >= 0 || layer.uva_backing_slot[e_cold] < 0 {
                     continue;
                 }
-                if self.pending_swaps.iter().any(|&(pl, pe, _, _)| pl == lid && pe == e_cold) {
+                if self.pending_swaps.iter().any(|&(pl, pe, _, _)| pl == lid && pe == e_cold)
+                    || dma_jobs[..started]
+                        .iter()
+                        .any(|j| j.lid == lid && j.e_cold == e_cold)
+                {
                     continue;
                 }
                 let hbm_len = layer.hbm_ids.len();
@@ -123,16 +159,30 @@ impl Gb300ModelRunner {
                         .any(|&(pl, _, ps, _)| pl == lid && ps == scan_slot)
                         || dma_jobs[..started]
                             .iter()
-                            .any(|&(_, _, jl, _, js)| jl == lid && js == scan_slot);
-                    if !in_flight && (layer.uva_backing_slot[cand_e] >= 0 || can_lazy_back) {
-                        let age = now_step.wrapping_sub(layer.expert_last_seen[cand_e]);
-                        let act = if age > stale_age { 0 } else { layer.expert_activity[cand_e] };
-                        if act < best_act {
-                            best_act = act;
+                            .any(|j| j.lid == lid && j.hbm_slot == scan_slot);
+                    if !in_flight {
+                        if cand_e == usize::MAX {
+                            // Vacant slot left by an earlier mid-loop DMA failure: reuse
+                            // immediately at zero eviction cost without requiring UVA backing.
+                            best_act = 0;
                             best_slot = scan_slot;
                             found = true;
-                            if act == 0 {
-                                break;
+                            break;
+                        }
+                        if layer.uva_backing_slot[cand_e] >= 0 || can_lazy_back {
+                            let age = now_step.wrapping_sub(layer.expert_last_seen[cand_e]);
+                            let act = if layer.hbm_slot_of[cand_e] < 0 || age > stale_age {
+                                0
+                            } else {
+                                layer.expert_activity[cand_e]
+                            };
+                            if act < best_act {
+                                best_act = act;
+                                best_slot = scan_slot;
+                                found = true;
+                                if act == 0 {
+                                    break;
+                                }
                             }
                         }
                     }
@@ -147,7 +197,7 @@ impl Gb300ModelRunner {
 
                 // Lazy on-demand shadow packing: if `e_evict` has no UVA backing yet, pack it from
                 // the immutable mmap store into the next spare UVA slot (~0.1 ms, zero boot cost!).
-                if layer.uva_backing_slot[e_evict] < 0 {
+                if e_evict != usize::MAX && layer.uva_backing_slot[e_evict] < 0 {
                     let Some(ref store) = self.store else {
                         continue;
                     };
@@ -173,109 +223,167 @@ impl Gb300ModelRunner {
                 else {
                     continue;
                 };
-                let evict_uva_slot = dim_usize(layer.uva_backing_slot[e_evict]);
                 let cold_uva_slot = dim_usize(layer.uva_backing_slot[e_cold]);
-
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
-                let ptr_uva = ffi::DsMxfp4ExpertPtrs {
+                let ptr_uva = if e_evict == usize::MAX {
+                    EMPTY_EVICT_PTRS
+                } else {
+                    let evict_uva_slot = dim_usize(layer.uva_backing_slot[e_evict]);
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
-                    is_hbm: 0,
+                    let evict_uva_base = unsafe { uva_slab.as_ptr().add(evict_uva_slot * EXP_STRIDE) };
+                    if lid < mask_dirty.len() {
+                        if !mask_dirty[lid] {
+                            staged_masks[lid] = layer.hbm_mask_host;
+                            mask_dirty[lid] = true;
+                        }
+                        staged_masks[lid][e_evict >> 6] &= !(1u64 << (e_evict & 63));
+                    }
+                    ffi::DsMxfp4ExpertPtrs {
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        w1: unsafe { evict_uva_base.add(EXP_W1_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        w1_scale: unsafe { evict_uva_base.add(EXP_W1_SC_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        w2: unsafe { evict_uva_base.add(EXP_W2_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        w2_scale: unsafe { evict_uva_base.add(EXP_W2_SC_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        w3: unsafe { evict_uva_base.add(EXP_W3_OFF) },
+                        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                        w3_scale: unsafe { evict_uva_base.add(EXP_W3_SC_OFF) },
+                        is_hbm: 0,
+                    }
                 };
-                #[expect(
-                    clippy::multiple_unsafe_ops_per_block,
-                    reason = "the patch lands in one stagere slot through the slab offset it computes"
-                )]
-                // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
-                unsafe {
-                    self.evict_ptr_stage.as_mut_ptr().add(started).write(
-                        ffi::DsExpertPtrPatch {
-                            dst: layer.expert_ptr_table.as_mut_ptr().add(e_evict),
-                            val: ptr_uva,
-                        },
-                    );
-                }
-                layer.hbm_slot_of[e_evict] = -1;
-                layer.hbm_mask_host[e_evict >> 6] &= !(1u64 << (e_evict & 63));
-                if lid < mask_dirty.len() {
-                    mask_dirty[lid] = true;
-                }
 
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let dst_hbm_ptr = unsafe { hbm_slab.as_mut_ptr().add(hbm_slot * EXP_STRIDE) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 let src_uva_ptr = unsafe { uva_slab.as_ptr().add(cold_uva_slot * EXP_STRIDE) };
-                layer.uva_miss_hits[e_cold] = 0;
-                dma_jobs[started] = (dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot);
+                dma_jobs[started] = EvictSwapJob {
+                    dst_hbm_ptr,
+                    src_uva_ptr,
+                    ptr_uva,
+                    lid,
+                    e_cold,
+                    e_evict,
+                    hbm_slot,
+                };
                 started += 1;
             }
         }
         if started > 0 {
+            let has_evictions = dma_jobs[..started]
+                .iter()
+                .any(|job| job.e_evict != usize::MAX);
+            if has_evictions {
+                if self.evict_stage_used {
+                    self.ev_evict_patch_done.sync()?;
+                }
+                let ptr_stage_ptr = self.evict_ptr_stage.as_mut_ptr();
+                let mut n_evict_ptrs = 0usize;
+                for job in &dma_jobs[..started] {
+                    if job.e_evict == usize::MAX {
+                        continue;
+                    }
+                    let layer = &self.layers[job.lid];
+                    // SAFETY: `job.e_evict < NUM_ROUTED_EXPERTS` stays within `expert_ptr_table`.
+                    let dst_ptr = unsafe { layer.expert_ptr_table.as_ptr().cast_mut().add(job.e_evict) };
+                    // SAFETY: `n_evict_ptrs < started <= 32`, which is the capacity of `evict_ptr_stage`.
+                    let stage_slot = unsafe { ptr_stage_ptr.add(n_evict_ptrs) };
+                    // SAFETY: `stage_slot` is a unique unaliased slot inside `evict_ptr_stage`.
+                    unsafe {
+                        stage_slot.write(ffi::DsExpertPtrPatch {
+                            dst: dst_ptr,
+                            val: job.ptr_uva,
+                        });
+                    }
+                    n_evict_ptrs += 1;
+                }
+                let mut n_mask = 0usize;
+                let mask_stage_ptr = self.evict_mask_stage.as_mut_ptr();
+                for lid in 0..n_layers.min(mask_dirty.len()) {
+                    if mask_dirty[lid] {
+                        let layer = &self.layers[lid];
+                        #[expect(
+                            clippy::multiple_unsafe_ops_per_block,
+                            reason = "the patch lands in one stagere slot through the slab offset it computes"
+                        )]
+                        // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
+                        unsafe {
+                            mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
+                                dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
+                                bits: staged_masks[lid],
+                            });
+                        }
+                        n_mask += 1;
+                    }
+                }
+                // 1. Patch evicted pointers & masks on Compute Engine FIRST (~1.5us, ZERO Copy-Engine traffic!).
+                //    Host residency tables are NOT mutated until this kernel enqueue succeeds (`HIGH-4b`).
+                check_cuda(
+                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                    unsafe {
+                        ffi::ds_patch_expert_tables(
+                            self.evict_ptr_stage.as_ptr(),
+                            count_i32(n_evict_ptrs),
+                            self.evict_mask_stage.as_ptr(),
+                            count_i32(n_mask),
+                            self.stream.raw(),
+                        )
+                    },
+                    "async_swap_evict_patch",
+                )?;
+                for job in &dma_jobs[..started] {
+                    if job.e_evict != usize::MAX {
+                        let layer = &mut self.layers[job.lid];
+                        layer.hbm_slot_of[job.e_evict] = -1;
+                        layer.hbm_ids[job.hbm_slot] = usize::MAX;
+                        layer.hbm_mask_host[job.e_evict >> 6] &= !(1u64 << (job.e_evict & 63));
+                    }
+                }
+                // Fence `swap_stream` behind `ds_patch_expert_tables` on `self.stream` so H2D DMA can
+                // never overwrite an evicted HBM expert slot before the table patch completes (`HIGH-4d`).
+                if let Err(err) = self.ev_evict_patch_done.record(&self.stream) {
+                    let _ = self.stream.sync();
+                    self.evict_stage_used = false;
+                    return Err(err);
+                }
+                self.evict_stage_used = true;
+                if let Err(err) = self.ev_evict_patch_done.wait_on(&self.swap_stream) {
+                    let _ = self.stream.sync();
+                    self.evict_stage_used = false;
+                    return Err(err);
+                }
+            }
             if n_layers > 0 {
                 self.swap_layer_cursor = (start_lid + 7) % n_layers;
             }
-            let mut n_mask = 0usize;
-            let mask_stage_ptr = self.evict_mask_stage.as_mut_ptr();
-            for lid in 0..n_layers.min(mask_dirty.len()) {
-                if mask_dirty[lid] {
-                    let layer = &self.layers[lid];
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the patch lands in one stagere slot through the slab offset it computes"
-                    )]
-                    // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
-                    unsafe {
-                        mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
-                            dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
-                            bits: layer.hbm_mask_host,
-                        });
-                    }
-                    n_mask += 1;
-                }
-            }
-            // 1. Patch evicted pointers & masks on Compute Engine FIRST (~1.5us, ZERO Copy-Engine traffic!)
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_patch_expert_tables(
-                        self.evict_ptr_stage.as_ptr(),
-                        count_i32(started),
-                        self.evict_mask_stage.as_ptr(),
-                        count_i32(n_mask),
-                        self.stream.raw(),
-                    )
-                },
-                "async_swap_evict_patch",
-            )?;
             // 2. Now launch all 18.8MB H2D copies on swap_stream completely decoupled from self.stream!
-            for &(dst_hbm_ptr, src_uva_ptr, lid, e_cold, hbm_slot) in &dma_jobs[..started] {
-                check_cuda(
-                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
+            for job in &dma_jobs[..started] {
+                let dma_res = check_cuda(
+                    // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream after `ev_evict_patch_done`.
                     unsafe {
                         ffi::ds_cuda_memcpy_h2d(
-                            dst_hbm_ptr.cast(),
-                            src_uva_ptr.cast(),
+                            job.dst_hbm_ptr.cast(),
+                            job.src_uva_ptr.cast(),
                             EXP_STRIDE,
                             self.swap_stream.raw(),
                         )
                     },
                     "async_swap_dma_h2d",
-                )?;
+                );
+                if let Err(err) = dma_res {
+                    let _ = self.swap_stream.sync();
+                    return Err(err);
+                }
                 let ev_idx = self.swap_ev_cursor % self.swap_events.len();
+                if let Err(err) = self.swap_events[ev_idx].record(&self.swap_stream) {
+                    let _ = self.swap_stream.sync();
+                    return Err(err);
+                }
                 self.swap_ev_cursor = self.swap_ev_cursor.wrapping_add(1);
-                self.swap_events[ev_idx].record(&self.swap_stream)?;
-                self.pending_swaps.push_back((lid, e_cold, hbm_slot, ev_idx));
+                self.layers[job.lid].uva_miss_hits[job.e_cold] = 0;
+                self.pending_swaps
+                    .push_back((job.lid, job.e_cold, job.hbm_slot, ev_idx));
             }
         }
         Ok(())
@@ -301,6 +409,8 @@ impl Gb300ModelRunner {
         if let Some(ref followers) = self.tp_followers {
             followers.send_forward_step(token_ids, pos_ids)?;
         }
+        let mut p2p_guard =
+            tp4::P2pCollectiveGuard::for_followers("ForwardStep", self.tp_followers.as_ref());
 
         let local_res = (|| -> Result<()> {
             // Write validated ATS-coherent UVA inputs BEFORE any cold-graph warm-up/capture
@@ -330,6 +440,10 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
             Ok(())
         })();
+        match &local_res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()
         } else {
@@ -539,6 +653,11 @@ impl Gb300ModelRunner {
         explicit_epoch: Option<u32>,
     ) -> Result<Vec<u32>> {
         static PROF_STEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        // Consume one-shot per-step decode/readout flags immediately at entry so no early `?`
+        // error can leak armed flags into the next batch (`HIGH-1`).
+        let mask_rows = std::mem::take(&mut self.logit_mask_rows);
+        let force_full = std::mem::take(&mut self.force_full_logits);
+        self.capture_readout_hidden = false;
         ensure!(
             rng_states.len() == token_ids.len(),
             "rng_states len {} != token_ids len {}",
@@ -588,12 +707,23 @@ impl Gb300ModelRunner {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
+            if let Some(ref followers) = self.tp_followers {
+                followers.ensure_ready()?;
+            }
             // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
             unsafe {
                 uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
             }
-            if let Some(ref followers) = self.tp_followers {
-                followers.send_forward_real_step(&tp4::ForwardRealStepView {
+            // Launch Rank 0's graph BEFORE dispatching followers so a failed Rank 0 launch leaves
+            // zero GPUs inside `p2p_barrier_wait` (`CRITICAL-1a`).
+            if use_ag_graph {
+                self.real_allgather_graphs[&b].launch(&self.stream)?;
+            } else {
+                self.real_graphs[&b].launch(&self.stream)?;
+            }
+            self.engram_epoch = epoch;
+            if let Some(ref followers) = self.tp_followers
+                && let Err(err) = followers.send_forward_real_step(&tp4::ForwardRealStepView {
                     token_ids,
                     pos_ids,
                     seq_slots,
@@ -603,20 +733,13 @@ impl Gb300ModelRunner {
                     rng_states,
                     allgather_logits: use_ag_graph,
                     engram_epoch: epoch,
-                })?;
-            }
-            self.engram_epoch = epoch;
-            let launch_res = if use_ag_graph {
-                self.real_allgather_graphs[&b].launch(&self.stream)
-            } else {
-                self.real_graphs[&b].launch(&self.stream)
-            };
-            if let Err(err) = launch_res {
-                if let Some(ref followers) = self.tp_followers {
-                    followers.signal_engram_ready(0, epoch);
-                    followers.signal_engram_ready(1, epoch);
-                    let _ = followers.wait_all();
-                }
+                })
+            {
+                tp4::abort_on_asymmetric_p2p_fault(
+                    "ForwardRealStep",
+                    0,
+                    &format!("dispatch to followers failed after Rank 0 graph launch: {err:#}"),
+                );
                 return Err(err);
             }
             // Flush graph pushbuffer doorbell immediately so GPU starts Layer 0 before CPU gathers Engram!
@@ -626,65 +749,72 @@ impl Gb300ModelRunner {
             let mut t_e0_us = 0u128;
             let mut t_e1_us = 0u128;
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                let mut guard = EngramFlagGuard {
-                    ready_ptr: rp,
+                let mut guard = EngramFlagGuard::new(
+                    self.scratch.d_engram_ready.as_mut_ptr(),
+                    self.tp_followers.as_ref(),
                     epoch,
-                    done0: false,
-                    done1: false,
-                };
+                );
                 let te0 = if prof { Some(std::time::Instant::now()) } else { None };
                 let g0 = self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, true);
                 if let Err(err) = g0 {
-                    drop(guard);
-                    if let Some(ref followers) = self.tp_followers {
-                        followers.signal_engram_ready(0, epoch);
-                        followers.signal_engram_ready(1, epoch);
+                    guard.signal_and_disarm();
+                    if let Err(sync_err) = self.stream.sync()
+                        && self.tp_followers.is_some()
+                    {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealStep",
+                            0,
+                            &format!("Rank 0 stream.sync failed after engram layer-0 error: {sync_err:#}"),
+                        );
                     }
-                    let _ = self.stream.sync();
                     if let Some(ref followers) = self.tp_followers {
                         let _ = followers.wait_all();
                     }
                     return Err(err);
                 }
                 if let Some(t) = te0 { t_e0_us = t.elapsed().as_micros(); }
-                guard.done0 = true;
+                guard.mark_done(0);
                 let te1 = if prof { Some(std::time::Instant::now()) } else { None };
                 let g1 = self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, true);
                 if let Err(err) = g1 {
-                    drop(guard);
-                    if let Some(ref followers) = self.tp_followers {
-                        followers.signal_engram_ready(1, epoch);
+                    guard.signal_and_disarm();
+                    if let Err(sync_err) = self.stream.sync()
+                        && self.tp_followers.is_some()
+                    {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealStep",
+                            0,
+                            &format!("Rank 0 stream.sync failed after engram layer-1 error: {sync_err:#}"),
+                        );
                     }
-                    let _ = self.stream.sync();
                     if let Some(ref followers) = self.tp_followers {
                         let _ = followers.wait_all();
                     }
                     return Err(err);
                 }
                 if let Some(t) = te1 { t_e1_us = t.elapsed().as_micros(); }
-                guard.done1 = true;
+                guard.mark_done(1);
             } else if !self.engram_external_feeder {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                // SAFETY: `rp` points to word 0 of the runner's live 2-word pinned host ready flag array.
-                unsafe {
-                    uva_store_release(rp, epoch);
-                }
-                // SAFETY: `rp` points to a 2-word pinned host array, so `.add(1)` is in-bounds.
-                let rp1 = unsafe { rp.add(1) };
-                // SAFETY: `rp1` points to word 1 of the runner's live 2-word pinned host ready flag array.
-                unsafe {
-                    uva_store_release(rp1, epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.signal_engram_ready(0, epoch);
-                    followers.signal_engram_ready(1, epoch);
-                }
+                EngramFlagGuard::new(
+                    self.scratch.d_engram_ready.as_mut_ptr(),
+                    self.tp_followers.as_ref(),
+                    epoch,
+                )
+                .signal_and_disarm();
             }
             flight.set_subop(FlightSubop::StreamSync);
             let t_pre_sync = if prof { Some(std::time::Instant::now()) } else { None };
             let sync_res = self.stream.sync();
             let t_post_sync = if prof { Some(std::time::Instant::now()) } else { None };
+            if let Err(ref err) = sync_res
+                && self.tp_followers.is_some()
+            {
+                tp4::abort_on_asymmetric_p2p_fault(
+                    "ForwardRealStep",
+                    0,
+                    &format!("Rank 0 stream.sync failed: {err:#}"),
+                );
+            }
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
             } else {
@@ -707,6 +837,9 @@ impl Gb300ModelRunner {
                 );
             }
         } else {
+            if let Some(ref followers) = self.tp_followers {
+                followers.ensure_ready()?;
+            }
             // Commit `epoch` before `populate_decode_engram_layer` can publish `epoch` into
             // followers' `d_engram_ready`, ensuring a failed cold populate never reuses `epoch`
             // on the next step while explicit `engram_epoch` keeps followers synchronized (C3).
@@ -752,6 +885,10 @@ impl Gb300ModelRunner {
                     engram_epoch: epoch,
                 })?;
             }
+            let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+                "ForwardRealStep",
+                self.tp_followers.as_ref(),
+            );
             let head_mode: u8 = if use_ag_graph { 2 } else { 0 };
             let local_res = (|| -> Result<()> {
                 let n_layers = self.layers.len();
@@ -796,6 +933,10 @@ impl Gb300ModelRunner {
                 }
                 Ok(())
             })();
+            match &local_res {
+                Ok(()) => p2p_guard.disarm(),
+                Err(err) => p2p_guard.fault(err),
+            }
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
             } else {
@@ -838,10 +979,6 @@ impl Gb300ModelRunner {
             } else {
                 Vec::new()
             };
-        let mask_rows = self.logit_mask_rows;
-        self.logit_mask_rows = 0;
-        let force_full = self.force_full_logits;
-        self.force_full_logits = false;
         if self.head_weight.is_some() && self.tp.rank == 0 {
             let need_full_logits =
                 mask_rows > 0 || force_full || temperatures.iter().any(|&t| t > 1e-4);
@@ -922,7 +1059,13 @@ impl Gb300ModelRunner {
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::AllGatherLogits { b })?;
         }
+        let mut p2p_guard =
+            tp4::P2pCollectiveGuard::for_followers("AllGatherLogits", self.tp_followers.as_ref());
         let res = self.allgather_local_logits_shard(b);
+        match &res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         if let Some(ref followers) = self.tp_followers {
             let f_res = followers.wait_all();
             res.and_then(|()| f_res)?;
@@ -1017,6 +1160,9 @@ impl Gb300ModelRunner {
         if has_graph && !self.pending_swaps.is_empty() {
             self.commit_completed_hot_swaps()?;
         }
+        if let Some(ref followers) = self.tp_followers {
+            followers.ensure_ready()?;
+        }
         self.scratch.d_token_ids.as_mut_slice()[..b].copy_from_slice(token_ids);
         self.scratch.d_pos_ids.as_mut_slice()[..b].copy_from_slice(pos_ids);
         self.scratch.d_seq_slots.as_mut_slice()[..b].copy_from_slice(seq_slots);
@@ -1038,86 +1184,100 @@ impl Gb300ModelRunner {
         }
 
         if has_graph {
-            if let Some(ref followers) = self.tp_followers {
-                followers.send_forward_real_verify_prob_b6(&tp4::ForwardRealVerifyProbB6View {
-                    token_ids,
-                    pos_ids,
-                    seq_slots,
-                    engram_histories,
-                    temperature,
-                    top_p,
-                    rng_state: rng_snapshot,
-                    engram_epoch: epoch,
-                })?;
-            }
-            self.engram_epoch = epoch;
-            if let Err(err) = self
-                .dspark
+            // Launch Rank 0's graph BEFORE dispatching followers so a failed Rank 0 launch leaves
+            // zero GPUs inside `p2p_barrier_wait` (`CRITICAL-1a`).
+            self.dspark
                 .as_ref()
                 .expect("dspark loaded for the B=6 verifi-graph path")
                 .verify_prob_graph_b6
                 .as_ref()
                 .expect("the B=6 verifi-prob graph was captured at load")
-                .launch(&self.stream)
+                .launch(&self.stream)?;
+            self.engram_epoch = epoch;
+            if let Some(ref followers) = self.tp_followers
+                && let Err(err) = followers.send_forward_real_verify_prob_b6(
+                    &tp4::ForwardRealVerifyProbB6View {
+                        token_ids,
+                        pos_ids,
+                        seq_slots,
+                        engram_histories,
+                        temperature,
+                        top_p,
+                        rng_state: rng_snapshot,
+                        engram_epoch: epoch,
+                    },
+                )
             {
-                if let Some(ref followers) = self.tp_followers {
-                    followers.signal_engram_ready(0, epoch);
-                    followers.signal_engram_ready(1, epoch);
-                    let _ = followers.wait_all();
-                }
+                tp4::abort_on_asymmetric_p2p_fault(
+                    "ForwardRealVerifyProbB6",
+                    0,
+                    &format!("dispatch to followers failed after Rank 0 graph launch: {err:#}"),
+                );
                 return Err(err);
             }
             let _ = self.stream.is_idle();
             flight.set_subop(FlightSubop::EngramGather);
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                let mut guard = EngramFlagGuard {
-                    ready_ptr: rp,
+                let mut guard = EngramFlagGuard::new(
+                    self.scratch.d_engram_ready.as_mut_ptr(),
+                    self.tp_followers.as_ref(),
                     epoch,
-                    done0: false,
-                    done1: false,
-                };
+                );
                 let g0 = self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, true);
                 if let Err(err) = g0 {
-                    drop(guard);
-                    if let Some(ref followers) = self.tp_followers {
-                        followers.signal_engram_ready(0, epoch);
-                        followers.signal_engram_ready(1, epoch);
+                    guard.signal_and_disarm();
+                    if let Err(sync_err) = self.stream.sync()
+                        && self.tp_followers.is_some()
+                    {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealVerifyProbB6",
+                            0,
+                            &format!("Rank 0 stream.sync failed after engram layer-0 error: {sync_err:#}"),
+                        );
                     }
-                    let _ = self.stream.sync();
                     if let Some(ref followers) = self.tp_followers {
                         let _ = followers.wait_all();
                     }
                     return Err(err);
                 }
-                guard.done0 = true;
+                guard.mark_done(0);
                 let g1 = self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, true);
                 if let Err(err) = g1 {
-                    drop(guard);
-                    if let Some(ref followers) = self.tp_followers {
-                        followers.signal_engram_ready(1, epoch);
+                    guard.signal_and_disarm();
+                    if let Err(sync_err) = self.stream.sync()
+                        && self.tp_followers.is_some()
+                    {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealVerifyProbB6",
+                            0,
+                            &format!("Rank 0 stream.sync failed after engram layer-1 error: {sync_err:#}"),
+                        );
                     }
-                    let _ = self.stream.sync();
                     if let Some(ref followers) = self.tp_followers {
                         let _ = followers.wait_all();
                     }
                     return Err(err);
                 }
-                guard.done1 = true;
+                guard.mark_done(1);
             } else if !self.engram_external_feeder {
-                // SAFETY: unblock wait flags when Engram is disabled.
-                unsafe {
-                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                    uva_store_release(rp, epoch);
-                    uva_store_release(rp.add(1), epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.signal_engram_ready(0, epoch);
-                    followers.signal_engram_ready(1, epoch);
-                }
+                EngramFlagGuard::new(
+                    self.scratch.d_engram_ready.as_mut_ptr(),
+                    self.tp_followers.as_ref(),
+                    epoch,
+                )
+                .signal_and_disarm();
             }
             flight.set_subop(FlightSubop::StreamSync);
             let sync_res = self.stream.sync();
+            if let Err(ref err) = sync_res
+                && self.tp_followers.is_some()
+            {
+                tp4::abort_on_asymmetric_p2p_fault(
+                    "ForwardRealVerifyProbB6",
+                    0,
+                    &format!("Rank 0 stream.sync failed: {err:#}"),
+                );
+            }
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
             } else {
@@ -1165,6 +1325,10 @@ impl Gb300ModelRunner {
                     engram_epoch: epoch,
                 })?;
             }
+            let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+                "ForwardRealVerifyProbB6",
+                self.tp_followers.as_ref(),
+            );
             let local_res = (|| -> Result<()> {
                 let n_layers = self.layers.len();
                 for lid in 0..n_layers {
@@ -1185,6 +1349,10 @@ impl Gb300ModelRunner {
                     .verify_prob_graph_b6 = Some(graph);
                 Ok(())
             })();
+            match &local_res {
+                Ok(()) => p2p_guard.disarm(),
+                Err(err) => p2p_guard.fault(err),
+            }
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
             } else {
@@ -1284,77 +1452,94 @@ impl Gb300ModelRunner {
             if !self.pending_swaps.is_empty() {
                 self.commit_completed_hot_swaps()?;
             }
+            if let Some(ref followers) = self.tp_followers {
+                followers.ensure_ready()?;
+            }
             // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
             unsafe {
                 uva_store_release(self.scratch.d_engram_expected.as_mut_ptr(), epoch);
             }
-            if let Some(ref followers) = self.tp_followers {
-                followers.send_forward_real_prefill_step(
+            // Launch Rank 0's graph BEFORE dispatching followers so a failed Rank 0 launch leaves
+            // zero GPUs inside `p2p_barrier_wait` (`CRITICAL-1a`).
+            self.real_prefill_graphs[&b].launch(&self.stream)?;
+            self.engram_epoch = epoch;
+            if let Some(ref followers) = self.tp_followers
+                && let Err(err) = followers.send_forward_real_prefill_step(
                     token_ids,
                     pos_ids,
                     seq_slots,
                     engram_histories,
                     epoch,
-                )?;
-            }
-            self.engram_epoch = epoch;
-            if let Err(err) = self.real_prefill_graphs[&b].launch(&self.stream) {
-                if let Some(ref followers) = self.tp_followers {
-                    followers.signal_engram_ready(0, epoch);
-                    followers.signal_engram_ready(1, epoch);
-                    let _ = followers.wait_all();
-                }
+                )
+            {
+                tp4::abort_on_asymmetric_p2p_fault(
+                    "ForwardRealPrefillStep",
+                    0,
+                    &format!("dispatch to followers failed after Rank 0 graph launch: {err:#}"),
+                );
                 return Err(err);
             }
             let _ = self.stream.is_idle();
             if self.engram_table_ptrs.is_some() && self.engram_hasher.is_some() {
-                let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                let mut guard = EngramFlagGuard {
-                    ready_ptr: rp,
+                let mut guard = EngramFlagGuard::new(
+                    self.scratch.d_engram_ready.as_mut_ptr(),
+                    self.tp_followers.as_ref(),
                     epoch,
-                    done0: false,
-                    done1: false,
-                };
+                );
                 let g0 = self.populate_decode_engram_layer(0, token_ids, engram_histories, epoch, true);
                 if let Err(err) = g0 {
-                    drop(guard);
-                    if let Some(ref followers) = self.tp_followers {
-                        followers.signal_engram_ready(0, epoch);
-                        followers.signal_engram_ready(1, epoch);
+                    guard.signal_and_disarm();
+                    if let Err(sync_err) = self.stream.sync()
+                        && self.tp_followers.is_some()
+                    {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealPrefillStep",
+                            0,
+                            &format!("Rank 0 stream.sync failed after engram layer-0 error: {sync_err:#}"),
+                        );
                     }
-                    let _ = self.stream.sync();
                     if let Some(ref followers) = self.tp_followers {
                         let _ = followers.wait_all();
                     }
                     return Err(err);
                 }
-                guard.done0 = true;
+                guard.mark_done(0);
                 let g1 = self.populate_decode_engram_layer(1, token_ids, engram_histories, epoch, true);
                 if let Err(err) = g1 {
-                    drop(guard);
-                    if let Some(ref followers) = self.tp_followers {
-                        followers.signal_engram_ready(1, epoch);
+                    guard.signal_and_disarm();
+                    if let Err(sync_err) = self.stream.sync()
+                        && self.tp_followers.is_some()
+                    {
+                        tp4::abort_on_asymmetric_p2p_fault(
+                            "ForwardRealPrefillStep",
+                            0,
+                            &format!("Rank 0 stream.sync failed after engram layer-1 error: {sync_err:#}"),
+                        );
                     }
-                    let _ = self.stream.sync();
                     if let Some(ref followers) = self.tp_followers {
                         let _ = followers.wait_all();
                     }
                     return Err(err);
                 }
-                guard.done1 = true;
+                guard.mark_done(1);
             } else if !self.engram_external_feeder {
-                // SAFETY: unblock wait flags when Engram is disabled.
-                unsafe {
-                    let rp = self.scratch.d_engram_ready.as_mut_ptr();
-                    uva_store_release(rp, epoch);
-                    uva_store_release(rp.add(1), epoch);
-                }
-                if let Some(ref followers) = self.tp_followers {
-                    followers.signal_engram_ready(0, epoch);
-                    followers.signal_engram_ready(1, epoch);
-                }
+                EngramFlagGuard::new(
+                    self.scratch.d_engram_ready.as_mut_ptr(),
+                    self.tp_followers.as_ref(),
+                    epoch,
+                )
+                .signal_and_disarm();
             }
             let sync_res = self.stream.sync();
+            if let Err(ref err) = sync_res
+                && self.tp_followers.is_some()
+            {
+                tp4::abort_on_asymmetric_p2p_fault(
+                    "ForwardRealPrefillStep",
+                    0,
+                    &format!("Rank 0 stream.sync failed: {err:#}"),
+                );
+            }
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
             } else {
@@ -1362,6 +1547,9 @@ impl Gb300ModelRunner {
             };
             sync_res.and(follow_res)?;
         } else {
+            if let Some(ref followers) = self.tp_followers {
+                followers.ensure_ready()?;
+            }
             self.engram_epoch = epoch;
             // SAFETY: the pointer is a live Grace-`UVa` flag cell owned by the runner, and the store is one release atomic write.
             unsafe {
@@ -1400,6 +1588,10 @@ impl Gb300ModelRunner {
                     epoch,
                 )?;
             }
+            let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+                "ForwardRealPrefillStep",
+                self.tp_followers.as_ref(),
+            );
             let local_res = (|| -> Result<()> {
                 self.record_real_prefill_step(b, &self.stream)?;
                 self.stream.sync()?;
@@ -1408,6 +1600,10 @@ impl Gb300ModelRunner {
                 self.real_prefill_graphs.insert(b, graph);
                 Ok(())
             })();
+            match &local_res {
+                Ok(()) => p2p_guard.disarm(),
+                Err(err) => p2p_guard.fault(err),
+            }
             let follow_res = if let Some(ref followers) = self.tp_followers {
                 followers.wait_all()
             } else {

@@ -13,7 +13,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use ds_engine::StreamEvent;
@@ -29,6 +29,30 @@ pub const DEFAULT_MONOIO_WORKERS: usize = 4;
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+const DEFAULT_HEADER_READ_TIMEOUT_MS: u64 = 30_000;
+const DEFAULT_BODY_READ_TIMEOUT_MS: u64 = 60_000;
+const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS: u64 = 30_000;
+
+fn env_timeout_ms(var: &str, default_ms: u64) -> Duration {
+    let ms = std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(default_ms);
+    Duration::from_millis(ms)
+}
+
+fn header_read_timeout() -> Duration {
+    env_timeout_ms("DS_HTTP_HEADER_TIMEOUT_MS", DEFAULT_HEADER_READ_TIMEOUT_MS)
+}
+
+fn body_read_timeout() -> Duration {
+    env_timeout_ms("DS_HTTP_BODY_TIMEOUT_MS", DEFAULT_BODY_READ_TIMEOUT_MS)
+}
+
+fn shutdown_drain_timeout() -> Duration {
+    env_timeout_ms("DS_SHUTDOWN_DRAIN_MS", DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS)
+}
 
 #[derive(Debug)]
 /// One parsers HTTP/1.1 request: request line, lowercased headers, and decoded body.
@@ -111,7 +135,9 @@ pub fn status_reason(code: u16) -> &'static str {
         400 => "Bad Request",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        408 => "Request Timeout",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "OK",
@@ -476,6 +502,23 @@ impl LocalActive {
     }
 }
 
+async fn drain_worker_connections(wid: usize, local_active: &LocalActive) {
+    let drain_timeout = shutdown_drain_timeout();
+    let drain_start = Instant::now();
+    while local_active.get() > 0 && drain_start.elapsed() < drain_timeout {
+        monoio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let remaining = local_active.get();
+    if remaining > 0 {
+        tracing::warn!(
+            worker = wid,
+            remaining_connections = remaining,
+            drain_timeout_ms = %drain_timeout.as_millis(),
+            "monoio worker shutdown drain deadline expired; forcefully dropping remaining connections"
+        );
+    }
+}
+
 fn run_monoio_worker(
     wid: usize,
     addr: SocketAddr,
@@ -566,9 +609,7 @@ fn run_monoio_worker(
         }
 
         drop(listener);
-        while local_active.get() > 0 {
-            monoio::time::sleep(Duration::from_millis(5)).await;
-        }
+        drain_worker_connections(wid, &local_active).await;
     });
 }
 
@@ -588,13 +629,6 @@ struct ParsedHead {
     keep_alive: bool,
 }
 
-impl ReadOutcome {
-    /// Wrap a `(status, message)` wire error as an error outcome.
-    fn from_wire((code, msg): (u16, &'static str)) -> Self {
-        Self::Error(code, msg)
-    }
-}
-
 /// Read until the `\r\n\r\n` header terminator, reusing `io_chunk` across every read.
 async fn read_header_end(
     stream: &mut TcpStream,
@@ -603,6 +637,7 @@ async fn read_header_end(
     shutdown: &AtomicBool,
     shutdown_rx: &flume::Receiver<()>,
 ) -> std::result::Result<usize, ReadOutcome> {
+    let mut partial_deadline: Option<Instant> = None;
     loop {
         if let Some(pos) = find_header_end(buf) {
             return Ok(pos);
@@ -623,7 +658,26 @@ async fn read_header_end(
                 r = stream.read(chunk) => r,
             }
         } else {
-            stream.read(chunk).await
+            let deadline = *partial_deadline
+                .get_or_insert_with(|| Instant::now() + header_read_timeout());
+            let Some(remaining) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                *io_chunk = chunk;
+                return Err(ReadOutcome::Error(408, "HTTP header read timed out"));
+            };
+            monoio::select! {
+                _ = shutdown_rx.recv_async() => {
+                    *io_chunk = vec![0u8; 4096];
+                    return Err(ReadOutcome::Eof);
+                }
+                () = monoio::time::sleep(remaining) => {
+                    *io_chunk = vec![0u8; 4096];
+                    return Err(ReadOutcome::Error(408, "HTTP header read timed out"));
+                }
+                r = stream.read(chunk) => r,
+            }
         };
         *io_chunk = returned;
         match res {
@@ -693,14 +747,51 @@ fn parse_head(buf: &[u8], header_end: usize) -> std::result::Result<ParsedHead, 
     })
 }
 
+/// Read one chunk of an HTTP request body, aborting cleanly on shutdown or deadline expiry.
+async fn read_body_chunk(
+    stream: &mut TcpStream,
+    len: usize,
+    deadline: Instant,
+    shutdown: &AtomicBool,
+    shutdown_rx: &flume::Receiver<()>,
+) -> std::result::Result<Option<Vec<u8>>, ReadOutcome> {
+    if shutdown.load(Ordering::SeqCst) {
+        return Err(ReadOutcome::Eof);
+    }
+    let Some(remaining) = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+    else {
+        return Err(ReadOutcome::Error(408, "HTTP request body read timed out"));
+    };
+    let chunk = vec![0u8; len];
+    let (res, mut chunk) = monoio::select! {
+        _ = shutdown_rx.recv_async() => return Err(ReadOutcome::Eof),
+        () = monoio::time::sleep(remaining) => {
+            return Err(ReadOutcome::Error(408, "HTTP request body read timed out"));
+        }
+        r = stream.read(chunk) => r,
+    };
+    match res {
+        Ok(0) => Ok(None),
+        Ok(n) => {
+            chunk.truncate(n);
+            Ok(Some(chunk))
+        }
+        Err(_) => Err(ReadOutcome::Eof),
+    }
+}
+
 /// Read the request body (`Content-Length` or `Transfer-Encoding: chunked`), capped at 64 MiB.
 async fn read_request_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
     head: &ParsedHead,
+    shutdown: &AtomicBool,
+    shutdown_rx: &flume::Receiver<()>,
 ) -> std::result::Result<Vec<u8>, ReadOutcome> {
     if head.is_chunked {
-        return read_chunked_body(stream, buf).await.map_err(ReadOutcome::from_wire);
+        return read_chunked_body(stream, buf, shutdown, shutdown_rx).await;
     }
     let Some(cl) = head.content_length else {
         return Ok(Vec::new());
@@ -708,15 +799,14 @@ async fn read_request_body(
     if cl > MAX_REQUEST_BODY_BYTES {
         return Err(ReadOutcome::Error(413, "Request body exceeds 64 MiB limit"));
     }
+    let deadline = Instant::now() + body_read_timeout();
     while buf.len() < cl {
         let need = (cl - buf.len()).min(65_536);
-        let chunk = vec![0u8; need];
-        let (res, chunk) = stream.read(chunk).await;
-        match res {
-            Ok(0) => return Err(ReadOutcome::Error(400, "Unexpected EOF reading request body")),
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return Err(ReadOutcome::Eof),
-        }
+        let Some(data) = read_body_chunk(stream, need, deadline, shutdown, shutdown_rx).await?
+        else {
+            return Err(ReadOutcome::Error(400, "Unexpected EOF reading request body"));
+        };
+        buf.extend_from_slice(&data);
     }
     let body = buf[..cl].to_vec();
     buf.drain(..cl);
@@ -741,7 +831,7 @@ async fn read_http_request(
     };
     // Consume the header bytes from the persistent connection buffer.
     buf.drain(..header_end);
-    let body = match read_request_body(stream, buf, &head).await {
+    let body = match read_request_body(stream, buf, &head, shutdown, shutdown_rx).await {
         Ok(body) => body,
         Err(out) => return out,
     };
@@ -757,7 +847,10 @@ async fn read_http_request(
 async fn read_chunked_body(
     stream: &mut TcpStream,
     buf: &mut Vec<u8>,
-) -> std::result::Result<Vec<u8>, (u16, &'static str)> {
+    shutdown: &AtomicBool,
+    shutdown_rx: &flume::Receiver<()>,
+) -> std::result::Result<Vec<u8>, ReadOutcome> {
+    let deadline = Instant::now() + body_read_timeout();
     let mut out = Vec::new();
     loop {
         // Read chunk-size line ending in \r\n
@@ -765,21 +858,24 @@ async fn read_chunked_body(
             if let Some(pos) = find_crlf(buf) {
                 break pos;
             }
-            let chunk = vec![0u8; 4096];
-            let (res, chunk) = stream.read(chunk).await;
-            match res {
-                Ok(0) | Err(_) => return Err((400, "Unexpected EOF in chunked body")),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            if buf.len() >= MAX_HEADER_BYTES {
+                return Err(ReadOutcome::Error(400, "Chunk size line exceeds 64 KiB"));
             }
+            let Some(data) =
+                read_body_chunk(stream, 4096, deadline, shutdown, shutdown_rx).await?
+            else {
+                return Err(ReadOutcome::Error(400, "Unexpected EOF in chunked body"));
+            };
+            buf.extend_from_slice(&data);
         };
         let size_str = std::str::from_utf8(&buf[..line_end])
-            .map_err(|_| (400, "Invalid UTF-8 chunk size"))?
+            .map_err(|_| ReadOutcome::Error(400, "Invalid UTF-8 chunk size"))?
             .split(';')
             .next()
             .unwrap_or("")
             .trim();
         let chunk_len = usize::from_str_radix(size_str, 16)
-            .map_err(|_| (400, "Invalid hex chunk size"))?;
+            .map_err(|_| ReadOutcome::Error(400, "Invalid hex chunk size"))?;
         buf.drain(..line_end + 2);
         if chunk_len == 0 {
             // Drain trailing CRLF (or trailers ending in empty line)
@@ -789,29 +885,37 @@ async fn read_chunked_body(
                     break;
                 }
                 if let Some(pos) = find_header_end(buf) {
+                    if pos > MAX_HEADER_BYTES {
+                        return Err(ReadOutcome::Error(431, "chunk trailers exceed limit"));
+                    }
                     buf.drain(..pos);
                     break;
                 }
-                let chunk = vec![0u8; 512];
-                let (res, chunk) = stream.read(chunk).await;
-                match res {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                if buf.len() >= MAX_HEADER_BYTES {
+                    return Err(ReadOutcome::Error(431, "chunk trailers exceed limit"));
+                }
+                match read_body_chunk(stream, 512, deadline, shutdown, shutdown_rx).await {
+                    Ok(Some(data)) => buf.extend_from_slice(&data),
+                    Ok(None) => break,
+                    Err(err) => return Err(err),
                 }
             }
             return Ok(out);
         }
         if out.len().saturating_add(chunk_len) > MAX_REQUEST_BODY_BYTES {
-            return Err((413, "Chunked request body exceeds 64 MiB limit"));
+            return Err(ReadOutcome::Error(
+                413,
+                "Chunked request body exceeds 64 MiB limit",
+            ));
         }
         while buf.len() < chunk_len + 2 {
             let need = (chunk_len + 2 - buf.len()).min(65_536);
-            let chunk = vec![0u8; need];
-            let (res, chunk) = stream.read(chunk).await;
-            match res {
-                Ok(0) | Err(_) => return Err((400, "Unexpected EOF in chunk data")),
-                Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            }
+            let Some(data) =
+                read_body_chunk(stream, need, deadline, shutdown, shutdown_rx).await?
+            else {
+                return Err(ReadOutcome::Error(400, "Unexpected EOF in chunk data"));
+            };
+            buf.extend_from_slice(&data);
         }
         out.extend_from_slice(&buf[..chunk_len]);
         buf.drain(..chunk_len + 2);
@@ -1040,6 +1144,27 @@ impl KeepAlive {
     }
 }
 
+async fn collect_or_record_disconnect<F>(
+    stream: &TcpStream,
+    state: &AppState,
+    metric_handler: &str,
+    label: &'static str,
+    collect_fut: F,
+) -> Option<HttpResponse>
+where
+    F: std::future::Future<Output = HttpResponse>,
+{
+    let resp = collect_or_abort_on_disconnect(stream, collect_fut).await;
+    if resp.is_none() {
+        state.engine.metrics().record_http(metric_handler, 499);
+        tracing::debug!(
+            path = %metric_handler,
+            "client disconnected during {label}; aborted engine job"
+        );
+    }
+    resp
+}
+
 async fn handle_connection(
     mut stream: TcpStream,
     state: Arc<AppState>,
@@ -1077,54 +1202,36 @@ async fn handle_connection(
         };
 
         let resp = match crate::dispatch_request(Arc::clone(&state), req).await {
-            DispatchResult::Response(resp) => resp,
+            DispatchResult::Response(resp) => Some(resp),
             DispatchResult::CollectResponses(job) => {
-                let Some(resp) = collect_or_abort_on_disconnect(
+                collect_or_record_disconnect(
                     &stream,
+                    &state,
+                    &metric_handler,
+                    "non-streaming response",
                     crate::collect_non_streaming_response(job),
                 )
                 .await
-                else {
-                    state.engine.metrics().record_http(&metric_handler, 499);
-                    tracing::debug!(
-                        path = %metric_handler,
-                        "client disconnected during non-streaming response; aborted engine job"
-                    );
-                    return;
-                };
-                resp
             }
             DispatchResult::CollectChat(job) => {
-                let Some(resp) = collect_or_abort_on_disconnect(
+                collect_or_record_disconnect(
                     &stream,
+                    &state,
+                    &metric_handler,
+                    "non-streaming chat completion",
                     crate::chat::collect_non_streaming_chat_completion(job),
                 )
                 .await
-                else {
-                    state.engine.metrics().record_http(&metric_handler, 499);
-                    tracing::debug!(
-                        path = %metric_handler,
-                        "client disconnected during non-streaming chat completion; aborted engine job"
-                    );
-                    return;
-                };
-                resp
             }
             DispatchResult::CollectDecision(job) => {
-                let Some(resp) = collect_or_abort_on_disconnect(
+                collect_or_record_disconnect(
                     &stream,
+                    &state,
+                    &metric_handler,
+                    "decision request",
                     crate::decision::execute_decision_job(job),
                 )
                 .await
-                else {
-                    state.engine.metrics().record_http(&metric_handler, 499);
-                    tracing::debug!(
-                        path = %metric_handler,
-                        "client disconnected during decision request; aborted engine job"
-                    );
-                    return;
-                };
-                resp
             }
             DispatchResult::StreamResponses(job) => {
                 state.engine.metrics().record_http(&metric_handler, 200);
@@ -1140,6 +1247,9 @@ async fn handle_connection(
                 }
                 return;
             }
+        };
+        let Some(resp) = resp else {
+            return;
         };
         state.engine.metrics().record_http(&metric_handler, resp.status);
         if !write_http_response(&mut stream, &mut wire_buf, &resp, keep_alive).await
@@ -1305,5 +1415,86 @@ mod tests {
         assert!(aborted, "must detect FIN even after pipelined bytes");
         assert!(rx_dropped, "engine flume::Receiver must be dropped");
         server.join().expect("server thread join");
+    }
+
+    fn spawn_shutdown_test_server() -> MonoioServerHandle {
+        let engine = ds_engine::EngineHandle::spawn(
+            ds_engine::EngineMode::Mock,
+            &std::path::PathBuf::new(),
+            4,
+            None,
+        )
+        .expect("spawn mock engine");
+        let state = Arc::new(AppState {
+            engine,
+            tokenizer: crate::test_tiny_tokenizer(),
+            arenas: ds_arena::ArenaPool::new(256 * 1024, 2, 4),
+            served_models: vec!["current".into()],
+        });
+        let addr: SocketAddr = "127.0.0.1:0".parse().expect("parse loopback addr");
+        spawn_monoio_server(addr, &state, 1).expect("spawn monoio test server")
+    }
+
+    fn assert_shutdown_completes_promptly(srv: MonoioServerHandle, context: &str) {
+        let (done_tx, done_rx) = std_mpsc::channel();
+        let joiner = thread::spawn(move || {
+            srv.shutdown_and_join();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "shutdown_and_join hung while client held {context}"
+        );
+        joiner.join().expect("join shutdown thread");
+    }
+
+    #[test]
+    fn shutdown_does_not_hang_on_partial_headers() {
+        let srv = spawn_shutdown_test_server();
+        let mut client = std::net::TcpStream::connect(srv.local_addr()).expect("connect client");
+        client
+            .write_all(b"POST /v1/responses HTTP/1.1\r\n")
+            .expect("write partial headers");
+        client.flush().expect("flush partial headers");
+
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while srv.in_flight_connections() == 0 && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            srv.in_flight_connections() > 0,
+            "server must have accepted the partial-header client before shutdown"
+        );
+        // Let the worker read the partial bytes into `buf` so `!buf.is_empty()`.
+        thread::sleep(Duration::from_millis(30));
+
+        assert_shutdown_completes_promptly(srv, "partial HTTP headers");
+        drop(client);
+    }
+
+    #[test]
+    fn shutdown_does_not_hang_on_incomplete_body() {
+        let srv = spawn_shutdown_test_server();
+        let mut client = std::net::TcpStream::connect(srv.local_addr()).expect("connect client");
+        client
+            .write_all(
+                b"POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{",
+            )
+            .expect("write incomplete body");
+        client.flush().expect("flush incomplete body");
+
+        let wait_until = Instant::now() + Duration::from_secs(2);
+        while srv.in_flight_connections() == 0 && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            srv.in_flight_connections() > 0,
+            "server must have accepted the incomplete-body client before shutdown"
+        );
+        // Let the worker parse headers and enter `read_request_body`.
+        thread::sleep(Duration::from_millis(30));
+
+        assert_shutdown_completes_promptly(srv, "an incomplete Content-Length body");
+        drop(client);
     }
 }

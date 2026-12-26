@@ -1244,12 +1244,15 @@ impl Gb300ModelRunner {
         );
         ensure!(self.dspark.is_some(), "dspark not loaded");
         if let Some(ref followers) = self.tp_followers {
+            followers.ensure_ready()?;
             followers.send_all(|| tp4::TpCmd::DsparkDraft5 {
                 seq_slot,
                 start_pos,
                 first_tok,
             })?;
         }
+        let mut p2p_guard =
+            tp4::P2pCollectiveGuard::for_followers("DsparkDraft5", self.tp_followers.as_ref());
         let local_res = (|| -> Result<()> {
             {
                 let dsp = self.dspark_mut();
@@ -1281,12 +1284,19 @@ impl Gb300ModelRunner {
             }
             Ok(())
         })();
+        match &local_res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()
         } else {
             Ok(())
         };
         local_res.and(follow_res)?;
+        if self.tp.rank != 0 {
+            return Ok([0u32; 5]);
+        }
         let draft = {
             let out = self.dspark().d_out_ids.as_slice();
             [out[1], out[2], out[3], out[4], out[5]]
@@ -1320,8 +1330,13 @@ impl Gb300ModelRunner {
             );
         }
         if let Some(ref followers) = self.tp_followers {
+            followers.ensure_ready()?;
             followers.send_dspark_draft_batch_greedy(items, ks)?;
         }
+        let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+            "DsparkDraftBatchGreedy",
+            self.tp_followers.as_ref(),
+        );
         let local_res = (|| -> Result<()> {
             let block = ds41::DSPARK_BLOCK_SIZE;
             {
@@ -1361,12 +1376,19 @@ impl Gb300ModelRunner {
             }
             Ok(())
         })();
+        match &local_res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()
         } else {
             Ok(())
         };
         local_res.and(follow_res)?;
+        if self.tp.rank != 0 {
+            return Ok(Vec::new());
+        }
         let mut drafts = vec![[0u32; 5]; nb];
         {
             let out = self.dspark().d_out_ids.as_slice();
@@ -1418,8 +1440,13 @@ impl Gb300ModelRunner {
             );
         }
         if let Some(ref followers) = self.tp_followers {
+            followers.ensure_ready()?;
             followers.send_dspark_draft_batch_prob(items, ks, stash_base_stream)?;
         }
+        let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+            "DsparkDraftBatchProb",
+            self.tp_followers.as_ref(),
+        );
         let local_res = (|| -> Result<()> {
             let block = ds41::DSPARK_BLOCK_SIZE;
             {
@@ -1513,6 +1540,10 @@ impl Gb300ModelRunner {
             self.stream.sync()?;
             Ok(())
         })();
+        match &local_res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()
         } else {
@@ -1589,6 +1620,7 @@ impl Gb300ModelRunner {
         ensure!(self.dspark.is_some(), "dspark not loaded");
         let rng_snapshot = *rng_state;
         if let Some(ref followers) = self.tp_followers {
+            followers.ensure_ready()?;
             followers.send_all(|| tp4::TpCmd::DsparkDraftKProb {
                 seq_slot,
                 start_pos,
@@ -1600,6 +1632,10 @@ impl Gb300ModelRunner {
                 stash_batch_idx,
             })?;
         }
+        let mut p2p_guard = tp4::P2pCollectiveGuard::for_followers(
+            "DsparkDraftKProb",
+            self.tp_followers.as_ref(),
+        );
         let local_res = (|| -> Result<()> {
             {
                 let rank0_sampling = self.tp.rank == 0 || self.tp.world_size <= 1;
@@ -1738,6 +1774,10 @@ impl Gb300ModelRunner {
             }
             Ok(())
         })();
+        match &local_res {
+            Ok(()) => p2p_guard.disarm(),
+            Err(err) => p2p_guard.fault(err),
+        }
         let follow_res = if let Some(ref followers) = self.tp_followers {
             followers.wait_all()
         } else {

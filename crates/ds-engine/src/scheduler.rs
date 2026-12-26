@@ -923,6 +923,8 @@ impl EngineHandle {
                                             active[i].pos = 0;
                                             active[i].engram_hist = [pad_cid; 3];
                                             active[i].cached_tokens = 0;
+                                            active[i].encoded_images.clear();
+                                            active[i].images_encoded_done = false;
                                         }
                                     }
                                 }
@@ -1167,14 +1169,39 @@ impl EngineHandle {
                                 let k = choose_prefill_chunk(stop_at - cur, max_prefill_chunk);
                                 let is_final = cur + k >= seq_plen;
                                 // Only compute & stage llguidance logit mask on the final prefill chunk (M4).
-                                let prefill_mask: Option<Vec<u32>> = if is_final {
-                                    active[p_idx]
-                                        .constraint
-                                        .as_mut()
-                                        .and_then(|c| c.compute_mask().ok().flatten())
-                                        .map(<[u32]>::to_vec)
+                                let prefill_mask_res: Result<Option<Vec<u32>>> = if is_final
+                                    && let Some(ref mut c) = active[p_idx].constraint
+                                {
+                                    c.compute_mask().map(|opt| opt.map(<[u32]>::to_vec))
                                 } else {
-                                    None
+                                    Ok(None)
+                                };
+                                let prefill_mask: Option<Vec<u32>> = match prefill_mask_res {
+                                    Ok(m) => m,
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "structured output constraint failed: {e:#}"
+                                        );
+                                        let seq = active.remove(p_idx);
+                                        tracing::error!(
+                                            request_id = %seq.req.request_id,
+                                            error = %msg,
+                                            "prefill structured-output compute_mask failed; aborting sequence"
+                                        );
+                                        record_aborted_seq(
+                                            &seq,
+                                            &slot_dspark_steps,
+                                            &slot_dspark_drafts,
+                                            &slot_dspark_accepted,
+                                            &metrics_thread,
+                                        );
+                                        kv.release_blocks(&seq.kv_blocks);
+                                        reserved_decode_blocks = reserved_decode_blocks
+                                            .saturating_sub(seq.reserved_decode_blocks);
+                                        free_slots.insert(seq.seq_slot);
+                                        seq.send_error(msg);
+                                        continue;
+                                    }
                                 };
                                 r.set_batch_logit_masks(&[prefill_mask.as_deref()]);
                                 let seq = &active[p_idx];
@@ -1389,6 +1416,8 @@ impl EngineHandle {
                                                             active[j].pos = 0;
                                                             active[j].engram_hist = [pad_cid; 3];
                                                             active[j].cached_tokens = 0;
+                                                            active[j].encoded_images.clear();
+                                                            active[j].images_encoded_done = false;
                                                         }
                                                     }
                                                 }
@@ -1432,34 +1461,72 @@ impl EngineHandle {
                                                 let pred_tok = pred_tok_opt.expect(
                                                     "final prefill chunk must return predicted token",
                                                 );
-                                                let mut grammar_stop = GrammarStop::Continue;
-                                                if let Some(ref mut c) = active[p_idx].constraint {
-                                                    let _ = c.on_token(pred_tok);
-                                                    if c.phase()
-                                                        == crate::structured::ConstraintPhase::Done
+                                                let grammar_res: Result<GrammarStop> =
+                                                    if let Some(ref mut c) =
+                                                        active[p_idx].constraint
                                                     {
-                                                        grammar_stop = GrammarStop::Complete;
+                                                        if let Err(e) = c.on_token(pred_tok) {
+                                                            Err(e)
+                                                        } else if c.phase()
+                                                            == crate::structured::ConstraintPhase::Done
+                                                        {
+                                                            Ok(GrammarStop::Complete)
+                                                        } else {
+                                                            Ok(GrammarStop::Continue)
+                                                        }
+                                                    } else {
+                                                        Ok(GrammarStop::Continue)
+                                                    };
+                                                match grammar_res {
+                                                    Ok(grammar_stop) => {
+                                                        emit_gb300_tokens_and_retire(
+                                                            &mut active,
+                                                            p_idx,
+                                                            &[pred_tok],
+                                                            grammar_stop,
+                                                            &mut kv,
+                                                            &mut free_slots,
+                                                            &mut reserved_decode_blocks,
+                                                            &slot_dspark_steps,
+                                                            &slot_dspark_drafts,
+                                                            &slot_dspark_accepted,
+                                                            &slot_dspark_us,
+                                                            &stats_tx_thread,
+                                                            &metrics_thread,
+                                                        );
+                                                    }
+                                                    Err(e) => {
+                                                        let msg = format!(
+                                                            "structured output constraint failed: {e:#}"
+                                                        );
+                                                        let seq = active.remove(p_idx);
+                                                        tracing::error!(
+                                                            request_id = %seq.req.request_id,
+                                                            token_id = pred_tok,
+                                                            error = %msg,
+                                                            "prefill structured-output on_token failed; aborting sequence"
+                                                        );
+                                                        record_aborted_seq(
+                                                            &seq,
+                                                            &slot_dspark_steps,
+                                                            &slot_dspark_drafts,
+                                                            &slot_dspark_accepted,
+                                                            &metrics_thread,
+                                                        );
+                                                        kv.release_blocks(&seq.kv_blocks);
+                                                        reserved_decode_blocks =
+                                                            reserved_decode_blocks.saturating_sub(
+                                                                seq.reserved_decode_blocks,
+                                                            );
+                                                        free_slots.insert(seq.seq_slot);
+                                                        seq.send_error(msg);
                                                     }
                                                 }
-                                                emit_gb300_tokens_and_retire(
-                                                    &mut active,
-                                                    p_idx,
-                                                    &[pred_tok],
-                                                    grammar_stop,
-                                                    &mut kv,
-                                                    &mut free_slots,
-                                                    &mut reserved_decode_blocks,
-                                                    &slot_dspark_steps,
-                                                    &slot_dspark_drafts,
-                                                    &slot_dspark_accepted,
-                                                    &slot_dspark_us,
-                                                    &stats_tx_thread,
-                                                    &metrics_thread,
-                                                );
                                             }
                                         }
                                     }
                                     Err(e) => {
+                                        r.set_batch_logit_masks(&[]);
                                         r.clear_readout_capture();
                                         let _ = r.flush_async_prefill();
                                         let msg = format!("{e:#}");
@@ -1660,7 +1727,7 @@ impl EngineHandle {
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
                                                     free_slots.insert(seq.seq_slot);
-                                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                    seq.send_error(msg.clone());
                                                 }
                                             }
                                         }
@@ -1815,8 +1882,7 @@ impl EngineHandle {
                                                     reserved_decode_blocks = reserved_decode_blocks
                                                         .saturating_sub(seq.reserved_decode_blocks);
                                                     free_slots.insert(seq.seq_slot);
-                                                    let _ =
-                                                        seq.tx.send(StreamEvent::Error(msg.clone()));
+                                                    seq.send_error(msg.clone());
                                                 }
                                             }
                                         }
@@ -1846,6 +1912,55 @@ impl EngineHandle {
                                 } else {
                                     Some("max_emit_or_ctx_guard")
                                 };
+                                // Compute per-row llguidance allowed-token bitmasks before building
+                                // the step-arena batch so any constraint failure aborts cleanly
+                                // without dropping healthy peer sequences.
+                                let mut owned_masks: Vec<Option<Vec<u32>>> =
+                                    Vec::with_capacity(decode_indices.len());
+                                let mut failed_masks: Vec<(usize, String)> = Vec::new();
+                                for &d_idx in &decode_indices {
+                                    if let Some(ref mut c) = active[d_idx].constraint {
+                                        match c.compute_mask() {
+                                            Ok(mask_opt) => {
+                                                owned_masks.push(mask_opt.map(<[u32]>::to_vec));
+                                            }
+                                            Err(e) => {
+                                                failed_masks.push((
+                                                    d_idx,
+                                                    format!(
+                                                        "structured output constraint failed: {e:#}"
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        owned_masks.push(None);
+                                    }
+                                }
+                                if !failed_masks.is_empty() {
+                                    // Remove in descending index order so earlier indices stay valid.
+                                    for (bad_idx, msg) in failed_masks.into_iter().rev() {
+                                        let seq = active.remove(bad_idx);
+                                        tracing::error!(
+                                            request_id = %seq.req.request_id,
+                                            error = %msg,
+                                            "decode structured-output compute_mask failed; aborting sequence"
+                                        );
+                                        record_aborted_seq(
+                                            &seq,
+                                            &slot_dspark_steps,
+                                            &slot_dspark_drafts,
+                                            &slot_dspark_accepted,
+                                            &metrics_thread,
+                                        );
+                                        kv.release_blocks(&seq.kv_blocks);
+                                        reserved_decode_blocks = reserved_decode_blocks
+                                            .saturating_sub(seq.reserved_decode_blocks);
+                                        free_slots.insert(seq.seq_slot);
+                                        seq.send_error(msg);
+                                    }
+                                    continue;
+                                }
                                 let mut batch_tids = step_arena.new_vec_with_capacity::<u32>(nb);
                                 let mut batch_pos = step_arena.new_vec_with_capacity::<i32>(nb);
                                 let mut batch_slots = step_arena.new_vec_with_capacity::<i32>(nb);
@@ -1868,22 +1983,8 @@ impl EngineHandle {
                                         slot_dspark_synced[seq.seq_slot] = false;
                                     }
                                 }
-                                // Stage per-row llguidance allowed-token bitmasks when any sequence is constrained.
-                                let mut owned_masks: Vec<Option<Vec<u32>>> =
-                                    Vec::with_capacity(decode_indices.len());
-                                for &d_idx in &decode_indices {
-                                    let m = if let Some(ref mut c) = active[d_idx].constraint {
-                                        c.compute_mask()
-                                            .ok()
-                                            .flatten()
-                                            .map(<[u32]>::to_vec)
-                                    } else {
-                                        None
-                                    };
-                                    owned_masks.push(m);
-                                }
                                 let mask_refs: Vec<Option<&[u32]>> =
-                                    owned_masks.iter().map(|o| o.as_deref()).collect();
+                                    owned_masks.iter().map(Option::as_deref).collect();
                                 r.set_batch_logit_masks(&mask_refs);
                                 let res = r.forward_real_step_per_seq_rng(
                                     &batch_tids,
@@ -1948,33 +2049,69 @@ impl EngineHandle {
                                         // Emit & retire in reverse active index order so swap_remove is safe!
                                         for (bi, &idx) in decode_indices.iter().enumerate().rev() {
                                             let tok = toks[bi];
-                                            let mut grammar_stop = GrammarStop::Continue;
-                                            if let Some(ref mut c) = active[idx].constraint {
-                                                let _ = c.on_token(tok);
-                                                if c.phase()
-                                                    == crate::structured::ConstraintPhase::Done
-                                                {
-                                                    grammar_stop = GrammarStop::Complete;
+                                            let grammar_res: Result<GrammarStop> =
+                                                if let Some(ref mut c) = active[idx].constraint {
+                                                    if let Err(e) = c.on_token(tok) {
+                                                        Err(e)
+                                                    } else if c.phase()
+                                                        == crate::structured::ConstraintPhase::Done
+                                                    {
+                                                        Ok(GrammarStop::Complete)
+                                                    } else {
+                                                        Ok(GrammarStop::Continue)
+                                                    }
+                                                } else {
+                                                    Ok(GrammarStop::Continue)
+                                                };
+                                            match grammar_res {
+                                                Ok(grammar_stop) => {
+                                                    emit_gb300_tokens_and_retire(
+                                                        &mut active,
+                                                        idx,
+                                                        &[tok],
+                                                        grammar_stop,
+                                                        &mut kv,
+                                                        &mut free_slots,
+                                                        &mut reserved_decode_blocks,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
+                                                        &slot_dspark_accepted,
+                                                        &slot_dspark_us,
+                                                        &stats_tx_thread,
+                                                        &metrics_thread,
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    let msg = format!(
+                                                        "structured output constraint failed: {e:#}"
+                                                    );
+                                                    let seq = active.swap_remove(idx);
+                                                    tracing::error!(
+                                                        request_id = %seq.req.request_id,
+                                                        token_id = tok,
+                                                        error = %msg,
+                                                        "decode structured-output on_token failed; aborting sequence"
+                                                    );
+                                                    record_aborted_seq(
+                                                        &seq,
+                                                        &slot_dspark_steps,
+                                                        &slot_dspark_drafts,
+                                                        &slot_dspark_accepted,
+                                                        &metrics_thread,
+                                                    );
+                                                    kv.release_blocks(&seq.kv_blocks);
+                                                    reserved_decode_blocks =
+                                                        reserved_decode_blocks.saturating_sub(
+                                                            seq.reserved_decode_blocks,
+                                                        );
+                                                    free_slots.insert(seq.seq_slot);
+                                                    seq.send_error(msg);
                                                 }
                                             }
-                                            emit_gb300_tokens_and_retire(
-                                                &mut active,
-                                                idx,
-                                                &[tok],
-                                                grammar_stop,
-                                                &mut kv,
-                                                &mut free_slots,
-                                                &mut reserved_decode_blocks,
-                                                &slot_dspark_steps,
-                                                &slot_dspark_drafts,
-                                                &slot_dspark_accepted,
-                                                &slot_dspark_us,
-                                                &stats_tx_thread,
-                                                &metrics_thread,
-                                            );
                                         }
                                     }
                                     Err(e) => {
+                                        r.set_batch_logit_masks(&[]);
                                         let _ = r.flush_async_prefill();
                                         let msg = format!("{e:#}");
                                         error!(error = %msg, "GPU batched decode step failed");
@@ -1990,7 +2127,7 @@ impl EngineHandle {
                                             reserved_decode_blocks = reserved_decode_blocks
                                                 .saturating_sub(seq.reserved_decode_blocks);
                                             free_slots.insert(seq.seq_slot);
-                                            let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                            seq.send_error(msg.clone());
                                         }
                                         drop(batch_tids);
                                         drop(batch_pos);
@@ -2055,14 +2192,22 @@ impl EngineHandle {
                         match res {
                             Ok(toks) => Some(toks),
                             Err(e) => {
+                                let _ = r.flush_async_prefill();
                                 let msg = format!("{e:#}");
                                 error!(error = %msg, "GPU forward step failed");
                                 for seq in active.drain(..) {
+                                    record_aborted_seq(
+                                        &seq,
+                                        &slot_dspark_steps,
+                                        &slot_dspark_drafts,
+                                        &slot_dspark_accepted,
+                                        &metrics_thread,
+                                    );
                                     kv.release_blocks(&seq.kv_blocks);
                                     reserved_decode_blocks =
                                         reserved_decode_blocks.saturating_sub(seq.reserved_decode_blocks);
                                     free_slots.insert(seq.seq_slot);
-                                    let _ = seq.tx.send(StreamEvent::Error(msg.clone()));
+                                    seq.send_error(msg.clone());
                                 }
                                 drop(batch_tids);
                                 drop(batch_pos);
@@ -2520,6 +2665,10 @@ fn admit_waiting_sequences(
         };
         if job.is_cancelled() {
             continue;
+        }
+        if free_slots.is_empty() {
+            deferred.push_back(job);
+            break;
         }
 
         let eff_out = if job.readout_spec.is_some() {
@@ -4548,6 +4697,8 @@ mod tests {
         assert_eq!(choose_prefill_chunk(3799, 16), 16);
     }
 
+    /// Static TLA+ spec smoke check validating a hand-authored trace against
+    /// `specs/ExpertHotSwap.tla` via `everystate conform` (not a live runtime trace).
     #[test]
     fn everystate_conform_expert_hot_swap_trace() {
         use std::io::Write as _;
@@ -4603,6 +4754,8 @@ mod tests {
         }
     }
 
+    /// Static TLA+ spec smoke check validating a hand-authored trace against
+    /// `specs/IdleWarmup.tla` via `everystate conform` (not a live runtime trace).
     #[test]
     fn everystate_conform_idle_warmup_trace() {
         use std::io::Write as _;

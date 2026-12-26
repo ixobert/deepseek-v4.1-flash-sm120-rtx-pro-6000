@@ -327,6 +327,8 @@ pub mod ffi {
         pub fn ds_cuda_graph_begin_capture(stream: DsStream) -> i32;
         /// Closes the capture on `stream` and returns the instantiated graph exec handle.
         pub fn ds_cuda_graph_end_capture(stream: DsStream, out_exec: *mut DsGraphExec) -> i32;
+        /// Closes an active capture on `stream` and destroys the captured graph without instantiating it.
+        pub fn ds_cuda_graph_abort_capture(stream: DsStream) -> i32;
         /// Replays a captured graph on `stream` in one host call.
         pub fn ds_cuda_graph_launch(exec: DsGraphExec, stream: DsStream) -> i32;
         /// Releases a captured graph exec; the caller must own no reference to it afterwards.
@@ -2354,9 +2356,10 @@ impl std::fmt::Debug for CudaGraphExec {
 }
 
 impl CudaGraphExec {
-    /// Records every launch `record` queued on `stream` and returns the repleyable exec.
+    /// Records every launch `record` queued on `stream` and returns the replayable exec.
     ///
-    /// Capture ends even when `record` faled, so the stream is never left in capture mode.
+    /// Capture is cleanly aborted even when `record` returns an error or unwinds from a panic, so
+    /// the stream is never left in capture mode and no graph executable is leaked.
     ///
     /// # Errors
     ///
@@ -2366,18 +2369,48 @@ impl CudaGraphExec {
     where
         F: FnOnce(&CudaStream) -> Result<()>,
     {
+        struct CaptureGuard<'a> {
+            stream: &'a CudaStream,
+            armed: bool,
+        }
+        impl Drop for CaptureGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    // SAFETY: `self.stream` is borrowed live and still in capture mode because the
+                    // guard is armed only after `ds_cuda_graph_begin_capture` succeeds and disarmed
+                    // before `ds_cuda_graph_end_capture` runs.
+                    let _ = unsafe { ffi::ds_cuda_graph_abort_capture(self.stream.raw()) };
+                }
+            }
+        }
+
         check_cuda(
             // SAFETY: the stream handle is live for the borrow's lifetime and read-only here.
             unsafe { ffi::ds_cuda_graph_begin_capture(stream.raw()) },
             "cudaStreamBeginCapture",
         )?;
+        let mut guard = CaptureGuard {
+            stream,
+            armed: true,
+        };
         let res = record(stream);
+        if let Err(err) = res {
+            drop(guard);
+            return Err(err);
+        }
+        guard.armed = false;
         let mut raw: ffi::DsGraphExec = std::ptr::null_mut();
-        // SAFETY: `raw` is a stack local the driver only writes, and ending the capture is required
-        // even when `record` faled so the stream leaves capture mode.
+        // SAFETY: `raw` is a stack local the driver only writes, and capture is still active on
+        // `stream` because `guard` was just disarmed after `record` succeeded.
         let end_code = unsafe { ffi::ds_cuda_graph_end_capture(stream.raw(), &raw mut raw) };
-        res?;
-        check_cuda(end_code, "cudaStreamEndCapture")?;
+        if let Err(err) = check_cuda(end_code, "cudaStreamEndCapture") {
+            if !raw.is_null() {
+                // SAFETY: `raw` was populated by `ds_cuda_graph_end_capture` and is not handed out,
+                // so destroying it here releases the handle without leaking it.
+                let _ = unsafe { ffi::ds_cuda_graph_destroy(raw) };
+            }
+            return Err(err);
+        }
         Ok(Self { raw })
     }
 
@@ -13324,5 +13357,120 @@ mod tests {
             let seed = u64::try_from(idx + 1).expect("case index fits u64") * 7_919;
             verify_mla_dual_nvfp4_case(&stream, m, n_heads, topk, seed);
         }
+    }
+
+    fn queue_zero_u16(buf: &mut DeviceBuf<u16>, stream: &CudaStream) -> Result<()> {
+        let len = buf.len();
+        check_cuda(
+            // SAFETY: `buf` holds `len` BF16 elements (a multiple of 8) live for `stream`.
+            unsafe { ffi::ds_zero_u16_strided(buf.as_mut_ptr(), len, len, 1, stream.raw()) },
+            "ds_zero_u16_strided",
+        )
+    }
+
+    fn trigger_injected_capture_panic() -> ! {
+        panic!("injected capture panic");
+    }
+
+    fn assert_recapture_and_zero<const N: usize>(
+        buf: &mut DeviceBuf<u16>,
+        stream: &CudaStream,
+    ) {
+        let graph = CudaGraphExec::capture(stream, |st| queue_zero_u16(buf, st))
+            .expect("subsequent capture after abort must succeed");
+        graph
+            .launch(stream)
+            .expect("launch graph captured after abort");
+        let mut host = [0u16; N];
+        buf.copy_to_host(&mut host, stream)
+            .expect("read back after recovery launch");
+        assert_eq!(
+            host, [0u16; N],
+            "graph captured after abort must zero device buffer on launch"
+        );
+    }
+
+    #[test]
+    fn test_cuda_graph_capture_error_and_panic_recovery() {
+        const LEN: usize = 64;
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // (a) Returning `Err` from `capture` after queuing a kernel must abort capture cleanly
+        // without executing the kernel and allow a subsequent capture + launch on the same stream.
+        let init_a = [0x1234u16; LEN];
+        let mut buf = DeviceBuf::from_slice(&init_a, &stream).expect("upload init_a");
+        stream.sync().expect("sync init_a");
+
+        let err_res = CudaGraphExec::capture(&stream, |st| {
+            queue_zero_u16(&mut buf, st)?;
+            bail!("injected capture error");
+        });
+        assert!(
+            err_res.is_err(),
+            "capture must propagate Err returned by record()"
+        );
+
+        let mut host = [0u16; LEN];
+        buf.copy_to_host(&mut host, &stream)
+            .expect("stream must exit capture mode cleanly after Err");
+        assert_eq!(
+            host, init_a,
+            "aborted capture after Err must not execute the queued kernel"
+        );
+        assert_recapture_and_zero::<LEN>(&mut buf, &stream);
+
+        // (b) Panicking inside `capture` after queuing a kernel must unwind through `CaptureGuard`
+        // so `stream` exits capture mode and supports a subsequent capture + launch.
+        let init_b = [0x5678u16; LEN];
+        buf.copy_from_host(&init_b, &stream).expect("upload init_b");
+        stream.sync().expect("sync init_b");
+
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            CudaGraphExec::capture(&stream, |st| {
+                queue_zero_u16(&mut buf, st)?;
+                trigger_injected_capture_panic()
+            })
+        }));
+        assert!(
+            panic_res.is_err(),
+            "catch_unwind must observe the panic injected inside record()"
+        );
+
+        buf.copy_to_host(&mut host, &stream)
+            .expect("stream must exit capture mode cleanly after panic unwind");
+        assert_eq!(
+            host, init_b,
+            "aborted capture after panic must not execute the queued kernel"
+        );
+        assert_recapture_and_zero::<LEN>(&mut buf, &stream);
+
+        // (c) A capture-invalidating CUDA call (`stream.sync()`) inside `capture` must return
+        // `Err` and drain any sticky `cudaErrorStreamCaptureInvalidated` so an immediate normal
+        // kernel launch + `stream.sync()` succeeds.
+        let init_c = [0x9abcu16; LEN];
+        buf.copy_from_host(&init_c, &stream).expect("upload init_c");
+        stream.sync().expect("sync init_c");
+
+        let inv_res = CudaGraphExec::capture(&stream, |st| {
+            queue_zero_u16(&mut buf, st)?;
+            st.sync()
+        });
+        assert!(
+            inv_res.is_err(),
+            "capture must return Err when record() invalidates stream capture via stream.sync()"
+        );
+
+        queue_zero_u16(&mut buf, &stream)
+            .expect("normal kernel launch after invalidated capture must not see sticky error");
+        stream
+            .sync()
+            .expect("stream.sync() after invalidated capture must succeed");
+        buf.copy_to_host(&mut host, &stream)
+            .expect("read back after invalidated-capture recovery launch");
+        assert_eq!(
+            host, [0u16; LEN],
+            "normal kernel launch after invalidated capture must zero device buffer"
+        );
     }
 }

@@ -10,7 +10,7 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Result, anyhow};
 use ds_config::ds41;
 use ds_frontend::StructuredOutputSpec;
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
@@ -158,10 +158,15 @@ impl StructuredConstraint {
         if self.phase != ConstraintPhase::Active {
             return Ok(None);
         }
-        let vob = self
-            .matcher
-            .compute_mask()
-            .context("llguidance compute_mask failed")?;
+        let vob = match self.matcher.compute_mask() {
+            Ok(vob) => vob,
+            Err(e) => {
+                if self.matcher.is_stopped() {
+                    self.phase = ConstraintPhase::Done;
+                }
+                return Err(e.context("llguidance compute_mask failed"));
+            }
+        };
         let src = vob.as_slice();
         let copy_len = src.len().min(self.mask_buf.len());
         self.mask_buf[..copy_len].copy_from_slice(&src[..copy_len]);
@@ -188,9 +193,12 @@ impl StructuredConstraint {
                 }
             }
             ConstraintPhase::Active => {
-                self.matcher
-                    .consume_token(tok)
-                    .with_context(|| format!("llguidance consume_token({tok}) failed"))?;
+                if let Err(e) = self.matcher.consume_token(tok) {
+                    if self.matcher.is_stopped() {
+                        self.phase = ConstraintPhase::Done;
+                    }
+                    return Err(e.context(format!("llguidance consume_token({tok}) failed")));
+                }
                 if self.matcher.is_stopped() {
                     self.phase = ConstraintPhase::Done;
                 }
@@ -289,6 +297,74 @@ mod tests {
             "StructuredOutput conform failed:\nstdout: {}\nstderr: {}",
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn matcher_errors_transition_active_constraint_to_done() {
+        // 1. Live llguidance parser rejecting an invalid JSON token transitions Active -> Done.
+        let tok_env = toktrie::ApproximateTokEnv::single_byte_env();
+        let factory = StructuredFactory {
+            factory: Arc::new(
+                ParserFactory::new_simple(&tok_env).expect("init single-byte ParserFactory"),
+            ),
+            think_close_token_id: None,
+        };
+        let mut c = factory
+            .build_constraint(&StructuredOutputSpec::JsonObject, ThinkingMode::Disabled)
+            .expect("compile JSON object schema");
+        assert_eq!(
+            c.phase(),
+            ConstraintPhase::Active,
+            "constraint without thinking must start in Active phase"
+        );
+        let mask = c
+            .compute_mask()
+            .expect("initial compute_mask must succeed")
+            .expect("active constraint must produce a bitmask");
+        assert!(
+            !mask.is_empty(),
+            "active JSON object constraint must return non-empty mask"
+        );
+        let invalid_tok = u32::from(b'X');
+        assert!(
+            c.on_token(invalid_tok).is_err(),
+            "non-JSON token 'X' at start of JSON object must fail on_token"
+        );
+        assert_eq!(
+            c.phase(),
+            ConstraintPhase::Done,
+            "permanently errored matcher must transition to Done instead of staying Active"
+        );
+        assert!(
+            c.compute_mask()
+                .expect("compute_mask in Done phase must return Ok(None)")
+                .is_none(),
+            "Done constraint must not produce further masks"
+        );
+
+        // 2. compute_mask failing on a stopped/errored matcher also transitions Active -> Done.
+        let mut broken = StructuredConstraint {
+            phase: ConstraintPhase::Active,
+            think_close_token_id: None,
+            matcher: Matcher::new(Err(anyhow!("synthetic compute_mask failure"))),
+            mask_buf: vec![u32::MAX; LOGIT_MASK_WORDS],
+        };
+        assert!(
+            broken.compute_mask().is_err(),
+            "errored matcher must propagate compute_mask error"
+        );
+        assert_eq!(
+            broken.phase(),
+            ConstraintPhase::Done,
+            "errored compute_mask with stopped matcher must transition phase to Done"
+        );
+        assert!(
+            broken
+                .compute_mask()
+                .expect("compute_mask after Done transition must return Ok(None)")
+                .is_none(),
+            "subsequent compute_mask on Done constraint must return None"
         );
     }
 }

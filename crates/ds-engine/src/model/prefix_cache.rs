@@ -2593,9 +2593,21 @@ impl Gb300ModelRunner {
     ///
     /// Propagates the devic, allocator, or shape error of the operation described above.
     pub fn warmup_next_idle_task(&mut self) -> Result<bool> {
+        if self.idle_warmup_queue.is_empty() {
+            return Ok(false);
+        }
+        // Drain any background hot-swap DMA before disabling hot-swap commits during warmup (`HIGH-4a`).
+        if !self.pending_swaps.is_empty() {
+            self.swap_stream.sync()?;
+            self.commit_completed_hot_swaps()?;
+        }
         let Some(task) = self.idle_warmup_queue.pop_front() else {
             return Ok(false);
         };
+        // Clear any stale one-shot decode/readout flags before running idle warmup tasks (`HIGH-1`).
+        self.logit_mask_rows = 0;
+        self.force_full_logits = false;
+        self.capture_readout_hidden = false;
         let pad = self
             .engram_hasher
             .as_ref()

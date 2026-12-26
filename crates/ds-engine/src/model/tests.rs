@@ -509,6 +509,11 @@
         assert_eq!(b_1m_c2, 512);
     }
 
+    /// Static TLA+ spec conformance smoke check against `specs/Gb300Engine.tla`.
+    ///
+    /// NOTE: This test feeds a hardcoded 2-state JSONL trace to `everystate conform` to verify
+    /// that the TLA+ specification and `everystate` CLI remain healthy; it does NOT record a live
+    /// execution trace from `Gb300ModelRunner`.
     #[test]
     fn everystate_conform_engine_protocol_trace() {
         use std::io::Write as _;
@@ -975,5 +980,146 @@
         assert!(
             shard_engram_wkv_fp8_slices("bad_dim", &w_full, &s_full, 0, ws, hc_mult, 64, k)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn engram_flag_guard_signals_all_ranks_on_drop_and_unwind() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        let make_flags = || Box::new([AtomicU32::new(0), AtomicU32::new(0)]);
+        let r0 = make_flags();
+        let followers_flags = [make_flags(), make_flags(), make_flags()];
+        let r0_ptr = r0.as_ptr().cast::<u32>().cast_mut();
+        let f_ptrs = [
+            followers_flags[0].as_ptr().cast::<u32>().cast_mut().expose_provenance(),
+            followers_flags[1].as_ptr().cast::<u32>().cast_mut().expose_provenance(),
+            followers_flags[2].as_ptr().cast::<u32>().cast_mut().expose_provenance(),
+        ];
+
+        // 1. Normal drop with layer 0 already marked done must signal ONLY layer 1 on all 4 ranks.
+        {
+            let mut guard = EngramFlagGuard::from_raw(r0_ptr, &f_ptrs, 42);
+            guard.mark_done(0);
+        }
+        assert_eq!(r0[0].load(Ordering::Acquire), 0, "rank 0 word 0 must stay untouched");
+        assert_eq!(r0[1].load(Ordering::Acquire), 42, "rank 0 word 1 must be signaled on drop");
+        for (idx, fl) in followers_flags.iter().enumerate() {
+            assert_eq!(fl[0].load(Ordering::Acquire), 0, "follower {} word 0 untouched", idx + 1);
+            assert_eq!(fl[1].load(Ordering::Acquire), 42, "follower {} word 1 signaled on drop", idx + 1);
+        }
+
+        // 2. Explicit `signal_and_disarm` through real `TpFollowers::engram_sinks()` signals both words.
+        let empty_targets = engram_gpu::RankEngramDevTargets {
+            decode_dev: [0, 0],
+            prefill_dev: [[0, 0], [0, 0]],
+            prefill_done_ev: [0, 0],
+        };
+        let sinks: Vec<tp4::FollowerEngramSink> = f_ptrs
+            .iter()
+            .map(|&ready_ptr| tp4::FollowerEngramSink {
+                emb_uva: [0, 0],
+                ready_ptr,
+                gpu_shard: None,
+                dev_targets: empty_targets,
+            })
+            .collect();
+        let tp_followers = tp4::TpFollowers::from_test_workers(3, 50, sinks, |_| {
+            Box::new(|_cmd, _inline| Ok(()))
+        });
+        for fl in std::iter::once(&r0).chain(followers_flags.iter()) {
+            fl[0].store(0, Ordering::Release);
+            fl[1].store(0, Ordering::Release);
+        }
+        EngramFlagGuard::new(r0_ptr, Some(&tp_followers), 77).signal_and_disarm();
+        for (rank, fl) in std::iter::once(&r0).chain(followers_flags.iter()).enumerate() {
+            assert_eq!(fl[0].load(Ordering::Acquire), 77, "rank {rank} word 0 signaled by signal_and_disarm");
+            assert_eq!(fl[1].load(Ordering::Acquire), 77, "rank {rank} word 1 signaled by signal_and_disarm");
+        }
+
+        // 3. Unwind panic must still signal every unsignaled word across all 4 ranks.
+        for fl in std::iter::once(&r0).chain(followers_flags.iter()) {
+            fl[0].store(0, Ordering::Release);
+            fl[1].store(0, Ordering::Release);
+        }
+        let unwind = catch_unwind(AssertUnwindSafe(|| {
+            let mut guard = EngramFlagGuard::new(r0_ptr, Some(&tp_followers), 99);
+            guard.mark_done(0);
+            panic!("simulated engram lookup panic");
+        }));
+        assert!(unwind.is_err(), "simulated engram panic must unwind");
+        for (rank, fl) in std::iter::once(&r0).chain(followers_flags.iter()).enumerate() {
+            assert_eq!(fl[0].load(Ordering::Acquire), 0, "rank {rank} word 0 stays 0 on unwind");
+            assert_eq!(fl[1].load(Ordering::Acquire), 99, "rank {rank} word 1 signaled on unwind");
+        }
+    }
+
+    #[test]
+    fn tp_followers_ensure_ready_rejects_busy_dead_and_shutdown_hub() {
+        use std::sync::{Arc, Barrier};
+
+        let gate = Arc::new(Barrier::new(4));
+        let g_ref = Arc::clone(&gate);
+        let followers = tp4::TpFollowers::from_test_workers(3, 50, Vec::new(), move |rank| {
+            let g = Arc::clone(&g_ref);
+            Box::new(move |cmd, _inline| match cmd {
+                tp4::TpCmd::ZeroKvCaches => {
+                    g.wait();
+                    Ok(())
+                }
+                tp4::TpCmd::SetEngramGpuActive(true) => {
+                    assert_ne!(rank, 2, "simulated follower rank 2 panic");
+                    Ok(())
+                }
+                _ => Ok(()),
+            })
+        });
+
+        // 1. Idle healthy hub passes `ensure_ready()`.
+        assert!(followers.ensure_ready().is_ok(), "idle healthy hub must pass ensure_ready()");
+
+        // 2. In-flight command makes hub busy (`HUB_IN_FLIGHT`) -> `ensure_ready()` must reject.
+        followers
+            .send_all(|| tp4::TpCmd::ZeroKvCaches)
+            .expect("dispatch blocking ZeroKvCaches");
+        let busy_err = followers
+            .ensure_ready()
+            .expect_err("ensure_ready() must reject busy hub while command is in flight");
+        assert!(
+            format!("{busy_err:#}").contains("not idle"),
+            "busy hub error should mention non-idle state, got: {busy_err:#}"
+        );
+        gate.wait();
+        followers.wait_all().expect("blocking ZeroKvCaches finishes cleanly");
+        assert!(followers.ensure_ready().is_ok(), "hub must return to ready after wait_all()");
+
+        // 3. Dead (panicked) follower -> `ensure_ready()` must reject and identify the dead rank.
+        followers
+            .send_all(|| tp4::TpCmd::SetEngramGpuActive(true))
+            .expect("dispatch panic-triggering command");
+        let _ = followers
+            .wait_all()
+            .expect_err("wait_all() must report rank 2 panic");
+        let dead_err = followers
+            .ensure_ready()
+            .expect_err("ensure_ready() must reject hub with a dead follower");
+        assert!(
+            format!("{dead_err:#}").contains("rank 2"),
+            "dead follower error must identify rank 2, got: {dead_err:#}"
+        );
+
+        // 4. Shut-down hub -> `ensure_ready()` must reject.
+        let shutdown_pool = tp4::TpFollowers::from_test_workers(2, 50, Vec::new(), |_| {
+            Box::new(|_cmd, _inline| Ok(()))
+        });
+        assert!(shutdown_pool.ensure_ready().is_ok(), "fresh pool must be ready before shutdown");
+        shutdown_pool.shutdown_for_test();
+        let shut_err = shutdown_pool
+            .ensure_ready()
+            .expect_err("ensure_ready() must reject shut-down hub");
+        assert!(
+            format!("{shut_err:#}").contains("shut down"),
+            "shutdown error must mention shut down, got: {shut_err:#}"
         );
     }

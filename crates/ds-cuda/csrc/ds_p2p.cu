@@ -3000,6 +3000,47 @@ __global__ void __launch_bounds__(160, 4) p2p_engram_gate_sharded_multi_bf16_ker
     }
 }
 
+static void p2p_free_context(P2pContext& ctx) {
+    if (ctx.initialized) {
+        for (int r = 0; r < ctx.world_size && r < P2P_MAX_RANKS; ++r) {
+            if (ctx.device_ids[r] >= 0 && cudaSetDevice(ctx.device_ids[r]) == cudaSuccess) {
+                cudaDeviceSynchronize();
+            }
+        }
+    }
+    for (int r = 0; r < P2P_MAX_RANKS; ++r) {
+        const bool has_alloc = (ctx.recv_buf[r] != nullptr)
+            || (ctx.arrived[r] != nullptr)
+            || (ctx.local_done[r] != nullptr)
+            || (ctx.local_epoch[r] != nullptr);
+        if (has_alloc) {
+            if (ctx.device_ids[r] >= 0) {
+                cudaSetDevice(ctx.device_ids[r]);
+            }
+            if (ctx.recv_buf[r] != nullptr) {
+                cudaFree(ctx.recv_buf[r]);
+                ctx.recv_buf[r] = nullptr;
+            }
+            if (ctx.arrived[r] != nullptr) {
+                cudaFree(ctx.arrived[r]);
+                ctx.arrived[r] = nullptr;
+            }
+            if (ctx.local_done[r] != nullptr) {
+                cudaFree(ctx.local_done[r]);
+                ctx.local_done[r] = nullptr;
+            }
+            if (ctx.local_epoch[r] != nullptr) {
+                cudaFree(ctx.local_epoch[r]);
+                ctx.local_epoch[r] = nullptr;
+            }
+        }
+        ctx.device_ids[r] = -1;
+    }
+    ctx.world_size = 0;
+    ctx.sm_count = P2P_SYNC_CTAS;
+    ctx.initialized = false;
+}
+
 extern "C" {
 
 int ds_p2p_init(const int* device_ids, int world_size) {
@@ -3014,13 +3055,16 @@ int ds_p2p_init(const int* device_ids, int world_size) {
         if (same) return 0;
     }
 
-    int prev_dev = 0;
-    cudaGetDevice(&prev_dev);
+    int prev_dev = -1;
+    const bool has_prev_dev = (cudaGetDevice(&prev_dev) == cudaSuccess);
 
+    // Validate every device and peer-access edge BEFORE tearing down any prior `g_p2p`
+    // context so an invalid re-init preserves the working prior context.
     for (int i = 0; i < world_size; ++i) {
         cudaError_t err = cudaSetDevice(device_ids[i]);
         if (err != cudaSuccess) {
-            cudaSetDevice(prev_dev);
+            (void)cudaGetLastError();
+            if (has_prev_dev) cudaSetDevice(prev_dev);
             return static_cast<int>(err);
         }
         for (int j = 0; j < world_size; ++j) {
@@ -3028,47 +3072,78 @@ int ds_p2p_init(const int* device_ids, int world_size) {
             int can = 0;
             err = cudaDeviceCanAccessPeer(&can, device_ids[i], device_ids[j]);
             if (err != cudaSuccess || !can) {
-                cudaSetDevice(prev_dev);
+                if (err != cudaSuccess) (void)cudaGetLastError();
+                if (has_prev_dev) cudaSetDevice(prev_dev);
                 return -301;
             }
             err = cudaDeviceEnablePeerAccess(device_ids[j], 0);
             if (err != cudaSuccess && err != cudaErrorPeerAccessAlreadyEnabled) {
-                cudaSetDevice(prev_dev);
+                (void)cudaGetLastError();
+                if (has_prev_dev) cudaSetDevice(prev_dev);
                 return static_cast<int>(err);
             }
-            if (err == cudaErrorPeerAccessAlreadyEnabled) cudaGetLastError();
+            if (err == cudaErrorPeerAccessAlreadyEnabled) (void)cudaGetLastError();
         }
     }
 
-    // Allocate symmetric staging slabs & sync flags on each GPU (256 MiB/GPU)
+    if (g_p2p.initialized) {
+        p2p_free_context(g_p2p);
+    }
+
+    // Allocate symmetric staging slabs & sync flags on each GPU (336 MiB/GPU)
     const size_t total_recv_bytes =
         static_cast<size_t>(P2P_BANKS) * P2P_MAX_RANKS * P2P_SLOT_BYTES;
     const size_t flag_bytes =
         static_cast<size_t>(P2P_MAX_PHASES) * P2P_BANKS * P2P_MAX_RANKS * sizeof(uint64_t);
     const size_t done_bytes = static_cast<size_t>(P2P_MAX_PHASES) * sizeof(uint32_t);
 
+    P2pContext next{};
     int min_sm_count = 1024;
+    cudaError_t alloc_err = cudaSuccess;
     for (int i = 0; i < world_size; ++i) {
-        cudaSetDevice(device_ids[i]);
-        g_p2p.device_ids[i] = device_ids[i];
+        alloc_err = cudaSetDevice(device_ids[i]);
+        if (alloc_err != cudaSuccess) break;
+        next.device_ids[i] = device_ids[i];
         int sc = P2P_SYNC_CTAS;
         if (cudaDeviceGetAttribute(&sc, cudaDevAttrMultiProcessorCount, device_ids[i]) == cudaSuccess
             && sc > 0 && sc < min_sm_count) {
             min_sm_count = sc;
         }
-        cudaError_t err = cudaMalloc(&g_p2p.recv_buf[i], total_recv_bytes);
-        if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
-        err = cudaMalloc(&g_p2p.arrived[i], flag_bytes);
-        if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
-        err = cudaMalloc(&g_p2p.local_done[i], done_bytes);
-        if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
-        err = cudaMalloc(&g_p2p.local_epoch[i], sizeof(uint64_t));
-        if (err != cudaSuccess) { cudaSetDevice(prev_dev); return static_cast<int>(err); }
+        alloc_err = cudaMalloc(&next.recv_buf[i], total_recv_bytes);
+        if (alloc_err != cudaSuccess) {
+            next.recv_buf[i] = nullptr;
+            break;
+        }
+        alloc_err = cudaMalloc(&next.arrived[i], flag_bytes);
+        if (alloc_err != cudaSuccess) {
+            next.arrived[i] = nullptr;
+            break;
+        }
+        alloc_err = cudaMalloc(&next.local_done[i], done_bytes);
+        if (alloc_err != cudaSuccess) {
+            next.local_done[i] = nullptr;
+            break;
+        }
+        alloc_err = cudaMalloc(&next.local_epoch[i], sizeof(uint64_t));
+        if (alloc_err != cudaSuccess) {
+            next.local_epoch[i] = nullptr;
+            break;
+        }
 
-        cudaMemset(g_p2p.arrived[i], 0, flag_bytes);
-        cudaMemset(g_p2p.local_done[i], 0, done_bytes);
-        cudaMemset(g_p2p.local_epoch[i], 0, sizeof(uint64_t));
-        cudaDeviceSynchronize();
+        alloc_err = cudaMemset(next.arrived[i], 0, flag_bytes);
+        if (alloc_err != cudaSuccess) break;
+        alloc_err = cudaMemset(next.local_done[i], 0, done_bytes);
+        if (alloc_err != cudaSuccess) break;
+        alloc_err = cudaMemset(next.local_epoch[i], 0, sizeof(uint64_t));
+        if (alloc_err != cudaSuccess) break;
+        alloc_err = cudaDeviceSynchronize();
+        if (alloc_err != cudaSuccess) break;
+    }
+
+    if (alloc_err != cudaSuccess) {
+        p2p_free_context(next);
+        if (has_prev_dev) cudaSetDevice(prev_dev);
+        return static_cast<int>(alloc_err);
     }
 
     if (const char* env = getenv("DS_P2P_ONESHOT_MAX_BYTES")) {
@@ -3084,10 +3159,11 @@ int ds_p2p_init(const int* device_ids, int world_size) {
         g_p2p_gather_stagger_min_bytes = v;
     }
 
-    g_p2p.world_size = world_size;
-    g_p2p.sm_count = (min_sm_count < 1024) ? min_sm_count : P2P_SYNC_CTAS;
-    g_p2p.initialized = true;
-    cudaSetDevice(prev_dev);
+    next.world_size = world_size;
+    next.sm_count = (min_sm_count < 1024) ? min_sm_count : P2P_SYNC_CTAS;
+    next.initialized = true;
+    g_p2p = next;
+    if (has_prev_dev) cudaSetDevice(prev_dev);
     return 0;
 }
 

@@ -2317,94 +2317,120 @@ impl Gb300ModelRunner {
         Ok(())
     }
 
-    /// Commit any Phase-1 background H2D expert copies whose per-swap `CudaEvent` has completed.
-    /// Uses 1-launch Compute-Engine `ds_patch_expert_tables` over ATS UVA: ZERO H2D Copy-Engine blocking,
-    /// ZERO pageable-memory stalls, 100% race-free 2-bank ping-pong!
-    pub(super) fn commit_completed_hot_swaps(&mut self) -> Result<()> {
-        if self.is_probe_mode || self.tp_sharded_moe || self.pending_swaps.is_empty() {
-            return Ok(());
+    /// Build an HBM-resident [`ffi::DsMxfp4ExpertPtrs`] descriptor for `hbm_slot` in `hbm_slab`.
+    #[inline]
+    fn hbm_expert_ptrs(hbm_slab: &ds_cuda::DeviceBuf<u8>, hbm_slot: usize) -> ffi::DsMxfp4ExpertPtrs {
+        // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+        let base = unsafe { hbm_slab.as_ptr().add(hbm_slot * EXP_STRIDE) };
+        ffi::DsMxfp4ExpertPtrs {
+            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+            w1: unsafe { base.add(EXP_W1_OFF) },
+            // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `EXP_STRIDE` bytes per expert.
+            w1_scale: unsafe { base.add(EXP_W1_SC_OFF) },
+            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+            w2: unsafe { base.add(EXP_W2_OFF) },
+            // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `EXP_STRIDE` bytes per expert.
+            w2_scale: unsafe { base.add(EXP_W2_SC_OFF) },
+            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+            w3: unsafe { base.add(EXP_W3_OFF) },
+            // SAFETY: the slab base plus this fixed expert byte offset stays inside the slab allocated for `EXP_STRIDE` bytes per expert.
+            w3_scale: unsafe { base.add(EXP_W3_SC_OFF) },
+            is_hbm: 1,
         }
-        let n_layers = self.layers.len();
-        let bank = self.commit_stage_bank;
-        let mut mask_dirty = [false; ds41::NUM_HIDDEN_LAYERS];
-        let mut committed = 0usize;
+    }
 
-        while let Some(&(_, _, _, ev_idx)) = self.pending_swaps.front() {
-            if committed >= 32 || !self.swap_events[ev_idx].is_complete()? {
-                break;
-            }
-            let (lid, e_cold, hbm_slot, _) = self
-                .pending_swaps
-                .pop_front()
-                .expect("`pending_swaps` checked non-empty above");            let layer = &mut self.layers[lid];
+    /// Stage pointer and HBM-mask patches for the front `ready_count` entries of `pending_swaps`
+    /// into `commit_{ptr,mask}_stage[bank]` without mutating `layers` or popping `pending_swaps`.
+    fn stage_commit_patches(&mut self, bank: usize, ready_count: usize) -> (usize, usize) {
+        let n_layers = self.layers.len();
+        let mut mask_dirty = [false; ds41::NUM_HIDDEN_LAYERS];
+        let mut staged_masks = [[0u64; 6]; ds41::NUM_HIDDEN_LAYERS];
+        let mut staged_ptrs = 0usize;
+        let ptr_stage_base = self.commit_ptr_stage[bank].as_mut_ptr();
+
+        for &(lid, e_cold, hbm_slot, _) in self.pending_swaps.iter().take(ready_count) {
+            let layer = &self.layers[lid];
             let Some(hbm_slab) = layer.hbm_expert_slab.as_ref() else {
                 continue;
             };
-            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-            let hbm_base_ro = unsafe { hbm_slab.as_ptr().add(hbm_slot * EXP_STRIDE) };
-            let ptr_hbm = ffi::DsMxfp4ExpertPtrs {
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w1: unsafe { hbm_base_ro.add(EXP_W1_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w1_scale: unsafe { hbm_base_ro.add(EXP_W1_SC_OFF) },
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w2: unsafe { hbm_base_ro.add(EXP_W2_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w2_scale: unsafe { hbm_base_ro.add(EXP_W2_SC_OFF) },
-                // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                w3: unsafe { hbm_base_ro.add(EXP_W3_OFF) },
-                // SAFETY: the slab base plus this fixed expert byth offset stays inside the slab allocated for `EXP_STRIDE` bythes per expert.
-                w3_scale: unsafe { hbm_base_ro.add(EXP_W3_SC_OFF) },
-                is_hbm: 1,
-            };
-            #[expect(
-                clippy::multiple_unsafe_ops_per_block,
-                reason = "the patch lands in one stagere slot through the slab offset it computes"
-            )]
-            // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
+            let ptr_hbm = Self::hbm_expert_ptrs(hbm_slab, hbm_slot);
+            // SAFETY: `e_cold < NUM_ROUTED_EXPERTS` stays within `expert_ptr_table`.
+            let dst_ptr = unsafe { layer.expert_ptr_table.as_ptr().cast_mut().add(e_cold) };
+            // SAFETY: `staged_ptrs < ready_count <= 32`, within `commit_ptr_stage[bank]` capacity.
+            let stage_slot = unsafe { ptr_stage_base.add(staged_ptrs) };
+            // SAFETY: `stage_slot` is a unique unaliased slot inside `commit_ptr_stage[bank]`.
             unsafe {
-                self.commit_ptr_stage[bank].as_mut_ptr().add(committed).write(
-                    ffi::DsExpertPtrPatch {
-                        dst: layer.expert_ptr_table.as_mut_ptr().add(e_cold),
-                        val: ptr_hbm,
-                    },
-                );
+                stage_slot.write(ffi::DsExpertPtrPatch {
+                    dst: dst_ptr,
+                    val: ptr_hbm,
+                });
             }
-            layer.hbm_ids[hbm_slot] = e_cold;
-            layer.hbm_slot_of[e_cold] = dim_i16(hbm_slot);
-            layer.hbm_mask_host[e_cold >> 6] |= 1u64 << (e_cold & 63);
             if lid < mask_dirty.len() {
-                mask_dirty[lid] = true;
+                if !mask_dirty[lid] {
+                    staged_masks[lid] = layer.hbm_mask_host;
+                    mask_dirty[lid] = true;
+                }
+                staged_masks[lid][e_cold >> 6] |= 1u64 << (e_cold & 63);
             }
-            committed += 1;
+            staged_ptrs += 1;
         }
 
-        if committed > 0 {
-            let mut n_mask = 0usize;
+        let mut n_mask = 0usize;
+        if staged_ptrs > 0 {
             let mask_stage_ptr = self.commit_mask_stage[bank].as_mut_ptr();
             for lid in 0..n_layers.min(mask_dirty.len()) {
                 if mask_dirty[lid] {
                     let layer = &self.layers[lid];
-                    #[expect(
-                        clippy::multiple_unsafe_ops_per_block,
-                        reason = "the patch lands in one stagere slot through the slab offset it computes"
-                    )]
-                    // SAFETY: the staging slot was sized for this batch and layer count and the current index stays below it, so the write lands inside the stagere.
+                    // SAFETY: `n_mask < NUM_HIDDEN_LAYERS`, within `commit_mask_stage[bank]` capacity.
+                    let mask_slot = unsafe { mask_stage_ptr.add(n_mask) };
+                    // SAFETY: `mask_slot` is a unique unaliased slot inside `commit_mask_stage[bank]`.
                     unsafe {
-                        mask_stage_ptr.add(n_mask).write(ffi::DsMaskPatch {
+                        mask_slot.write(ffi::DsMaskPatch {
                             dst: layer.expert_hbm_mask.as_ptr().cast_mut(),
-                            bits: layer.hbm_mask_host,
+                            bits: staged_masks[lid],
                         });
                     }
                     n_mask += 1;
                 }
             }
+        }
+        (staged_ptrs, n_mask)
+    }
+
+    /// Commit any Phase-1 background H2D expert copies whose per-swap `CudaEvent` has completed.
+    /// Uses 1-launch Compute-Engine `ds_patch_expert_tables` over ATS UVA: ZERO H2D Copy-Engine blocking,
+    /// ZERO pageable-memory stalls, 100% atomic and event-fenced 2-bank ping-pong (`HIGH-4c/d`)!
+    pub(super) fn commit_completed_hot_swaps(&mut self) -> Result<()> {
+        if self.is_probe_mode || self.tp_sharded_moe || self.pending_swaps.is_empty() {
+            return Ok(());
+        }
+        // Poll ready front entries first WITHOUT popping `pending_swaps` or mutating `layers` so
+        // any error leaves host residency tables 100% consistent with the GPU (`HIGH-4c`).
+        let mut ready_count = 0usize;
+        for &(_, _, _, ev_idx) in self.pending_swaps.iter().take(32) {
+            if !self.swap_events[ev_idx].is_complete()? {
+                break;
+            }
+            ready_count += 1;
+        }
+        if ready_count == 0 {
+            return Ok(());
+        }
+
+        let bank = self.commit_stage_bank;
+        // Fence bank reuse behind the prior commit patch launch on `self.stream` (`HIGH-4d`).
+        if self.commit_stage_used[bank] {
+            self.commit_stage_done_ev[bank].sync()?;
+        }
+
+        let (staged_ptrs, n_mask) = self.stage_commit_patches(bank, ready_count);
+        if staged_ptrs > 0 {
             check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                // SAFETY: the kernel only touches the live device/`UVa` ranges built above, which outlive the call and were sized for this shape, and every launch stays on `self.stream`.
                 unsafe {
                     ffi::ds_patch_expert_tables(
                         self.commit_ptr_stage[bank].as_ptr(),
-                        count_i32(committed),
+                        count_i32(staged_ptrs),
                         self.commit_mask_stage[bank].as_ptr(),
                         count_i32(n_mask),
                         self.stream.raw(),
@@ -2412,6 +2438,27 @@ impl Gb300ModelRunner {
                 },
                 "async_swap_commit_patch",
             )?;
+        }
+
+        // Only after `ds_patch_expert_tables` succeeds, pop ready entries and update host tables.
+        for _ in 0..ready_count {
+            if let Some((lid, e_cold, hbm_slot, _)) = self.pending_swaps.pop_front() {
+                let layer = &mut self.layers[lid];
+                if layer.hbm_expert_slab.is_some() {
+                    layer.hbm_ids[hbm_slot] = e_cold;
+                    layer.hbm_slot_of[e_cold] = dim_i16(hbm_slot);
+                    layer.hbm_mask_host[e_cold >> 6] |= 1u64 << (e_cold & 63);
+                }
+            }
+        }
+
+        if staged_ptrs > 0 {
+            if let Err(err) = self.commit_stage_done_ev[bank].record(&self.stream) {
+                let _ = self.stream.sync();
+                self.commit_stage_used[bank] = false;
+                return Err(err);
+            }
+            self.commit_stage_used[bank] = true;
             self.commit_stage_bank ^= 1;
         }
         Ok(())

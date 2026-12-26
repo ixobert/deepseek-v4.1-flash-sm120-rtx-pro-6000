@@ -184,7 +184,9 @@ impl PagedKvAllocator {
     /// Allocate one physical block (evicting oldest unreferenced cached prefix block if needed).
     pub fn alloc_block(&mut self, prefix_hash: Option<PrefixHash>) -> Option<usize> {
         let block_id = self.free_list.pop_front()?;
-        self.aply(block_id, kv_block::Event::Allocate(prefix_hash));
+        let effective_hash = prefix_hash
+            .filter(|h| self.prefix_index.get(h).is_none_or(|&owner| owner == block_id));
+        self.aply(block_id, kv_block::Event::Allocate(effective_hash));
         Some(block_id)
     }
 
@@ -303,6 +305,80 @@ mod tests {
         assert_eq!(matched.len(), 3, "4 full blocks minus the final one");
         assert_eq!(cached_tokens, 48);
         assert!(alloc.invariants_hold());
+    }
+
+    #[test]
+    fn duplicate_prefix_hash_for_aligned_prompts_preserves_invariants() {
+        let admit_prompt = |alloc: &mut PagedKvAllocator, tokens: &[u32]| -> Vec<usize> {
+            let (mut blocks, _) = alloc.match_prefix(tokens);
+            let total_blocks = tokens.len().div_ceil(KV_BLOCK_TOKENS);
+            let mut parent = 0u64;
+            for b_idx in 0..total_blocks {
+                let start = b_idx * KV_BLOCK_TOKENS;
+                let end = (start + KV_BLOCK_TOKENS).min(tokens.len());
+                let chunk = &tokens[start..end];
+                let p_hash = if chunk.len() == KV_BLOCK_TOKENS {
+                    let h = PrefixHash::chain(parent, chunk);
+                    parent = h.0;
+                    Some(h)
+                } else {
+                    None
+                };
+                if b_idx >= blocks.len() {
+                    let bid = alloc
+                        .alloc_block(p_hash)
+                        .expect("pool has spare blocks for aligned prompt");
+                    blocks.push(bid);
+                    assert!(
+                        alloc.invariants_hold(),
+                        "invariants must hold after alloc_block for block {b_idx}"
+                    );
+                }
+            }
+            blocks
+        };
+
+        // 1. Back-to-back identical 32-token (len % 16 == 0) prompts: second matches block 0
+        //    only and attempts to allocate block 1 with an already-cached PrefixHash.
+        let mut alloc = PagedKvAllocator::new(8);
+        let prompt_a: Vec<u32> = (10..42).collect();
+        let seq1 = admit_prompt(&mut alloc, &prompt_a);
+        alloc.release_blocks(&seq1);
+        assert!(alloc.invariants_hold(), "invariants must hold after releasing seq1");
+
+        let seq2 = admit_prompt(&mut alloc, &prompt_a);
+        assert_eq!(seq2[0], seq1[0], "first block must be reused via prefix cache");
+        assert_ne!(
+            seq2[1], seq1[1],
+            "second block allocates a fresh physical block when tail is already cached"
+        );
+        assert!(alloc.invariants_hold(), "back-to-back aligned prompts must preserve invariants");
+        alloc.release_blocks(&seq2);
+        assert!(alloc.invariants_hold(), "invariants must hold after releasing seq2");
+
+        // 2. Concurrent identical 32-token prompts: second arrives while first still holds block 1 InUse.
+        let prompt_b: Vec<u32> = (200..232).collect();
+        let conc1 = admit_prompt(&mut alloc, &prompt_b);
+        let conc2 = admit_prompt(&mut alloc, &prompt_b);
+        assert_eq!(conc2[0], conc1[0], "concurrent aligned prompts must share block 0");
+        assert_ne!(conc2[1], conc1[1], "concurrent aligned prompts must use distinct tail blocks");
+        assert!(alloc.invariants_hold(), "concurrent aligned prompts must preserve invariants");
+        alloc.release_blocks(&conc1);
+        assert!(alloc.invariants_hold(), "invariants must hold after releasing conc1");
+        alloc.release_blocks(&conc2);
+        assert!(alloc.invariants_hold(), "invariants must hold after releasing conc2");
+        assert_eq!(alloc.free_blocks(), 8, "all 8 blocks must return to free list");
+
+        // 3. Self-reuse edge case: when the evicted free-list head already owns `prefix_hash`
+        //    (`owner == block_id`), re-allocating it keeps its hash indexed cleanly.
+        let mut tight = PagedKvAllocator::new(2);
+        let t1 = admit_prompt(&mut tight, &prompt_a);
+        tight.release_blocks(&t1);
+        let t2 = admit_prompt(&mut tight, &prompt_a);
+        assert_eq!(t2, t1, "2-block pool re-allocates the exact same tail block cleanly");
+        assert!(tight.invariants_hold(), "self-reuse of owner block must preserve invariants");
+        tight.release_blocks(&t2);
+        assert!(tight.invariants_hold(), "invariants must hold after releasing tight pool");
     }
 
     #[test]

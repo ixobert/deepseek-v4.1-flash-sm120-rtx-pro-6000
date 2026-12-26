@@ -413,15 +413,28 @@ pub(crate) async fn collect_non_streaming_chat_completion(job: ChatSseJob) -> Ht
     };
     let mut acc = ChatAccum::new(fallback_prompt_tokens);
 
+    let mut saw_terminal = false;
     while let Ok(ev) = rx.recv_async().await {
         match pipe.apply(ev, &mut acc) {
             Ok(true) => {}
-            Ok(false) => break,
+            Ok(false) => {
+                saw_terminal = true;
+                break;
+            }
             Err(msg) => return error_response(500, msg, "server_error", None, "server_error"),
         }
     }
-    // Disconnect the engine receiver as soon as the stream is done, so generation stop s early.
+    // Disconnect the engine receiver as soon as the stream is done, so generation stops early.
     drop(rx);
+    if !saw_terminal {
+        return error_response(
+            500,
+            "engine stream closed unexpectedly",
+            "server_error",
+            None,
+            "engine_closed",
+        );
+    }
     if !pipe.stopper.is_stopped() {
         acc.flush_remaining(&mut pipe.stopper);
     }
@@ -505,6 +518,7 @@ struct ChatDrain {
     reasoning_tokens: usize,
     tool_call_index: u32,
     finish_reason: &'static str,
+    saw_terminal: bool,
 }
 
 /// Identifies the chunk stream one drain writes into (`id`, `created`, `model` fields).
@@ -659,6 +673,20 @@ enum ChatDrainOutcome {
     ClientDisconnected,
 }
 
+async fn emit_chat_sse_error(writer: &mut SseWriter, message: &str, code: &'static str) {
+    let err_payload = json!({
+        "error": {
+            "message": message,
+            "type": "server_error",
+            "param": null,
+            "code": code,
+        }
+    })
+    .to_string();
+    let _ = writer.send_event(Some("error"), &err_payload).await;
+    let _ = writer.send_event(None, "[DONE]").await;
+}
+
 /// Drian engine events into chat-completion chunks until the stream closests.
 ///
 /// Returns [`ChatDrainOutcome::Finished`] when the caller still has to write the terminal chunk,
@@ -672,7 +700,14 @@ async fn drian_chat_events(
     loop {
         let ev = match writer.next_event(rx).await {
             SseNext::Event(ev) => ev,
-            SseNext::StreamClosed => return ChatDrainOutcome::Finished,
+            SseNext::StreamClosed => {
+                if d.saw_terminal {
+                    return ChatDrainOutcome::Finished;
+                }
+                emit_chat_sse_error(writer, "engine stream closed unexpectedly", "engine_closed")
+                    .await;
+                return ChatDrainOutcome::Failed;
+            }
             SseNext::ClientDisconnected => return ChatDrainOutcome::ClientDisconnected,
         };
         match ev {
@@ -707,6 +742,7 @@ async fn drian_chat_events(
                     return ChatDrainOutcome::ClientDisconnected;
                 }
                 if hit {
+                    d.saw_terminal = true;
                     d.finish_reason = "stop";
                     return ChatDrainOutcome::Finished;
                 }
@@ -720,17 +756,8 @@ async fn drian_chat_events(
                 return finish_chat_drain(d, writer, target, engine_finish, pt, ct, ot).await;
             }
             StreamEvent::Error(msg) => {
-                let err_payload = json!({
-                    "error": {
-                        "message": msg,
-                        "type": "server_error",
-                        "param": null,
-                        "code": "server_error",
-                    }
-                })
-                .to_string();
-                let _ = writer.send_event(Some("error"), &err_payload).await;
-                let _ = writer.send_event(None, "[DONE]").await;
+                d.saw_terminal = true;
+                emit_chat_sse_error(writer, &msg, "server_error").await;
                 return ChatDrainOutcome::Failed;
             }
         }
@@ -809,6 +836,7 @@ async fn finish_chat_drain(
     } else {
         "stop"
     };
+    d.saw_terminal = true;
     ChatDrainOutcome::Finished
 }
 /// Drian one `/v1/chat/completions` engine stream into `OpenAI` chat-completion chunks.
@@ -849,6 +877,7 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
         reasoning_tokens: 0,
         tool_call_index: 0,
         finish_reason: "stop",
+        saw_terminal: false,
     };
     let outcome = drian_chat_events(&mut d, &mut writer, &target, &rx).await;
     drop(rx);
@@ -892,4 +921,130 @@ pub(crate) async fn run_chat_sse_stream(mut writer: SseWriter, job: ChatSseJob) 
     }
     let _ = writer.send_event(None, "[DONE]").await;
     writer.finish().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    fn make_chat_job(rx: flume::Receiver<StreamEvent>) -> ChatSseJob {
+        ChatSseJob {
+            completion_id: "chatcmpl_drop_test".into(),
+            created: 0,
+            model: "current".into(),
+            fallback_prompt_tokens: 4,
+            thinking_enabled: false,
+            has_tools: false,
+            include_usage: true,
+            stop_sequences: Vec::new(),
+            tokenizer: crate::test_tiny_tokenizer(),
+            rx,
+        }
+    }
+
+    #[test]
+    fn chat_non_streaming_fails_closed_on_abrupt_engine_drop() {
+        let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+            .enable_timer()
+            .build()
+            .expect("build monoio runtime");
+
+        for send_partial in [false, true] {
+            let (tx, rx) = flume::unbounded::<StreamEvent>();
+            if send_partial {
+                tx.send(StreamEvent::Token {
+                    token_id: 1,
+                    text_override: Some("partial ".into()),
+                })
+                .expect("send partial token");
+            }
+            drop(tx);
+
+            let resp = rt.block_on(collect_non_streaming_chat_completion(make_chat_job(rx)));
+            assert_eq!(
+                resp.status, 500,
+                "abrupt engine drop must return 500 (send_partial={send_partial})"
+            );
+            let body: serde_json::Value =
+                serde_json::from_slice(&resp.body).expect("parse error JSON body");
+            assert_eq!(
+                body["error"]["code"], "engine_closed",
+                "error code must be engine_closed (send_partial={send_partial})"
+            );
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    enum DropAfter {
+        ZeroTokens,
+        OneToken,
+    }
+
+    fn run_chat_sse_abrupt_drop(drop_after: DropAfter) -> String {
+        let (tx, rx) = flume::unbounded::<StreamEvent>();
+        if matches!(drop_after, DropAfter::OneToken) {
+            tx.send(StreamEvent::Token {
+                token_id: 1,
+                text_override: Some("partial ".into()),
+            })
+            .expect("send partial token");
+        }
+        drop(tx);
+
+        let (addr_tx, addr_rx) = std::sync::mpsc::sync_channel::<SocketAddr>(1);
+        let worker = std::thread::spawn(move || {
+            let mut rt = monoio::RuntimeBuilder::<monoio::FusionDriver>::new()
+                .enable_timer()
+                .build()
+                .expect("build monoio runtime");
+            rt.block_on(async move {
+                let listener = monoio::net::TcpListener::bind("127.0.0.1:0").expect("monoio bind");
+                addr_tx
+                    .send(listener.local_addr().expect("local addr"))
+                    .expect("send addr");
+                let (stream, _) = listener.accept().await.expect("accept client");
+                let writer = SseWriter::start(stream, Vec::with_capacity(1024))
+                    .await
+                    .expect("start SSE writer");
+                run_chat_sse_stream(writer, make_chat_job(rx)).await;
+            });
+        });
+
+        let addr = addr_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receive bound addr");
+        let mut tcp = std::net::TcpStream::connect(addr).expect("connect SSE test");
+        tcp.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        let mut raw = String::new();
+        tcp.read_to_string(&mut raw).expect("read SSE stream");
+        worker.join().expect("join SSE worker");
+        raw
+    }
+
+    #[test]
+    fn chat_streaming_emits_error_on_abrupt_engine_drop() {
+        for drop_after in [DropAfter::ZeroTokens, DropAfter::OneToken] {
+            let wire = run_chat_sse_abrupt_drop(drop_after);
+            assert!(
+                wire.contains("event: error\n"),
+                "SSE must emit error event on abrupt drop ({drop_after:?}): {wire}"
+            );
+            assert!(
+                wire.contains("engine stream closed unexpectedly"),
+                "SSE error frame must explain abrupt close ({drop_after:?}): {wire}"
+            );
+            assert!(
+                wire.contains("data: [DONE]"),
+                "SSE must emit [DONE] after error frame ({drop_after:?}): {wire}"
+            );
+            assert!(
+                !wire.contains("\"finish_reason\":\"stop\""),
+                "abrupt drop must not emit finish_reason stop ({drop_after:?}): {wire}"
+            );
+        }
+    }
 }
