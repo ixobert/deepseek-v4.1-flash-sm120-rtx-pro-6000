@@ -340,6 +340,38 @@ int ds_cuda_graph_destroy(ds_graph_exec_t exec) {
 // Kernels
 // -----------------------------------------------------------------------------
 
+// Vectorized 128-bit PCIe UVA embedding gather + 4-stream HC expand (`dim % 8 == 0`, `hc_mult == 4`).
+// Uses 16-byte `uint4` coalesced reads (512 B/warp PCIe bursts vs 2 B scalar) and streaming
+// non-L2-polluting stores (`st.global.cs.v4.u32`) for large prefill (`STREAMING_STORE == true`).
+template <bool STREAMING_STORE>
+__global__ void embed_expand_hc_vec8_kernel(
+    const uint32_t* __restrict__ token_ids,
+    const uint16_t* __restrict__ embed_weight,
+    uint16_t* __restrict__ out_hc,
+    int dim8) {
+    const int tok = blockIdx.x;
+    const uint32_t tid = __ldg(token_ids + tok);
+    const uint4* src4 = reinterpret_cast<const uint4*>(
+        embed_weight + static_cast<size_t>(tid) * (static_cast<size_t>(dim8) * 8));
+    uint4* dst4 = reinterpret_cast<uint4*>(
+        out_hc + static_cast<size_t>(tok) * (static_cast<size_t>(dim8) * 32));
+
+    for (int i = threadIdx.x; i < dim8; i += blockDim.x) {
+        const uint4 v = __ldg(src4 + i);
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            uint4* dp = dst4 + static_cast<size_t>(c) * dim8 + i;
+            if constexpr (STREAMING_STORE) {
+                asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                             :: "l"(dp), "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
+                             : "memory");
+            } else {
+                *dp = v;
+            }
+        }
+    }
+}
+
 __global__ void embed_expand_hc_kernel(
     const uint32_t* __restrict__ token_ids,
     const uint16_t* __restrict__ embed_weight,
@@ -1663,9 +1695,11 @@ __global__ void __launch_bounds__(320, 3) hc_post_prefill_f32_5120_kernel(
     }
 }
 
-// Blackwell SM103 320-thread (3 CTAs/SM = 30 warps/SM, 0 spills, STG.CS.128 non-L2-polluting stores)
+// Blackwell SM120 640-thread single-pass zero-spill, zero-s_v0-SMEM, STG.CS.128 non-L2-polluting
 // fused hc_post_attn + hc_pre_ffn_norm + MXFP8 quant for prefill (add_mode==0, out_extra==4, M>=64).
-__global__ void __launch_bounds__(320, 3) hc_post_pre_rmsnorm_5120_prefill_320_mxfp8_kernel(
+// Replaces the 320-thread 2-pass kernel (which spilled 112 B/thread under a 64-reg cap and bounced
+// 10 KiB of float2 intermediates through SMEM on every token).
+__global__ void __launch_bounds__(640, 1) hc_post_pre_rmsnorm_5120_prefill_640_mxfp8_kernel(
     const uint16_t* __restrict__ sub_out,
     const uint16_t* __restrict__ residual,
     const float* __restrict__ post_mix,
@@ -1678,12 +1712,11 @@ __global__ void __launch_bounds__(320, 3) hc_post_pre_rmsnorm_5120_prefill_320_m
     uint8_t* __restrict__ out_sf,
     float eps) {
     const int tok = blockIdx.x;
-    const int tid = threadIdx.x; // 0..319, 2 passes x 8 BF16 = 5120
+    const int idx = threadIdx.x;  // 0..639 (1 pass x 8 BF16 = 5120!)
     constexpr int DIM = 5120;
     constexpr int DIM8 = 640;
 
-    __shared__ float s_warp[10];
-    __shared__ float2 s_v0[4][320]; // 10 KiB SMEM (bank-conflict-free)
+    __shared__ float s_warp[20];
     const uint4* st4 = reinterpret_cast<const uint4*>(sub_out + static_cast<size_t>(tok) * DIM);
     const uint4* rt4 = reinterpret_cast<const uint4*>(residual + static_cast<size_t>(tok) * (4 * DIM));
     const float* post = post_mix + static_cast<size_t>(tok) * 4;
@@ -1691,71 +1724,62 @@ __global__ void __launch_bounds__(320, 3) hc_post_pre_rmsnorm_5120_prefill_320_m
     const float* pm = next_pre_mix + static_cast<size_t>(tok) * 4;
     uint4* dst4 = reinterpret_cast<uint4*>(out_hc + static_cast<size_t>(tok) * (4 * DIM));
 
-    float2 v1[4];
-    float2 sq2 = make_float2(0.0f, 0.0f);
-#pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int idx = tid + p * 320;
-        const uint4 su = __ldg(st4 + idx);
-        const uint4 r0 = __ldg(rt4 + idx);
-        const uint4 r1 = __ldg(rt4 + DIM8 + idx);
-        const uint4 r2 = __ldg(rt4 + 2 * DIM8 + idx);
-        const uint4 r3 = __ldg(rt4 + 3 * DIM8 + idx);
-        const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
-        const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
-        const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
-        const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
-        const __nv_bfloat162* rb3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
-        float2 vp[4] = {
-            make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
-            make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
-        };
+    const uint4 su = __ldg(st4 + idx);
+    const uint4 r0 = __ldg(rt4 + idx);
+    const uint4 r1 = __ldg(rt4 + DIM8 + idx);
+    const uint4 r2 = __ldg(rt4 + 2 * DIM8 + idx);
+    const uint4 r3 = __ldg(rt4 + 3 * DIM8 + idx);
+    const __nv_bfloat162* sb = reinterpret_cast<const __nv_bfloat162*>(&su);
+    const __nv_bfloat162* rb0 = reinterpret_cast<const __nv_bfloat162*>(&r0);
+    const __nv_bfloat162* rb1 = reinterpret_cast<const __nv_bfloat162*>(&r1);
+    const __nv_bfloat162* rb2 = reinterpret_cast<const __nv_bfloat162*>(&r2);
+    const __nv_bfloat162* rb3 = reinterpret_cast<const __nv_bfloat162*>(&r3);
+
+    float2 vp[4] = {
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f),
+        make_float2(0.0f, 0.0f), make_float2(0.0f, 0.0f)
+    };
 
 #pragma unroll 1
-        for (int k = 0; k < 4; ++k) {
-            const float2 pk = make_float2(__ldg(post + k), __ldg(post + k));
-            const float2 c0 = make_float2(__ldg(comb + k), __ldg(comb + k));
-            const float2 c1 = make_float2(__ldg(comb + 4 + k), __ldg(comb + 4 + k));
-            const float2 c2 = make_float2(__ldg(comb + 8 + k), __ldg(comb + 8 + k));
-            const float2 c3 = make_float2(__ldg(comb + 12 + k), __ldg(comb + 12 + k));
-            const float2 pmk = make_float2(__ldg(pm + k), __ldg(pm + k));
-            uint4 ov;
-            __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
+    for (int k = 0; k < 4; ++k) {
+        const float2 pk = make_float2(__ldg(post + k), __ldg(post + k));
+        const float2 c0 = make_float2(__ldg(comb + k), __ldg(comb + k));
+        const float2 c1 = make_float2(__ldg(comb + 4 + k), __ldg(comb + 4 + k));
+        const float2 c2 = make_float2(__ldg(comb + 8 + k), __ldg(comb + 8 + k));
+        const float2 c3 = make_float2(__ldg(comb + 12 + k), __ldg(comb + 12 + k));
+        const float2 pmk = make_float2(__ldg(pm + k), __ldg(pm + k));
+        uint4 ov;
+        __nv_bfloat162* ob = reinterpret_cast<__nv_bfloat162*>(&ov);
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                float2 res = nr_fma_f32x2(
-                    c3, __bfloat1622float2(rb3[j]),
+        for (int j = 0; j < 4; ++j) {
+            float2 res = nr_fma_f32x2(
+                c3, __bfloat1622float2(rb3[j]),
+                nr_fma_f32x2(
+                    c2, __bfloat1622float2(rb2[j]),
                     nr_fma_f32x2(
-                        c2, __bfloat1622float2(rb2[j]),
-                        nr_fma_f32x2(
-                            c1, __bfloat1622float2(rb1[j]),
-                            nr_fma_f32x2(c0, __bfloat1622float2(rb0[j]), nr_mul_f32x2(pk, __bfloat1622float2(sb[j]))))));
-                __nv_bfloat162 b_out = __floats2bfloat162_rn(res.x, res.y);
-                ob[j] = b_out;
-                vp[j] = nr_fma_f32x2(pmk, __bfloat1622float2(b_out), vp[j]);
-            }
-            uint4* dp = dst4 + k * DIM8 + idx;
-            asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
-                         :: "l"(dp), "r"(ov.x), "r"(ov.y), "r"(ov.z), "r"(ov.w));
+                        c1, __bfloat1622float2(rb1[j]),
+                        nr_fma_f32x2(c0, __bfloat1622float2(rb0[j]), nr_mul_f32x2(pk, __bfloat1622float2(sb[j]))))));
+            __nv_bfloat162 b_out = __floats2bfloat162_rn(res.x, res.y);
+            ob[j] = b_out;
+            vp[j] = nr_fma_f32x2(pmk, __bfloat1622float2(b_out), vp[j]);
         }
-        if (p == 0) {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) s_v0[j][tid] = vp[j];
-        } else {
-#pragma unroll
-            for (int j = 0; j < 4; ++j) v1[j] = vp[j];
-        }
-#pragma unroll
-        for (int j = 0; j < 4; ++j) sq2 = nr_fma_f32x2(vp[j], vp[j], sq2);
+        uint4* dp = dst4 + k * DIM8 + idx;
+        asm volatile("st.global.cs.v4.u32 [%0], {%1, %2, %3, %4};\n"
+                     :: "l"(dp), "r"(ov.x), "r"(ov.y), "r"(ov.z), "r"(ov.w)
+                     : "memory");
     }
 
+    float2 sq2 = make_float2(0.0f, 0.0f);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) sq2 = nr_fma_f32x2(vp[j], vp[j], sq2);
+
     float sum_sq = warp_reduce_sum(sq2.x + sq2.y);
-    const int lane = tid & 31;
-    const int warp = tid >> 5;
+    const int lane = idx & 31;
+    const int warp = idx >> 5;
     if (lane == 0) s_warp[warp] = sum_sq;
     __syncthreads();
     if (warp == 0) {
-        float tot = warp_reduce_sum((lane < 10) ? s_warp[lane] : 0.0f);
+        float tot = warp_reduce_sum((lane < 20) ? s_warp[lane] : 0.0f);
         if (lane == 0) s_warp[0] = rsqrtf(tot * (1.0f / 5120.0f) + eps);
     }
     __syncthreads();
@@ -1763,22 +1787,17 @@ __global__ void __launch_bounds__(320, 3) hc_post_pre_rmsnorm_5120_prefill_320_m
     const float2 inv2 = make_float2(s_warp[0], s_warp[0]);
     const uint4* nw4 = reinterpret_cast<const uint4*>(norm_weight);
     uint4* on4 = reinterpret_cast<uint4*>(out_norm + static_cast<size_t>(tok) * DIM);
+    const uint4 wv = __ldg(nw4 + idx);
+    const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
+    uint4 ob;
+    __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
 #pragma unroll
-    for (int p = 0; p < 2; ++p) {
-        const int idx = tid + p * 320;
-        const uint4 wv = __ldg(nw4 + idx);
-        const __nv_bfloat162* wb = reinterpret_cast<const __nv_bfloat162*>(&wv);
-        uint4 ob;
-        __nv_bfloat162* ob2 = reinterpret_cast<__nv_bfloat162*>(&ob);
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            float2 vj = (p == 0) ? s_v0[j][tid] : v1[j];
-            float2 o = nr_mul_f32x2(nr_mul_f32x2(vj, inv2), __bfloat1622float2(wb[j]));
-            ob2[j] = __floats2bfloat162_rn(o.x, o.y);
-        }
-        on4[idx] = ob;
-        emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, idx);
+    for (int j = 0; j < 4; ++j) {
+        float2 o = nr_mul_f32x2(nr_mul_f32x2(vp[j], inv2), __bfloat1622float2(wb[j]));
+        ob2[j] = __floats2bfloat162_rn(o.x, o.y);
     }
+    on4[idx] = ob;
+    emit_mxfp8_quad_8(ob2, out_fp8, out_sf, tok, idx);
 }
 
 // Fused 640-thread Cross-Operator / Cross-Layer Megakernel:
@@ -6103,9 +6122,24 @@ int ds_embed_expand_hc_bf16(
     int dim,
     int hc_mult,
     ds_stream_t stream) {
-    if (n_tokens <= 0) return 0;
-    embed_expand_hc_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        token_ids, embed_weight, out_hc, dim, hc_mult);
+    if (n_tokens <= 0 || dim <= 0 || hc_mult <= 0) return 0;
+    auto st = static_cast<cudaStream_t>(stream);
+    if ((dim & 7) == 0 && hc_mult == 4
+        && (reinterpret_cast<uintptr_t>(embed_weight) & 15u) == 0
+        && (reinterpret_cast<uintptr_t>(out_hc) & 15u) == 0) {
+        int dim8 = dim >> 3;
+        int threads = (dim8 >= 640) ? 320 : ((dim8 >= 256) ? 256 : 128);
+        if (n_tokens >= 64) {
+            embed_expand_hc_vec8_kernel<true><<<n_tokens, threads, 0, st>>>(
+                token_ids, embed_weight, out_hc, dim8);
+        } else {
+            embed_expand_hc_vec8_kernel<false><<<n_tokens, threads, 0, st>>>(
+                token_ids, embed_weight, out_hc, dim8);
+        }
+    } else {
+        embed_expand_hc_kernel<<<n_tokens, 256, 0, st>>>(
+            token_ids, embed_weight, out_hc, dim, hc_mult);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -6447,7 +6481,7 @@ int ds_hc_post_pre_rmsnorm_5120_bf16(
             next_pre_mix, norm_weight, out_norm, dst_f16, dst_fp8, dst_sf, 0, eps);
     } else if (add_mode == 0 && out_extra == 4) {
         if (n_tokens >= 64 && sub_out != nullptr) {
-            hc_post_pre_rmsnorm_5120_prefill_320_mxfp8_kernel<<<n_tokens, 320, 0, st>>>(
+            hc_post_pre_rmsnorm_5120_prefill_640_mxfp8_kernel<<<n_tokens, 640, 0, st>>>(
                 sub_out, residual, post_mix, comb_mix, out_hc,
                 next_pre_mix, norm_weight, out_norm, dst_fp8, dst_sf, eps);
         } else {
