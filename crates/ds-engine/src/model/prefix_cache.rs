@@ -2421,19 +2421,11 @@ impl Gb300ModelRunner {
                         .push_back(IdleWarmupTask::DsparkSeed(sb));
                 }
             }
-            let max_ds = dsp.max_draft_streams;
-            for &(nb, ks) in &[
-                (2usize, 5usize),
-                (3, 4),
-                (4, 3),
-                (5, 5),
-                (6, 4),
-                (5, 2),
-                (6, 1),
-                (5, 1),
-                (4, 1),
-            ] {
-                if nb <= max_ds {
+            for &nb in &[2usize, 3, 4, 5, 6, 7, 8, 10, 16] {
+                if let Some(ks) = super::dspark_batch_k_drafts(nb, self.scratch.max_batch)
+                    && nb <= dsp.max_draft_streams_for(ks)
+                    && nb * super::dspark_batch_block_size(ks) <= self.scratch.max_batch
+                {
                     self.idle_warmup_queue
                         .push_back(IdleWarmupTask::DsparkBatchDraft(nb, ks));
                 }

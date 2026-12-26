@@ -627,7 +627,7 @@
 
         // Exhaustive invariant verification across all realistic max_batch values.
         for max_batch in [1usize, 8, 12, 16, 20, 24, 32, 64] {
-            let max_draft_streams = (max_batch / 5).clamp(1, 6);
+            let (max_draft_b, max_draft_streams) = dspark_draft_limits(max_batch);
             for nb in 0..=64 {
                 if let Some(k) = dspark_batch_k_drafts(nb, max_batch) {
                     assert!(
@@ -652,10 +652,16 @@
                         "stashed meta overlaps active chunk meta: nb={nb} k={k}"
                     );
                     // Active batched-prob chunk meta sits in ws->meta[96..128].
-                    let chunk_nb = nb.min(max_draft_streams);
+                    let max_s = dspark_max_draft_streams_for(max_draft_b, max_draft_streams, k);
+                    let chunk_nb = nb.min(max_s);
                     assert!(
                         96 + chunk_nb * k <= 128,
                         "active chunk meta exceeds MB_MAX_ROWS=128: chunk_nb={chunk_nb} k={k}"
+                    );
+                    let block = dspark_batch_block_size(k);
+                    assert!(
+                        chunk_nb * block <= max_draft_b && chunk_nb * block <= max_batch,
+                        "draft chunk overflow: chunk_nb={chunk_nb} block={block} max_draft_b={max_draft_b} max_batch={max_batch}"
                     );
                 }
             }

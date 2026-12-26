@@ -4933,7 +4933,7 @@ impl Gb300ModelRunner {
             let max_s = self
                 .dspark
                 .as_ref()
-                .map_or(1, |dsp| dsp.max_draft_streams.max(1));
+                .map_or(1, |dsp| dsp.max_draft_streams_for(k_drafts).max(1));
             let n_chunks = nb.div_ceil(max_s);
             let mut off = 0usize;
             for c_idx in 0..n_chunks {
@@ -4949,11 +4949,16 @@ impl Gb300ModelRunner {
                 all_drafts.extend(chunk_drafts);
                 off = end;
             }
-        } else if all_stochastic && self.dspark.as_ref().is_some_and(|dsp| dsp.max_draft_streams >= 2) {
+        } else if all_stochastic
+            && self
+                .dspark
+                .as_ref()
+                .is_some_and(|dsp| dsp.max_draft_streams_for(k_drafts) >= 2)
+        {
             let max_s = self
                 .dspark
                 .as_ref()
-                .map_or(1, |dsp| dsp.max_draft_streams.max(1));
+                .map_or(1, |dsp| dsp.max_draft_streams_for(k_drafts).max(1));
             let n_chunks = nb.div_ceil(max_s);
             let mut off = 0usize;
             for c_idx in 0..n_chunks {
