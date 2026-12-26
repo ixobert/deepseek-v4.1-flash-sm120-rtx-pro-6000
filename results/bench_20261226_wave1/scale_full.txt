@@ -1,0 +1,14 @@
+=== QUALITY GATES ===
+  greedy_factual: pass=True sha=b36f06bee2e4f548 text='Canberra'
+  python_exec:    pass=True
+  prefix_cache:   pass=True p1_in=6173 p1_ttft=458.9ms p2_ttft=45.0ms p2_cached=6152
+SUITE c1_6k    | C= 1 | in=  6226 (cached=  6152) | agg=  268.1 tok/s | stream=279.7 tok/s | ttft_p50=   42.3ms ttft_p95=   43.6ms
+SUITE c8_6k    | C= 8 | in=  6226 (cached=  6152) | agg=  746.5 tok/s | stream=107.9 tok/s | ttft_p50=  135.6ms ttft_p95=  136.4ms
+SUITE c16_6k   | C=16 | in=  6226 (cached=  6152) | agg= 1051.3 tok/s | stream= 70.8 tok/s | ttft_p50=  183.1ms ttft_p95=  184.2ms
+NEEDLE CTX64K  | pass=True | in= 64061 | cold_ttft=  4454.1ms | cold_prefill=14382.3 tok/s | ans='749281'
+SUITE c8_64k   | C= 8 | in= 64089 (cached= 64014) | agg=  682.6 tok/s | stream=102.0 tok/s | ttft_p50=  258.9ms ttft_p95=  305.0ms
+NEEDLE CTX128K | pass=True | in=129040 | cold_ttft=  9005.0ms | cold_prefill=14329.8 tok/s | ans='385194'
+SUITE c8_128k  | C= 8 | in=129068 (cached=128994) | agg=  666.3 tok/s | stream=101.0 tok/s | ttft_p50=  394.3ms ttft_p95=  496.7ms
+NEEDLE CTX256K | pass=True | in=255933 | cold_ttft= 18043.9ms | cold_prefill=14183.9 tok/s | ans='916427'
+SUITE c4_256k  | C= 4 | in=255962 (cached=255886) | agg=  437.9 tok/s | stream=137.6 tok/s | ttft_p50=  413.1ms ttft_p95=  415.5ms
+Saved results to /work/results/bench_20261226_wave1/scale_full.json

@@ -1,0 +1,46 @@
+=== Warmup C=1 greedy graph ===
+=== CAPTURE 1: C=1 DECODE (B=6 greedy warm graph, 256 out) ===
+Generating '/tmp/nsys-root/nsys-report-9b77.qdstrm'
+[1/1] [0%                          ] p1_c1_decode.nsys-rep[1/1] [0%                          ] p1_c1_decode.nsys-rep[1/1] [1%                          ] p1_c1_decode.nsys-rep[1/1] [2%                          ] p1_c1_decode.nsys-rep[1/1] [5%                          ] p1_c1_decode.nsys-rep[1/1] [==19%                       ] p1_c1_decode.nsys-rep[1/1] [==20%                       ] p1_c1_decode.nsys-rep[1/1] [=====================89%    ] p1_c1_decode.nsys-rep[1/1] [=======================96%  ] p1_c1_decode.nsys-rep[1/1] [========================98% ] p1_c1_decode.nsys-rep[1/1] [========================100%] p1_c1_decode.nsys-rep[1/1] [========================100%] p1_c1_decode.nsys-rep
+Generated:
+	/prof/p1_c1_decode.nsys-rep
+P1_C1_GREEDY: wall=0.718s in=19 out=256 tps=356.4
+=== Warm 6K prefix ===
+=== CAPTURE 2A: C=8 DECODE (6K warm prefix, 256 out each) ===
+Generating '/tmp/nsys-root/nsys-report-165a.qdstrm'
+[1/1] [0%                          ] p2a_c8_decode.nsys-rep[1/1] [0%                          ] p2a_c8_decode.nsys-rep[1/1] [1%                          ] p2a_c8_decode.nsys-rep[1/1] [2%                          ] p2a_c8_decode.nsys-rep[1/1] [5%                          ] p2a_c8_decode.nsys-rep[1/1] [12%                         ] p2a_c8_decode.nsys-rep[1/1] [==19%                       ] p2a_c8_decode.nsys-rep[1/1] [==20%                       ] p2a_c8_decode.nsys-rep[1/1] [======================92%   ] p2a_c8_decode.nsys-rep[1/1] [=======================96%  ] p2a_c8_decode.nsys-rep[1/1] [========================98% ] p2a_c8_decode.nsys-rep[1/1] [========================100%] p2a_c8_decode.nsys-rep[1/1] [========================100%] p2a_c8_decode.nsys-rep
+Generated:
+	/prof/p2a_c8_decode.nsys-rep
+P2A_C8_DECODE: wall=1.951s tot_out=2048 agg_tps=1050.0
+=== CAPTURE 2B: C=16 DECODE (6K warm prefix, 256 out each) ===
+Generating '/tmp/nsys-root/nsys-report-ab8d.qdstrm'
+[1/1] [0%                          ] p2b_c16_decode.nsys-rep[1/1] [0%                          ] p2b_c16_decode.nsys-rep[1/1] [1%                          ] p2b_c16_decode.nsys-rep[1/1] [2%                          ] p2b_c16_decode.nsys-rep[1/1] [5%                          ] p2b_c16_decode.nsys-rep[1/1] [10%                         ] p2b_c16_decode.nsys-rep[1/1] [=15%                        ] p2b_c16_decode.nsys-rep[1/1] [==19%                       ] p2b_c16_decode.nsys-rep[1/1] [==20%                       ] p2b_c16_decode.nsys-rep[1/1] [======================92%   ] p2b_c16_decode.nsys-rep[1/1] [=======================96%  ] p2b_c16_decode.nsys-rep[1/1] [========================98% ] p2b_c16_decode.nsys-rep[1/1] [========================100%] p2b_c16_decode.nsys-rep[1/1] [========================100%] p2b_c16_decode.nsys-rep
+Generated:
+	/prof/p2b_c16_decode.nsys-rep
+P2B_C16_DECODE: wall=3.262s tot_out=4096 agg_tps=1255.7
+=== CAPTURE 3: 64K COLD PREFILL (k=8192 micro-batched) ===
+Generating '/tmp/nsys-root/nsys-report-d480.qdstrm'
+[1/1] [0%                          ] p3_64k_prefill.nsys-rep[1/1] [0%                          ] p3_64k_prefill.nsys-rep[1/1] [1%                          ] p3_64k_prefill.nsys-rep[1/1] [2%                          ] p3_64k_prefill.nsys-rep[1/1] [5%                          ] p3_64k_prefill.nsys-rep[1/1] [6%                          ] p3_64k_prefill.nsys-rep[1/1] [7%                          ] p3_64k_prefill.nsys-rep[1/1] [8%                          ] p3_64k_prefill.nsys-rep[1/1] [9%                          ] p3_64k_prefill.nsys-rep[1/1] [10%                         ] p3_64k_prefill.nsys-rep[1/1] [11%                         ] p3_64k_prefill.nsys-rep[1/1] [12%                         ] p3_64k_prefill.nsys-rep[1/1] [13%                         ] p3_64k_prefill.nsys-rep[1/1] [14%                         ] p3_64k_prefill.nsys-rep[1/1] [=15%                        ] p3_64k_prefill.nsys-rep[1/1] [=16%                        ] p3_64k_prefill.nsys-rep[1/1] [=17%                        ] p3_64k_prefill.nsys-rep[1/1] [==18%                       ] p3_64k_prefill.nsys-rep[1/1] [==19%                       ] p3_64k_prefill.nsys-rep[1/1] [==20%                       ] p3_64k_prefill.nsys-rep[1/1] [=======================93%  ] p3_64k_prefill.nsys-rep[1/1] [=======================96%  ] p3_64k_prefill.nsys-rep[1/1] [========================98% ] p3_64k_prefill.nsys-rep[1/1] [========================100%] p3_64k_prefill.nsys-rep[1/1] [========================100%] p3_64k_prefill.nsys-rep
+Generated:
+	/prof/p3_64k_prefill.nsys-rep
+P3_64K_PREFILL: wall=4.189s in=57526 out=6 pf_tps=13733.5
+=== CAPTURE 4A: 512K COLD PREFILL ===
+Generating '/tmp/nsys-root/nsys-report-a4a5.qdstrm'
+[1/1] [0%                          ] p4a_512k_prefill.nsys-rep[1/1] [0%                          ] p4a_512k_prefill.nsys-rep[1/1] [1%                          ] p4a_512k_prefill.nsys-rep[1/1] [2%                          ] p4a_512k_prefill.nsys-rep[1/1] [5%                          ] p4a_512k_prefill.nsys-rep[1/1] [6%                          ] p4a_512k_prefill.nsys-rep[1/1] [7%                          ] p4a_512k_prefill.nsys-rep[1/1] [8%                          ] p4a_512k_prefill.nsys-rep[1/1] [9%                          ] p4a_512k_prefill.nsys-rep[1/1] [10%                         ] p4a_512k_prefill.nsys-rep[1/1] [11%                         ] p4a_512k_prefill.nsys-rep[1/1] [12%                         ] p4a_512k_prefill.nsys-rep[1/1] [13%                         ] p4a_512k_prefill.nsys-rep[1/1] [14%                         ] p4a_512k_prefill.nsys-rep[1/1] [=15%                        ] p4a_512k_prefill.nsys-rep[1/1] [=16%                        ] p4a_512k_prefill.nsys-rep[1/1] [=17%                        ] p4a_512k_prefill.nsys-rep[1/1] [==18%                       ] p4a_512k_prefill.nsys-rep[1/1] [==19%                       ] p4a_512k_prefill.nsys-rep[1/1] [==20%                       ] p4a_512k_prefill.nsys-rep[1/1] [=======================93%  ] p4a_512k_prefill.nsys-rep[1/1] [=======================96%  ] p4a_512k_prefill.nsys-rep[1/1] [========================98% ] p4a_512k_prefill.nsys-rep[1/1] [========================100%] p4a_512k_prefill.nsys-rep[1/1] [========================100%] p4a_512k_prefill.nsys-rep
+Generated:
+	/prof/p4a_512k_prefill.nsys-rep
+P4A_512K_PREFILL: wall=36.054s in=493934 out=6 pf_tps=13699.7
+=== CAPTURE 4B: 512K WARM DECODE (T=0.6 eager 40L B=6 AT 512K + warm steps) ===
+Generating '/tmp/nsys-root/nsys-report-c0d7.qdstrm'
+[1/1] [0%                          ] p4b_512k_decode.nsys-rep[1/1] [0%                          ] p4b_512k_decode.nsys-rep[1/1] [1%                          ] p4b_512k_decode.nsys-rep[1/1] [2%                          ] p4b_512k_decode.nsys-rep[1/1] [5%                          ] p4b_512k_decode.nsys-rep[1/1] [8%                          ] p4b_512k_decode.nsys-rep[1/1] [13%                         ] p4b_512k_decode.nsys-rep[1/1] [=17%                        ] p4b_512k_decode.nsys-rep[1/1] [==19%                       ] p4b_512k_decode.nsys-rep[1/1] [==20%                       ] p4b_512k_decode.nsys-rep[1/1] [=======================93%  ] p4b_512k_decode.nsys-rep[1/1] [=======================96%  ] p4b_512k_decode.nsys-rep[1/1] [========================98% ] p4b_512k_decode.nsys-rep[1/1] [========================100%] p4b_512k_decode.nsys-rep[1/1] [========================100%] p4b_512k_decode.nsys-rep
+Generated:
+	/prof/p4b_512k_decode.nsys-rep
+P4B_512K_DECODE: wall=1.134s in=493941 cached=493918 out=237 tps=209.1
+=== EXPORTING ALL 6 NSYS TRACES TO SQLITE ===
+Processing 8647 events: 
+Processing 32564 events: 
+Processing 47007 events: 
+Processing 336691 events: 
+Processing 2773631 events: 
+Processing 61649 events: 
+ALL_NSYS_DONE
