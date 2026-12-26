@@ -612,191 +612,297 @@ __device__ __forceinline__ void hc_cp_async_wait() {
     asm volatile("cp.async.wait_group %0;\n" :: "n"(N));
 }
 
-__device__ __forceinline__ void hc_tf32_split3(float w, uint32_t& b0, uint32_t& b1, uint32_t& b2) {
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(b0) : "f"(w));
-    float r1 = w - __uint_as_float(b0);
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(b1) : "f"(r1));
-    float r2 = r1 - __uint_as_float(b1);
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(b2) : "f"(r2));
+__device__ __forceinline__ void hc_bf16_split3_pair(float w0, float w1, uint32_t& u0, uint32_t& u1, uint32_t& u2) {
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(w0, w1);
+    float2 f0 = __bfloat1622float2(b0);
+    float r1x = w0 - f0.x, r1y = w1 - f0.y;
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(r1x, r1y);
+    float2 f1 = __bfloat1622float2(b1);
+    float r2x = r1x - f1.x, r2y = r1y - f1.y;
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(r2x, r2y);
+    u0 = *reinterpret_cast<const uint32_t*>(&b0);
+    u1 = *reinterpret_cast<const uint32_t*>(&b1);
+    u2 = *reinterpret_cast<const uint32_t*>(&b2);
 }
 
-__device__ __forceinline__ void hc_mma_m16n8k8_tf32(
+__device__ __forceinline__ void hc_mma_m16n8k16_bf16_f32(
     float& d0, float& d1, float& d2, float& d3,
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
     uint32_t b0, uint32_t b1) {
     asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-// Fast Large-M (M >= 32, hc_mult == 4, hc_dim % 256 == 0) Exact-FP32 Tensor Core HC Mixes + Sum-of-Squares!
-// - Lossless 3-term Ozaki TF32 decomposition (w = b0 + b1 + b2 exact to all 23 FP32 mantissa bits;
-//   BF16 x_hc has 7 explicit mantissa bits <= 10 TF32 bits -> 100% exact in TF32 with zero quantization!)
-// - Executes [16, 20480] x [24, 20480]^T on Blackwell SM103 TF32 Tensor Cores (mma.sync.m16n8k8.tf32)
-//   at HBM3e bandwidth ceiling instead of scalar FP32 CUDA cores (~5-6x faster, 0 spills, 16.5 KiB SMEM)!
-__global__ void __launch_bounds__(256, 3) hc_mixes_dot_sq_m16_kernel(
+__device__ __forceinline__ void hc_ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void hc_ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr));
+}
+
+// SM120 Native BF16 Tensor Core (m16n8k16 + ldmatrix) Exact-FP32 (3-term lossless Ozaki BF16) HC Mixes!
+// - M_TILE = 128 (256t = 8 warps) or M_TILE = 64 (128t = 4 warps): 1 warp/16 tokens -> ZERO inter-warp reduction!
+// - Decomposes FP32 hc_fn[24, hc_dim] losslessly into 3 BF16 terms (b0 + b1 + b2 == w to all 23 mantissa bits)
+//   loaded via 100%-coalesced 256-bit ld.global.nc.v8.f32 (96 threads = exact 3 warps, 0 divergence, 8x less L2
+//   traffic vs M=16!) with L2 latency hidden behind the 18 BF16 MMAs!
+// - Accumulates term 0 in c_hi[3][4] and terms 1+2 in c_lo[3][4]: since |b2| <= 2^-8 |b1| always, c_lo retains
+//   >=16 bits of b2 (= 32 bits of w total, 9 bits beyond FP32!) while saving 12 live regs (0B spills at 3 CTAs/SM!).
+// - XOR-swizzled double-buffered SMEM (col_u4 ^ ((row >> 1) & 3)): 0-way bank conflicts for cp.async, s_b stores,
+//   AND ldmatrix, in only 25.0 KiB (M_TILE=128 -> 3 CTAs/SM in 100 KiB SMEM) / 17.0 KiB (M_TILE=64)!
+// - Single __syncthreads() per K_CHUNK=32 iteration with 100% overlapped cp.async & coalesced SPLIT_MAJOR epilogue.
+template <int M_TILE>
+__global__ void __launch_bounds__(M_TILE * 2, 3) hc_mixes_dot_sq_sm120_kernel(
     const uint16_t* __restrict__ x_hc, // [n_tokens, hc_dim] BF16
     const float* __restrict__ hc_fn,   // [24, hc_dim] F32
-    float* __restrict__ partials,      // [n_tokens, 25, k_splits] F32 (row 24 = sq!)
+    float* __restrict__ partials,      // [k_splits, n_tokens, 25] F32 (SPLIT_MAJOR, row 24 = sq!)
     int n_tokens,
     int hc_dim,
     int k_splits) {
-    int split = blockIdx.x;
-    int tok_base = static_cast<int>(blockIdx.y) * 16;
-    int tok_cnt = min(16, n_tokens - tok_base);
+    static_assert(M_TILE == 128 || M_TILE == 64, "M_TILE must be 64 or 128");
+    constexpr int N_THREADS = M_TILE * 2;
+    constexpr int HALF_M = M_TILE / 2;
+
+    const int split = static_cast<int>(blockIdx.x);
+    const int tok_base = static_cast<int>(blockIdx.y) * M_TILE;
+    const int tok_cnt = min(M_TILE, n_tokens - tok_base);
     if (tok_cnt <= 0) return;
 
-    int tid = threadIdx.x;
-    int warp = tid >> 5;  // 0..7 -> splits K_CHUNK=256 into 8 x 32-elem slices
-    int lane = tid & 31;
-    int gid = lane >> 2;  // 0..7
-    int tid4 = lane & 3;  // 0..3
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;  // 0..7 (M_TILE=128) or 0..3 (M_TILE=64), 1 warp per 16 tokens
+    const int lane = tid & 31;
+    const int gid = lane >> 2;  // 0..7
+    const int tid4 = lane & 3;  // 0..3
 
-    int num_k_tiles = hc_dim >> 8; // K_CHUNK = 256 BF16 = 32 uint4s
-    int tiles_per_split = (num_k_tiles + k_splits - 1) / k_splits;
-    int t_start = split * tiles_per_split;
-    int t_end = min(t_start + tiles_per_split, num_k_tiles);
+    const int num_k_tiles = hc_dim >> 5; // K_CHUNK = 32 BF16 = 4 uint4s
+    const int tiles_per_split = (num_k_tiles + k_splits - 1) / k_splits;
+    const int t_start = split * tiles_per_split;
+    const int t_end = min(t_start + tiles_per_split, num_k_tiles);
 
     if (t_start >= t_end) {
-        int tot = tok_cnt * 25;
-        for (int idx = tid; idx < tot; idx += 256) {
-            int m = idx / 25;
-            int r = idx - m * 25;
-            partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = 0.0f;
-        }
+        float* p_dst = partials + (static_cast<size_t>(split) * n_tokens + tok_base) * 25;
+        const int tot = tok_cnt * 25;
+        for (int idx = tid; idx < tot; idx += N_THREADS) p_dst[idx] = 0.0f;
         return;
     }
 
-    union alignas(16) HcSmem {
-        uint16_t s_x[2][16][264]; // 16,896 B (528B stride = 16B aligned & bank-conflict-free!)
-        float    s_red[8][16][25]; // 12,800 B (reused after K-loop!)
+    union alignas(16) HcSm120Smem {
+        struct {
+            uint4 s_x[2][M_TILE][4]; // 16,384 B (M_TILE=128) / 8,192 B (M_TILE=64)
+            uint4 s_b[2][72][4];     //  9,216 B (3 Ozaki terms x 24 rows x 32 BF16)
+        } k;
+        float s_out[M_TILE][25];     // 12,800 B (M_TILE=128) / 6,400 B (M_TILE=64), reused after K-loop
     };
-    __shared__ HcSmem sm;
+    __shared__ HcSm120Smem sm;
 
-    int hc_dim8 = hc_dim >> 3;
+    // 100%-coalesced async x_hc load mapping: 4 uint4s (64B) per row, 2 rows per thread
+    const int k4 = tid & 3;        // 0..3
+    const int r_sub = tid >> 2;    // 0..HALF_M-1
+    const int x_col_swz = k4 ^ ((r_sub >> 1) & 3); // invariant across +HALF_M (HALF_M % 8 == 0)
+    const size_t hc_dim8 = static_cast<size_t>(hc_dim >> 3);
     const uint4* x4_base = reinterpret_cast<const uint4*>(x_hc);
-    int m_ld0 = warp;     // 0..7
-    int m_ld1 = warp + 8; // 8..15
-    const uint4* x_ptr0 = (m_ld0 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + m_ld0) * hc_dim8 + lane) : nullptr;
-    const uint4* x_ptr1 = (m_ld1 < tok_cnt) ? (x4_base + static_cast<size_t>(tok_base + m_ld1) * hc_dim8 + lane) : nullptr;
+    const size_t x_init_koff = static_cast<size_t>(t_start) << 2;
+    const uint4* x_p0 = (r_sub < tok_cnt)
+        ? (x4_base + static_cast<size_t>(tok_base + r_sub) * hc_dim8 + x_init_koff + k4)
+        : nullptr;
+    const uint4* x_p1 = (r_sub + HALF_M < tok_cnt)
+        ? (x4_base + static_cast<size_t>(tok_base + r_sub + HALF_M) * hc_dim8 + x_init_koff + k4)
+        : nullptr;
 
-    auto issue_x = [&](int kt, int stg) {
-        size_t koff = static_cast<size_t>(kt) << 5;
-        if (x_ptr0 != nullptr) hc_cp_async_16(&sm.s_x[stg][m_ld0][lane * 8], x_ptr0 + koff);
-        if (x_ptr1 != nullptr) hc_cp_async_16(&sm.s_x[stg][m_ld1][lane * 8], x_ptr1 + koff);
+    if (tok_cnt < M_TILE) {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        if (r_sub >= tok_cnt) {
+            sm.k.s_x[0][r_sub][x_col_swz] = z4;
+            sm.k.s_x[1][r_sub][x_col_swz] = z4;
+        }
+        if (r_sub + HALF_M >= tok_cnt) {
+            sm.k.s_x[0][r_sub + HALF_M][x_col_swz] = z4;
+            sm.k.s_x[1][r_sub + HALF_M][x_col_swz] = z4;
+        }
+    }
+
+    // 100%-coalesced 256-bit hc_fn load mapping: 24 rows x 4 groups of 8 floats (128B exact cache line/row)
+    const int fn_row = tid >> 2;   // 0..23 active (tid < 96 -> exact 3 warps, 0 divergence!)
+    const int fn_k8 = tid & 3;     // 0..3
+    const int b_col_wr = fn_k8 ^ ((fn_row >> 1) & 3); // invariant across +24 and +48 (24 % 8 == 0)
+    const float* fn_p = (tid < 96)
+        ? (hc_fn + static_cast<size_t>(fn_row) * hc_dim + (static_cast<size_t>(t_start) << 5) + fn_k8 * 8)
+        : nullptr;
+
+    auto issue_x_adv = [&](int stg) {
+        if (x_p0 != nullptr) {
+            hc_cp_async_16(&sm.k.s_x[stg][r_sub][x_col_swz], x_p0);
+            x_p0 += 4;
+        }
+        if (x_p1 != nullptr) {
+            hc_cp_async_16(&sm.k.s_x[stg][r_sub + HALF_M][x_col_swz], x_p1);
+            x_p1 += 4;
+        }
         hc_cp_async_commit();
     };
 
-    if (tok_cnt < 16) {
-        uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
-        if (m_ld0 >= tok_cnt) {
-            *reinterpret_cast<uint4*>(&sm.s_x[0][m_ld0][lane * 8]) = z4;
-            *reinterpret_cast<uint4*>(&sm.s_x[1][m_ld0][lane * 8]) = z4;
-        }
-        if (m_ld1 >= tok_cnt) {
-            *reinterpret_cast<uint4*>(&sm.s_x[0][m_ld1][lane * 8]) = z4;
-            *reinterpret_cast<uint4*>(&sm.s_x[1][m_ld1][lane * 8]) = z4;
-        }
+    auto split_store_b = [&](int stg,
+                             float w0, float w1, float w2, float w3,
+                             float w4, float w5, float w6, float w7) {
+        uint4 b0, b1, b2;
+        hc_bf16_split3_pair(w0, w1, b0.x, b1.x, b2.x);
+        hc_bf16_split3_pair(w2, w3, b0.y, b1.y, b2.y);
+        hc_bf16_split3_pair(w4, w5, b0.z, b1.z, b2.z);
+        hc_bf16_split3_pair(w6, w7, b0.w, b1.w, b2.w);
+        sm.k.s_b[stg][fn_row +  0][b_col_wr] = b0;
+        sm.k.s_b[stg][fn_row + 24][b_col_wr] = b1;
+        sm.k.s_b[stg][fn_row + 48][b_col_wr] = b2;
+    };
+
+    // Prologue: load first K-tile (t_start) into stage 0
+    issue_x_adv(0);
+    if (fn_p != nullptr) {
+        float w0, w1, w2, w3, w4, w5, w6, w7;
+        asm volatile(
+            "ld.global.nc.v8.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];\n"
+            : "=f"(w0), "=f"(w1), "=f"(w2), "=f"(w3), "=f"(w4), "=f"(w5), "=f"(w6), "=f"(w7)
+            : "l"(fn_p));
+        fn_p += 32;
+        split_store_b(0, w0, w1, w2, w3, w4, w5, w6, w7);
     }
 
-    issue_x(t_start, 0);
+    // Loop-invariant ldmatrix swizzled indices (0-way bank conflicts!)
+    const int m_base = warp * 16;
+    const int a_row = m_base + (lane & 15);
+    const int a_swz = (a_row >> 1) & 3;
+    const int a_col0 = (0 | (lane >> 4)) ^ a_swz;
+    const int a_col1 = (2 | (lane >> 4)) ^ a_swz;
 
-    float d0_0 = 0.0f, d0_1 = 0.0f, d0_2 = 0.0f, d0_3 = 0.0f;
-    float d1_0 = 0.0f, d1_1 = 0.0f, d1_2 = 0.0f, d1_3 = 0.0f;
-    float d2_0 = 0.0f, d2_1 = 0.0f, d2_2 = 0.0f, d2_3 = 0.0f;
-    float sq_lo = 0.0f, sq_hi = 0.0f;
+    const int mat = lane >> 3;                          // 0..3
+    const int b4_lrow = (lane & 7) + ((mat >> 1) << 3); // mat 0,1 -> 0..7; mat 2,3 -> 8..15
+    const int b2_lrow = 64 + (lane & 7);                // rows 64..71 (valid on all 32 lanes)
+    const int b_swz = (lane & 7) >> 1;                  // == ((row >> 1) & 3) for every 8-row aligned tile
+    const int b_col0 = (0 | (mat & 1)) ^ b_swz;
+    const int b_col1 = (2 | (mat & 1)) ^ b_swz;
 
-    const float* fn_b0 = hc_fn + static_cast<size_t>(gid) * hc_dim;
-    const float* fn_b1 = hc_fn + static_cast<size_t>(8 + gid) * hc_dim;
-    const float* fn_b2 = hc_fn + static_cast<size_t>(16 + gid) * hc_dim;
+    float c_hi[3][4] = {};
+    float c_lo[3][4] = {};
+    float2 sq_lo_2 = make_float2(0.0f, 0.0f);
+    float2 sq_hi_2 = make_float2(0.0f, 0.0f);
 
-    int n_iters = t_end - t_start;
+    const int n_iters = t_end - t_start;
     for (int it = 0; it < n_iters; ++it) {
-        int stg = it & 1;
-        int kt = t_start + it;
-        if (it + 1 < n_iters) {
-            issue_x(kt + 1, stg ^ 1);
-            hc_cp_async_wait<1>();
-        } else {
-            hc_cp_async_wait<0>();
-        }
+        const int stg = it & 1;
+        const int nxt = stg ^ 1;
+        // Single barrier/iter: guarantees (1) stage `stg` ready to read, (2) all warps done reading `nxt` in it-1!
+        hc_cp_async_wait<0>();
         __syncthreads();
 
-        int k_tile_base = kt << 8;
+        const bool has_next = (it + 1 < n_iters);
+        float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+        float w4 = 0.0f, w5 = 0.0f, w6 = 0.0f, w7 = 0.0f;
+        if (has_next) {
+            issue_x_adv(nxt);
+            if (fn_p != nullptr) {
+                // Issue 256-bit hc_fn load BEFORE MMAs so L2 latency is hidden behind all 18 Tensor Core MMAs!
+                asm volatile(
+                    "ld.global.nc.v8.f32 {%0, %1, %2, %3, %4, %5, %6, %7}, [%8];\n"
+                    : "=f"(w0), "=f"(w1), "=f"(w2), "=f"(w3), "=f"(w4), "=f"(w5), "=f"(w6), "=f"(w7)
+                    : "l"(fn_p));
+                fn_p += 32;
+            }
+        }
+
 #pragma unroll
-        for (int ks = 0; ks < 4; ++ks) {
-            int lk = (warp << 5) + (ks << 3);
-            int gk = k_tile_base + lk;
+        for (int ks = 0; ks < 2; ++ks) {
+            const int ac = (ks == 0) ? a_col0 : a_col1;
+            const int bc = (ks == 0) ? b_col0 : b_col1;
+            uint32_t a0, a1, a2, a3;
+            uint32_t b0, b1, b2, b3;
 
-            float fa0 = __bfloat162float(__ushort_as_bfloat16(sm.s_x[stg][gid][lk + tid4]));
-            float fa1 = __bfloat162float(__ushort_as_bfloat16(sm.s_x[stg][gid + 8][lk + tid4]));
-            float fa2 = __bfloat162float(__ushort_as_bfloat16(sm.s_x[stg][gid][lk + 4 + tid4]));
-            float fa3 = __bfloat162float(__ushort_as_bfloat16(sm.s_x[stg][gid + 8][lk + 4 + tid4]));
-            sq_lo = fmaf(fa0, fa0, fmaf(fa2, fa2, sq_lo));
-            sq_hi = fmaf(fa1, fa1, fmaf(fa3, fa3, sq_hi));
+            hc_ldmatrix_x4(a0, a1, a2, a3, &sm.k.s_x[stg][a_row][ac]);
 
-            uint32_t a0 = __float_as_uint(fa0);
-            uint32_t a1 = __float_as_uint(fa1);
-            uint32_t a2 = __float_as_uint(fa2);
-            uint32_t a3 = __float_as_uint(fa3);
+            // Tile 0 (term 0, N 0..7 -> c_hi[0]) + Tile 1 (term 0, N 8..15 -> c_hi[1])
+            hc_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][0 + b4_lrow][bc]);
+            hc_mma_m16n8k16_bf16_f32(c_hi[0][0], c_hi[0][1], c_hi[0][2], c_hi[0][3], a0, a1, a2, a3, b0, b1);
+            hc_mma_m16n8k16_bf16_f32(c_hi[1][0], c_hi[1][1], c_hi[1][2], c_hi[1][3], a0, a1, a2, a3, b2, b3);
 
-            uint32_t b0_0, b0_1, b0_2, b1_0, b1_1, b1_2;
-            hc_tf32_split3(__ldg(fn_b0 + gk + tid4), b0_0, b0_1, b0_2);
-            hc_tf32_split3(__ldg(fn_b0 + gk + 4 + tid4), b1_0, b1_1, b1_2);
-            hc_mma_m16n8k8_tf32(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_0, b1_0);
-            hc_mma_m16n8k8_tf32(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_1, b1_1);
-            hc_mma_m16n8k8_tf32(d0_0, d0_1, d0_2, d0_3, a0, a1, a2, a3, b0_2, b1_2);
+            // Dual-issue row gid sum-of-squares on FMA pipe while Tensor Cores execute
+            {
+                float2 fa0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0));
+                float2 fa2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2));
+                sq_lo_2 = nr_fma_f32x2(fa0, fa0, nr_fma_f32x2(fa2, fa2, sq_lo_2));
+            }
 
-            hc_tf32_split3(__ldg(fn_b1 + gk + tid4), b0_0, b0_1, b0_2);
-            hc_tf32_split3(__ldg(fn_b1 + gk + 4 + tid4), b1_0, b1_1, b1_2);
-            hc_mma_m16n8k8_tf32(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b0_0, b1_0);
-            hc_mma_m16n8k8_tf32(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b0_1, b1_1);
-            hc_mma_m16n8k8_tf32(d1_0, d1_1, d1_2, d1_3, a0, a1, a2, a3, b0_2, b1_2);
+            // Tile 2 (term 0, N 16..23 -> c_hi[2]) + Tile 3 (term 1, N 0..7 -> c_lo[0])
+            hc_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][16 + b4_lrow][bc]);
+            hc_mma_m16n8k16_bf16_f32(c_hi[2][0], c_hi[2][1], c_hi[2][2], c_hi[2][3], a0, a1, a2, a3, b0, b1);
+            hc_mma_m16n8k16_bf16_f32(c_lo[0][0], c_lo[0][1], c_lo[0][2], c_lo[0][3], a0, a1, a2, a3, b2, b3);
 
-            hc_tf32_split3(__ldg(fn_b2 + gk + tid4), b0_0, b0_1, b0_2);
-            hc_tf32_split3(__ldg(fn_b2 + gk + 4 + tid4), b1_0, b1_1, b1_2);
-            hc_mma_m16n8k8_tf32(d2_0, d2_1, d2_2, d2_3, a0, a1, a2, a3, b0_0, b1_0);
-            hc_mma_m16n8k8_tf32(d2_0, d2_1, d2_2, d2_3, a0, a1, a2, a3, b0_1, b1_1);
-            hc_mma_m16n8k8_tf32(d2_0, d2_1, d2_2, d2_3, a0, a1, a2, a3, b0_2, b1_2);
+            // Dual-issue row gid+8 sum-of-squares on FMA pipe while Tensor Cores execute
+            {
+                float2 fa1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1));
+                float2 fa3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a3));
+                sq_hi_2 = nr_fma_f32x2(fa1, fa1, nr_fma_f32x2(fa3, fa3, sq_hi_2));
+            }
+
+            // Tile 4 (term 1, N 8..15 -> c_lo[1]) + Tile 5 (term 1, N 16..23 -> c_lo[2])
+            hc_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][32 + b4_lrow][bc]);
+            hc_mma_m16n8k16_bf16_f32(c_lo[1][0], c_lo[1][1], c_lo[1][2], c_lo[1][3], a0, a1, a2, a3, b0, b1);
+            hc_mma_m16n8k16_bf16_f32(c_lo[2][0], c_lo[2][1], c_lo[2][2], c_lo[2][3], a0, a1, a2, a3, b2, b3);
+
+            // Tile 6 (term 2, N 0..7 -> c_lo[0]) + Tile 7 (term 2, N 8..15 -> c_lo[1])
+            hc_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][48 + b4_lrow][bc]);
+            hc_mma_m16n8k16_bf16_f32(c_lo[0][0], c_lo[0][1], c_lo[0][2], c_lo[0][3], a0, a1, a2, a3, b0, b1);
+            hc_mma_m16n8k16_bf16_f32(c_lo[1][0], c_lo[1][1], c_lo[1][2], c_lo[1][3], a0, a1, a2, a3, b2, b3);
+
+            // Tile 8 (term 2, N 16..23 -> c_lo[2])
+            hc_ldmatrix_x2(b0, b1, &sm.k.s_b[stg][b2_lrow][bc]);
+            hc_mma_m16n8k16_bf16_f32(c_lo[2][0], c_lo[2][1], c_lo[2][2], c_lo[2][3], a0, a1, a2, a3, b0, b1);
         }
-        __syncthreads();
+
+        if (has_next && fn_p != nullptr) {
+            split_store_b(nxt, w0, w1, w2, w3, w4, w5, w6, w7);
+        }
     }
 
+    // Intra-warp reduction of sum-of-squares across tid4=0..3 (zero inter-warp reduction!)
+    float sq_lo = sq_lo_2.x + sq_lo_2.y;
+    float sq_hi = sq_hi_2.x + sq_hi_2.y;
     sq_lo += __shfl_xor_sync(0xFFFFFFFFu, sq_lo, 1);
     sq_lo += __shfl_xor_sync(0xFFFFFFFFu, sq_lo, 2);
     sq_hi += __shfl_xor_sync(0xFFFFFFFFu, sq_hi, 1);
     sq_hi += __shfl_xor_sync(0xFFFFFFFFu, sq_hi, 2);
 
-    sm.s_red[warp][gid][tid4 * 2]          = d0_0;
-    sm.s_red[warp][gid][tid4 * 2 + 1]      = d0_1;
-    sm.s_red[warp][gid + 8][tid4 * 2]      = d0_2;
-    sm.s_red[warp][gid + 8][tid4 * 2 + 1]  = d0_3;
-    sm.s_red[warp][gid][8 + tid4 * 2]      = d1_0;
-    sm.s_red[warp][gid][8 + tid4 * 2 + 1]  = d1_1;
-    sm.s_red[warp][gid + 8][8 + tid4 * 2]  = d1_2;
-    sm.s_red[warp][gid + 8][8 + tid4 * 2 + 1] = d1_3;
-    sm.s_red[warp][gid][16 + tid4 * 2]     = d2_0;
-    sm.s_red[warp][gid][16 + tid4 * 2 + 1] = d2_1;
-    sm.s_red[warp][gid + 8][16 + tid4 * 2] = d2_2;
-    sm.s_red[warp][gid + 8][16 + tid4 * 2 + 1] = d2_3;
+    // Drain all K-loop SMEM reads before reusing aliased union buffer sm.s_out
+    __syncthreads();
+
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        sm.s_out[m_base + gid][g * 8 + tid4 * 2]          = c_hi[g][0] + c_lo[g][0];
+        sm.s_out[m_base + gid][g * 8 + tid4 * 2 + 1]      = c_hi[g][1] + c_lo[g][1];
+        sm.s_out[m_base + gid + 8][g * 8 + tid4 * 2]      = c_hi[g][2] + c_lo[g][2];
+        sm.s_out[m_base + gid + 8][g * 8 + tid4 * 2 + 1]  = c_hi[g][3] + c_lo[g][3];
+    }
     if (tid4 == 0) {
-        sm.s_red[warp][gid][24] = sq_lo;
-        sm.s_red[warp][gid + 8][24] = sq_hi;
+        sm.s_out[m_base + gid][24]     = sq_lo;
+        sm.s_out[m_base + gid + 8][24] = sq_hi;
     }
     __syncthreads();
 
-    int tot = tok_cnt * 25;
-    for (int idx = tid; idx < tot; idx += 256) {
-        int m = idx / 25;
-        int r = idx - m * 25;
-        float sum = (sm.s_red[0][m][r] + sm.s_red[1][m][r])
-                  + (sm.s_red[2][m][r] + sm.s_red[3][m][r])
-                  + (sm.s_red[4][m][r] + sm.s_red[5][m][r])
-                  + (sm.s_red[6][m][r] + sm.s_red[7][m][r]);
-        partials[(static_cast<size_t>(tok_base + m) * 25 + r) * k_splits + split] = sum;
-    }
+    // 100%-coalesced SPLIT_MAJOR epilogue store to partials[split, tok_base..tok_base+tok_cnt, 25]
+    float* p_dst = partials + (static_cast<size_t>(split) * n_tokens + tok_base) * 25;
+    const int tot_out = tok_cnt * 25;
+    const float* s_flat = &sm.s_out[0][0];
+    for (int idx = tid; idx < tot_out; idx += N_THREADS) p_dst[idx] = s_flat[idx];
 }
 
 #ifdef DS_ENABLE_TCGEN05
@@ -868,19 +974,6 @@ __device__ __forceinline__ void htc_ld8(float o[8], uint32_t a) {
           "=f"(o[4]), "=f"(o[5]), "=f"(o[6]), "=f"(o[7])
         : "r"(a));
     asm volatile("tcgen05.wait::ld.sync.aligned;\n" ::: "memory");
-}
-
-__device__ __forceinline__ void hc_bf16_split3_pair(float w0, float w1, uint32_t& u0, uint32_t& u1, uint32_t& u2) {
-    __nv_bfloat162 b0 = __floats2bfloat162_rn(w0, w1);
-    float2 f0 = __bfloat1622float2(b0);
-    float r1x = w0 - f0.x, r1y = w1 - f0.y;
-    __nv_bfloat162 b1 = __floats2bfloat162_rn(r1x, r1y);
-    float2 f1 = __bfloat1622float2(b1);
-    float r2x = r1x - f1.x, r2y = r1y - f1.y;
-    __nv_bfloat162 b2 = __floats2bfloat162_rn(r2x, r2y);
-    u0 = *reinterpret_cast<const uint32_t*>(&b0);
-    u1 = *reinterpret_cast<const uint32_t*>(&b1);
-    u2 = *reinterpret_cast<const uint32_t*>(&b2);
 }
 
 __device__ __forceinline__ void htc_cp_async_ca_16(void* smem_ptr, const void* glob_ptr) {
@@ -6076,13 +6169,31 @@ int ds_hc_mixes_sinkhorn_bf16(
             n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
         return static_cast<int>(cudaGetLastError());
     }
-#endif
-    if (n_tokens >= 17 && n_tokens <= 8192 && hc_mult == 4 && (hc_dim & 255) == 0) {
-        int k_splits = (n_tokens <= 256) ? 8 : (n_tokens <= 512) ? 5 : 4;
-        dim3 dot_grid(k_splits, (n_tokens + 15) / 16);
-        hc_mixes_dot_sq_m16_kernel<<<dot_grid, 256, 0, st>>>(
+#else
+    if (n_tokens >= 128 && n_tokens <= 8192 && hc_mult == 4 && hc_dim > 0 && (hc_dim & 31) == 0
+        && (reinterpret_cast<uintptr_t>(hc_fn) & 31ULL) == 0ULL) {
+        int n_m_tiles = (n_tokens + 127) >> 7;
+        int max_k_tiles = hc_dim >> 5;
+        // 564 = 3 CTAs/SM x 188 SM120 SMs (0 tail wave; e.g. M=4096 -> 17 x 32 = 544 CTAs)
+        int k_splits = min(HC_MAX_SPLITS, min(max_k_tiles, max(1, 564 / n_m_tiles)));
+        dim3 dot_grid(k_splits, n_m_tiles);
+        hc_mixes_dot_sq_sm120_kernel<128><<<dot_grid, 256, 0, st>>>(
             x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
-        hc_sinkhorn_finalize_fast_kernel<false><<<(n_tokens + 3) / 4, 128, 0, st>>>(
+        hc_sinkhorn_finalize_fast_kernel<true><<<(n_tokens + 3) / 4, 128, 0, st>>>(
+            partials, hc_scale, hc_base, out_pre, out_post, out_comb,
+            n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
+        return static_cast<int>(cudaGetLastError());
+    }
+#endif
+    if (n_tokens >= 17 && n_tokens <= 8192 && hc_mult == 4 && hc_dim > 0 && (hc_dim & 31) == 0
+        && (reinterpret_cast<uintptr_t>(hc_fn) & 31ULL) == 0ULL) {
+        int n_m_tiles = (n_tokens + 63) >> 6;
+        int max_k_tiles = hc_dim >> 5;
+        int k_splits = min(HC_MAX_SPLITS, min(max_k_tiles, max(1, 564 / n_m_tiles)));
+        dim3 dot_grid(k_splits, n_m_tiles);
+        hc_mixes_dot_sq_sm120_kernel<64><<<dot_grid, 128, 0, st>>>(
+            x_hc, hc_fn, partials, n_tokens, hc_dim, k_splits);
+        hc_sinkhorn_finalize_fast_kernel<true><<<(n_tokens + 3) / 4, 128, 0, st>>>(
             partials, hc_scale, hc_base, out_pre, out_post, out_comb,
             n_tokens, hc_dim, k_splits, sinkhorn_iters, norm_eps, hc_eps);
         return static_cast<int>(cudaGetLastError());

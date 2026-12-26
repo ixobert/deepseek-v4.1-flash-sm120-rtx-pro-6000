@@ -13362,6 +13362,294 @@ mod tests {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "test helper takes all explicit HC mixes inputs and hyper-parameters"
+    )]
+    fn hc_mixes_cpu_ref_tok(
+        x_hc_tok: &[u16],
+        hc_fn: &[f32],
+        hc_scale: &[f32; 3],
+        hc_base: &[f32; 24],
+        hc_dim: usize,
+        sinkhorn_iters: usize,
+        norm_eps: f64,
+        hc_eps: f64,
+    ) -> ([f32; 4], [f32; 4], [f32; 16]) {
+        let mut sq = 0.0f64;
+        for &bits in &x_hc_tok[..hc_dim] {
+            let v = f64::from(bf16::from_bits(bits).to_f32());
+            sq += v * v;
+        }
+        let hc_dim_f64 = f64::from(u32::try_from(hc_dim).expect("hc_dim fits u32"));
+        let rsqrt_val = 1.0f64 / (sq / hc_dim_f64 + norm_eps).sqrt();
+
+        let mut mixes = [0.0f64; 24];
+        for (row, dst) in mixes.iter_mut().enumerate() {
+            let fn_row = &hc_fn[row * hc_dim..(row + 1) * hc_dim];
+            let mut acc = 0.0f64;
+            for (&xb, &w) in x_hc_tok[..hc_dim].iter().zip(fn_row.iter()) {
+                acc += f64::from(bf16::from_bits(xb).to_f32()) * f64::from(w);
+            }
+            *dst = acc;
+        }
+
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            reason = "FP64 reference result explicitly rounded to f32 for comparison against GPU f32 output"
+        )]
+        let f64_to_f32 = |v: f64| -> f32 { v as f32 };
+
+        let mut out_pre = [0.0f32; 4];
+        for (i, dst) in out_pre.iter_mut().enumerate() {
+            let p = mixes[i] * rsqrt_val * f64::from(hc_scale[0]) + f64::from(hc_base[i]);
+            let val = 1.0f64 / (1.0f64 + (-p).exp()) + hc_eps;
+            *dst = f64_to_f32(val);
+        }
+        let mut out_post = [0.0f32; 4];
+        for (i, dst) in out_post.iter_mut().enumerate() {
+            let q = mixes[4 + i] * rsqrt_val * f64::from(hc_scale[1]) + f64::from(hc_base[4 + i]);
+            let val = 2.0f64 / (1.0f64 + (-q).exp());
+            *dst = f64_to_f32(val);
+        }
+
+        let mut comb = [0.0f64; 16];
+        for i in 0..16 {
+            comb[i] =
+                mixes[8 + i] * rsqrt_val * f64::from(hc_scale[2]) + f64::from(hc_base[8 + i]);
+        }
+        for r in 0..4 {
+            let row = &mut comb[r * 4..(r + 1) * 4];
+            let rmax = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut rsum = 0.0f64;
+            for v in row.iter_mut() {
+                *v = (*v - rmax).exp();
+                rsum += *v;
+            }
+            for v in row.iter_mut() {
+                *v = *v / rsum + hc_eps;
+            }
+        }
+        for c in 0..4 {
+            let csum = comb[c] + comb[4 + c] + comb[8 + c] + comb[12 + c];
+            let inv = 1.0f64 / (csum + hc_eps);
+            for r in 0..4 {
+                comb[r * 4 + c] *= inv;
+            }
+        }
+        for _ in 1..sinkhorn_iters {
+            for r in 0..4 {
+                let row = &mut comb[r * 4..(r + 1) * 4];
+                let rsum: f64 = row.iter().sum();
+                let inv = 1.0f64 / (rsum + hc_eps);
+                for v in row.iter_mut() {
+                    *v *= inv;
+                }
+            }
+            for c in 0..4 {
+                let csum = comb[c] + comb[4 + c] + comb[8 + c] + comb[12 + c];
+                let inv = 1.0f64 / (csum + hc_eps);
+                for r in 0..4 {
+                    comb[r * 4 + c] *= inv;
+                }
+            }
+        }
+        let mut out_comb = [0.0f32; 16];
+        for (dst, &v) in out_comb.iter_mut().zip(comb.iter()) {
+            *dst = f64_to_f32(v);
+        }
+        (out_pre, out_post, out_comb)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end GPU exact-parity test for SM120 TC HC mixes and decode fused HC megakernel across all M regimes"
+    )]
+    #[test]
+    fn test_hc_mixes_sm120_and_megakernel_parity() {
+        const DIM: usize = 5120;
+        const HC_MULT: usize = 4;
+        const HC_DIM: usize = DIM * HC_MULT;
+        const SINKHORN_ITERS: usize = 20;
+        const NORM_EPS: f32 = 1e-6;
+        const HC_EPS: f32 = 1e-4;
+        const MAX_M: usize = 4096;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // Deterministic full-23-bit-mantissa FP32 hc_fn (exercises all 3 Ozaki BF16 terms!)
+        let mut hc_fn = vec![0.0f32; 24 * HC_DIM];
+        let mut st = 0x517C_C1B7_2722_0A95u64;
+        for slot in &mut hc_fn {
+            st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            let frac = f32::from(u16::try_from((st >> 48) & 0xFFFF).expect("16b")) * (1.0 / 65536.0)
+                - 0.5;
+            let fine = f32::from(u16::try_from((st >> 32) & 0xFFFF).expect("16b"))
+                * (1.0 / 65536.0)
+                * 1e-3;
+            *slot = f32::midpoint(frac * 0.08, fine);
+        }
+        let hc_scale = [0.17f32, 0.23f32, 0.31f32];
+        let mut hc_base = [0.0f32; 24];
+        for (i, slot) in hc_base.iter_mut().enumerate() {
+            *slot = (sh(i) - 12.0) * 0.05;
+        }
+
+        let mut x_hc = vec![0u16; MAX_M * HC_DIM];
+        for (tok, row) in x_hc.as_chunks_mut::<HC_DIM>().0.iter_mut().enumerate() {
+            let mut s = 0x9E37_79B9_7F4A_7C15u64.wrapping_add(
+                u64::try_from(tok).expect("tok fits u64").wrapping_mul(0xBF58_476D_1CE4_E5B9),
+            );
+            for slot in row.iter_mut() {
+                s = s.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                let u = f32::from(u16::try_from((s >> 48) & 0xFFFF).expect("16b")) * (1.0 / 65536.0)
+                    - 0.5;
+                *slot = bf16::from_f32(u * 2.5).to_bits();
+            }
+        }
+
+        let d_x = DeviceBuf::from_slice(&x_hc, &stream).expect("upload x_hc");
+        let d_fn = DeviceBuf::from_slice(&hc_fn, &stream).expect("upload hc_fn");
+        let d_scale = DeviceBuf::from_slice(&hc_scale, &stream).expect("upload hc_scale");
+        let d_base = DeviceBuf::from_slice(&hc_base, &stream).expect("upload hc_base");
+        let mut d_pre = DeviceBuf::<f32>::alloc(MAX_M * 4).expect("alloc d_pre");
+        let mut d_post = DeviceBuf::<f32>::alloc(MAX_M * 4).expect("alloc d_post");
+        let mut d_comb = DeviceBuf::<f32>::alloc(MAX_M * 16).expect("alloc d_comb");
+
+        // 1. Test ds_hc_mixes_sinkhorn_bf16 across fallback (<17), M_TILE=64 (17..127), and M_TILE=128 (>=128)
+        let prefill_ms: &[usize] = &[1, 16, 17, 32, 64, 65, 127, 128, 129, 255, 512, 4096];
+        for &m in prefill_ms {
+            let m_i32 = i32::try_from(m).expect("m fits i32");
+            check_cuda(
+                // SAFETY: all device buffers have capacity >= MAX_M >= m for DIM=5120, HC_MULT=4.
+                unsafe {
+                    ffi::ds_hc_mixes_sinkhorn_bf16(
+                        d_x.as_ptr(),
+                        d_fn.as_ptr(),
+                        d_scale.as_ptr(),
+                        d_base.as_ptr(),
+                        d_pre.as_mut_ptr(),
+                        d_post.as_mut_ptr(),
+                        d_comb.as_mut_ptr(),
+                        m_i32,
+                        i32::try_from(DIM).expect("dim fits i32"),
+                        i32::try_from(HC_MULT).expect("hc_mult fits i32"),
+                        i32::try_from(SINKHORN_ITERS).expect("iters fits i32"),
+                        NORM_EPS,
+                        HC_EPS,
+                        stream.raw(),
+                    )
+                },
+                "ds_hc_mixes_sinkhorn_bf16",
+            )
+            .expect("launch ds_hc_mixes_sinkhorn_bf16");
+            stream.sync().expect("sync ds_hc_mixes_sinkhorn_bf16");
+
+            let mut h_pre = vec![0.0f32; m * 4];
+            let mut h_post = vec![0.0f32; m * 4];
+            let mut h_comb = vec![0.0f32; m * 16];
+            d_pre.copy_prefix_to_host(&mut h_pre, &stream).expect("copy pre");
+            d_post.copy_prefix_to_host(&mut h_post, &stream).expect("copy post");
+            d_comb.copy_prefix_to_host(&mut h_comb, &stream).expect("copy comb");
+            stream.sync().expect("sync copies");
+
+            let check_toks: Vec<usize> = if m <= 32 {
+                (0..m).collect()
+            } else {
+                vec![0, 1, 15, 16, 31, 32, 63, 64, m / 2, m - 2, m - 1]
+                    .into_iter()
+                    .filter(|&t| t < m)
+                    .collect()
+            };
+            let mut max_err = 0.0f32;
+            for tok in check_toks {
+                let (r_pre, r_post, r_comb) = hc_mixes_cpu_ref_tok(
+                    &x_hc[tok * HC_DIM..(tok + 1) * HC_DIM],
+                    &hc_fn,
+                    &hc_scale,
+                    &hc_base,
+                    HC_DIM,
+                    SINKHORN_ITERS,
+                    f64::from(NORM_EPS),
+                    f64::from(HC_EPS),
+                );
+                for i in 0..4 {
+                    max_err = max_err.max((h_pre[tok * 4 + i] - r_pre[i]).abs());
+                    max_err = max_err.max((h_post[tok * 4 + i] - r_post[i]).abs());
+                }
+                for i in 0..16 {
+                    max_err = max_err.max((h_comb[tok * 16 + i] - r_comb[i]).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "ds_hc_mixes_sinkhorn_bf16 max_err={max_err:.3e} >= 1e-4 for m={m}"
+            );
+        }
+
+        // 2. Test ds_hc_mixes_sinkhorn_fused_bf16 (MEGA_HC_SPLITS=7, warp-shuffle Sinkhorn, hoisted _32)
+        for &m in &[1usize, 5, 6, 8, 9, 16, 24, 32] {
+            let m_i32 = i32::try_from(m).expect("m fits i32");
+            check_cuda(
+                // SAFETY: all device buffers have capacity >= 32 >= m for HC_DIM=20480.
+                unsafe {
+                    ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                        d_x.as_ptr(),
+                        d_fn.as_ptr(),
+                        d_scale.as_ptr(),
+                        d_base.as_ptr(),
+                        d_pre.as_mut_ptr(),
+                        d_post.as_mut_ptr(),
+                        d_comb.as_mut_ptr(),
+                        0,
+                        m_i32,
+                        NORM_EPS,
+                        HC_EPS,
+                        stream.raw(),
+                    )
+                },
+                "ds_hc_mixes_sinkhorn_fused_bf16",
+            )
+            .expect("launch ds_hc_mixes_sinkhorn_fused_bf16");
+            stream.sync().expect("sync ds_hc_mixes_sinkhorn_fused_bf16");
+
+            let mut h_pre = vec![0.0f32; m * 4];
+            let mut h_post = vec![0.0f32; m * 4];
+            let mut h_comb = vec![0.0f32; m * 16];
+            d_pre.copy_prefix_to_host(&mut h_pre, &stream).expect("copy pre");
+            d_post.copy_prefix_to_host(&mut h_post, &stream).expect("copy post");
+            d_comb.copy_prefix_to_host(&mut h_comb, &stream).expect("copy comb");
+            stream.sync().expect("sync copies");
+
+            let mut max_err = 0.0f32;
+            for tok in 0..m {
+                let (r_pre, r_post, r_comb) = hc_mixes_cpu_ref_tok(
+                    &x_hc[tok * HC_DIM..(tok + 1) * HC_DIM],
+                    &hc_fn,
+                    &hc_scale,
+                    &hc_base,
+                    HC_DIM,
+                    SINKHORN_ITERS,
+                    f64::from(NORM_EPS),
+                    f64::from(HC_EPS),
+                );
+                for i in 0..4 {
+                    max_err = max_err.max((h_pre[tok * 4 + i] - r_pre[i]).abs());
+                    max_err = max_err.max((h_post[tok * 4 + i] - r_post[i]).abs());
+                }
+                for i in 0..16 {
+                    max_err = max_err.max((h_comb[tok * 16 + i] - r_comb[i]).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "ds_hc_mixes_sinkhorn_fused_bf16 max_err={max_err:.3e} >= 1e-4 for m={m}"
+            );
+        }
+    }
+
     fn queue_zero_u16(buf: &mut DeviceBuf<u16>, stream: &CudaStream) -> Result<()> {
         let len = buf.len();
         check_cuda(
