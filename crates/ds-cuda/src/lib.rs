@@ -13338,6 +13338,7 @@ mod tests {
         // - topk=64, m=1,6,16, H=16,64 -> splitkv_stage1
         // - topk=64, m=32, H=16,64 -> fused WG=1
         // - topk=64, m=64, H=64 -> fused WG=2
+        // - topk=64,128, m=128, H=64 -> fused WG=4 (64-head shared-KV NVFP4)
         // - topk=16, m=1,16, H=16 -> warp_split & 1warp fallback kernels
         let cases: &[(usize, usize, usize)] = &[
             (1, 16, 64),
@@ -13350,6 +13351,8 @@ mod tests {
             (32, 64, 64),
             (64, 16, 64),
             (64, 64, 64),
+            (128, 64, 64),
+            (128, 64, 128),
             (1, 16, 16),
             (16, 16, 16),
         ];
