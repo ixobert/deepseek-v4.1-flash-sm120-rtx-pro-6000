@@ -1,0 +1,94 @@
+{
+  "success": true,
+  "base_url": "http://172.21.0.4:8002/v1",
+  "api": "responses",
+  "results": [
+    {
+      "task": "ds_mmlu_pro_200",
+      "status": "success",
+      "samples": 200,
+      "correct": 172,
+      "accuracy": 0.86,
+      "errors": 0,
+      "truncated": 0,
+      "metrics": {
+        "choice/accuracy": 0.86,
+        "choice/stderr": 0.024597258498217655
+      },
+      "metadata": null,
+      "categories": {
+        "biology": {
+          "correct": 14,
+          "total": 15,
+          "acc": 0.9333
+        },
+        "business": {
+          "correct": 13,
+          "total": 15,
+          "acc": 0.8667
+        },
+        "chemistry": {
+          "correct": 12,
+          "total": 15,
+          "acc": 0.8
+        },
+        "computer science": {
+          "correct": 14,
+          "total": 15,
+          "acc": 0.9333
+        },
+        "economics": {
+          "correct": 13,
+          "total": 14,
+          "acc": 0.9286
+        },
+        "engineering": {
+          "correct": 11,
+          "total": 14,
+          "acc": 0.7857
+        },
+        "health": {
+          "correct": 10,
+          "total": 14,
+          "acc": 0.7143
+        },
+        "history": {
+          "correct": 12,
+          "total": 14,
+          "acc": 0.8571
+        },
+        "law": {
+          "correct": 11,
+          "total": 14,
+          "acc": 0.7857
+        },
+        "math": {
+          "correct": 13,
+          "total": 14,
+          "acc": 0.9286
+        },
+        "other": {
+          "correct": 14,
+          "total": 14,
+          "acc": 1.0
+        },
+        "philosophy": {
+          "correct": 13,
+          "total": 14,
+          "acc": 0.9286
+        },
+        "physics": {
+          "correct": 13,
+          "total": 14,
+          "acc": 0.9286
+        },
+        "psychology": {
+          "correct": 9,
+          "total": 14,
+          "acc": 0.6429
+        }
+      },
+      "log": "/home/future/src/ds-sm120/results/bench_20261226_wave2/mmlu_pro_200_high/2026-12-26T21-53-52-00-00_ds-mmlu-pro-200_bHfTHSHCEGPeU6xXHQsVjR.eval"
+    }
+  ]
+}

@@ -1,0 +1,168 @@
+{
+  "url": "http://127.0.0.1:8002",
+  "segments": 2070,
+  "haystack_mib": 3.71,
+  "needles": [
+    {
+      "label": "N01",
+      "depth": 0.05,
+      "code": "ORION-194723"
+    },
+    {
+      "label": "N02",
+      "depth": 0.15,
+      "code": "VEGA-281649"
+    },
+    {
+      "label": "N03",
+      "depth": 0.25,
+      "code": "SIRIUS-372914"
+    },
+    {
+      "label": "N04",
+      "depth": 0.35,
+      "code": "ALTAIR-468205"
+    },
+    {
+      "label": "N05",
+      "depth": 0.45,
+      "code": "LYRA-539812"
+    },
+    {
+      "label": "N06",
+      "depth": 0.55,
+      "code": "CYGNUS-614378"
+    },
+    {
+      "label": "N07",
+      "depth": 0.65,
+      "code": "RIGEL-725941"
+    },
+    {
+      "label": "N08",
+      "depth": 0.75,
+      "code": "DENEB-841063"
+    },
+    {
+      "label": "N09",
+      "depth": 0.85,
+      "code": "DRACO-913587"
+    },
+    {
+      "label": "N10",
+      "depth": 0.95,
+      "code": "POLARIS-108426"
+    }
+  ],
+  "expected_sum": 5060698,
+  "turns": {
+    "turn1_cold": {
+      "prompt_tokens": 996248,
+      "cached_tokens": 0,
+      "uncached_tokens": 996248,
+      "completion_tokens": 124,
+      "finish_reason": "stop",
+      "ttft_s": 75.597,
+      "wall_s": 75.881,
+      "prefill_tps": 13178.4,
+      "decode_tps": 433.3,
+      "sha256": "62019bf5c9d9df4f",
+      "len_chars": 308,
+      "text": "N01: ORION-194723\nN02: VEGA-281649\nN03: SIRIUS-372914\nN04: ALTAIR-468205\nN05: LYRA-539812\nN06: CYGNUS-614378\nN07: RIGEL-725941\nN08: DENEB-841063\nN09: DRACO-913587\nN10: POLARIS-108426\n\nAll ten archival telemetry authorization codes (N01 through N10) have been recorded verbatim as they appear in the document."
+    },
+    "turn1_repeat": {
+      "prompt_tokens": 996248,
+      "cached_tokens": 996247,
+      "uncached_tokens": 1,
+      "completion_tokens": 124,
+      "finish_reason": "stop",
+      "ttft_s": 0.959,
+      "wall_s": 1.236,
+      "prefill_tps": 1.0,
+      "decode_tps": 445.4,
+      "sha256": "62019bf5c9d9df4f",
+      "len_chars": 308,
+      "text": "N01: ORION-194723\nN02: VEGA-281649\nN03: SIRIUS-372914\nN04: ALTAIR-468205\nN05: LYRA-539812\nN06: CYGNUS-614378\nN07: RIGEL-725941\nN08: DENEB-841063\nN09: DRACO-913587\nN10: POLARIS-108426\n\nAll ten archival telemetry authorization codes (N01 through N10) have been recorded verbatim as they appear in the document."
+    },
+    "turn2_a": {
+      "prompt_tokens": 996438,
+      "cached_tokens": 996247,
+      "uncached_tokens": 191,
+      "completion_tokens": 512,
+      "finish_reason": "length",
+      "ttft_s": 1.105,
+      "wall_s": 2.272,
+      "prefill_tps": 172.9,
+      "decode_tps": 437.9,
+      "sha256": "7c70e151b70612e2",
+      "len_chars": 1264,
+      "text": "**1) Largest and smallest 6-digit integers**\n\n| Label | Code | 6-digit integer |\n|---|---|---|\n| N01 | ORION-194723 | 194723 |\n| N02 | VEGA-281649 | 281649 |\n| N03 | SIRIUS-372914 | 372914 |\n| N04 | ALTAIR-468205 | 468205 |\n| N05 | LYRA-539812 | 539812 |\n| N06 | CYGNUS-614378 | 614378 |\n| N07 | RIGEL-725941 | 725941 |\n| N08 | DENEB-841063 | 841063 |\n| N09 | DRACO-913587 | 913587 |\n| N10 | POLARIS-108426 | 108426 |\n\n- **Largest:** N09 \u2014 DRACO-913587 \u2192 **913587**\n- **Smallest:** N10 \u2014 POLARIS-108426 \u2192 **108426**\n\n**2) Exact sum**\n\n194723 + 281649 + 372914 + 468205 + 539812 + 614378 + 725941 + 841063 + 913587 + 108426\n\nRunning total: 194723 \u2192 476372 \u2192 849286 \u2192 1317491 \u2192 1857303 \u2192 2471681 \u2192 3197622 \u2192 4038685 \u2192 4952272 \u2192 **5060698**\n\n**Sum = 5,060,698**\n\n**3) Python assertion snippet**\n\n```python\ncodes = {\n    \"N01\": \"ORION-194723\",\n    \"N02\": \"VEGA-281649\",\n    \"N03\": \"SIRIUS-372914\",\n    \"N04\": \"ALTAIR-468205\",\n    \"N05\": \"LYRA-539812\",\n    \"N06\": \"CYGNUS-614378\",\n    \"N07\": \"RIGEL-725941\",\n    \"N08\": \"DENEB-841063\",\n    \"N09\": \"DRACO-913587\",\n    \"N10\": \"POLARIS-108426\",\n}\n\nnums = {k: int(v.split(\"-\")[1]) for k, v in codes.items()}\n\nassert len(nums) == 10\nassert all(100000 <= n <= 999999 for n in nums.values())\nassert max(nums, key=nums.get) == \""
+    },
+    "turn2_b": {
+      "prompt_tokens": 996438,
+      "cached_tokens": 996247,
+      "uncached_tokens": 191,
+      "completion_tokens": 512,
+      "finish_reason": "length",
+      "ttft_s": 1.038,
+      "wall_s": 2.221,
+      "prefill_tps": 184.1,
+      "decode_tps": 431.7,
+      "sha256": "d5d144507a89c468",
+      "len_chars": 1264,
+      "text": "**1) Largest and smallest 6-digit integers**\n\n| Label | Code | 6-digit integer |\n|---|---|---|\n| N01 | ORION-194723 | 194723 |\n| N02 | VEGA-281649 | 281649 |\n| N03 | SIRIUS-372914 | 372914 |\n| N04 | ALTAIR-468205 | 468205 |\n| N05 | LYRA-539812 | 539812 |\n| N06 | CYGNUS-614378 | 614378 |\n| N07 | RIGEL-725941 | 725941 |\n| N08 | DENEB-841063 | 841063 |\n| N09 | DRACO-913587 | 913587 |\n| N10 | POLARIS-108426 | 108426 |\n\n- **Largest:** N09 \u2014 DRACO-913587 \u2192 **913587**\n- **Smallest:** N10 \u2014 POLARIS-108426 \u2192 **108426**\n\n**2) Exact sum**\n\n194723 + 281649 + 372914 + 468205 + 539812 + 614378 + 725941 + 841063 + 913587 + 108426\n\nRunning total: 194723 \u2192 476372 \u2192 849286 \u2192 1317491 \u2192 1857303 \u2192 2471681 \u2192 3197622 \u2192 4038685 \u2192 4952272 \u2192 **5060698**\n\n**Sum = 5,060,698**\n\n**3) Python assertion snippet**\n\n```python\ncodes = {\n    \"N01\": \"ORION-194723\",\n    \"N02\": \"VEGA-281649\",\n    \"N03\": \"SIRIUS-372914\",\n    \"N04\": \"ALTAIR-468205\",\n    \"N05\": \"LYRA-539812\",\n    \"N06\": \"CYGNUS-614378\",\n    \"N07\": \"RIGEL-725941\",\n    \"N08\": \"DENEB-841063\",\n    \"N09\": \"DRACO-913587\",\n    \"N10\": \"POLARIS-108426\",\n}\n\nnums = {k: int(v.split(\"-\")[1]) for k, v in codes.items()}\n\nassert all(100000 <= n <= 999999 for n in nums.values()), \"all must be 6-digit\"\nassert max(nums, key=nums.get) == \""
+    },
+    "turn3_a": {
+      "prompt_tokens": 997004,
+      "cached_tokens": 996247,
+      "uncached_tokens": 757,
+      "completion_tokens": 81,
+      "finish_reason": "stop",
+      "ttft_s": 1.347,
+      "wall_s": 1.553,
+      "prefill_tps": 562.2,
+      "decode_tps": 386.8,
+      "sha256": "54c721221bb3d3f0",
+      "len_chars": 192,
+      "text": "**Codes:**\n- N01 (5% depth): ORION-194723\n- N05 (45% depth): LYRA-539812\n- N10 (95% depth): POLARIS-108426\n\n**Reversed 6-digit integers:**\n- N01: 194723 \u2192 **327491**\n- N05: 539812 \u2192 **218935**"
+    },
+    "turn3_b": {
+      "prompt_tokens": 997004,
+      "cached_tokens": 997003,
+      "uncached_tokens": 1,
+      "completion_tokens": 81,
+      "finish_reason": "stop",
+      "ttft_s": 0.941,
+      "wall_s": 1.136,
+      "prefill_tps": 1.1,
+      "decode_tps": 410.8,
+      "sha256": "54c721221bb3d3f0",
+      "len_chars": 192,
+      "text": "**Codes:**\n- N01 (5% depth): ORION-194723\n- N05 (45% depth): LYRA-539812\n- N10 (95% depth): POLARIS-108426\n\n**Reversed 6-digit integers:**\n- N01: 194723 \u2192 **327491**\n- N05: 539812 \u2192 **218935**"
+    }
+  },
+  "checks": {
+    "needles_recalled": "10/10",
+    "all_10_needles_recalled": true,
+    "needles_detail": {
+      "N01:ORION-194723": true,
+      "N02:VEGA-281649": true,
+      "N03:SIRIUS-372914": true,
+      "N04:ALTAIR-468205": true,
+      "N05:LYRA-539812": true,
+      "N06:CYGNUS-614378": true,
+      "N07:RIGEL-725941": true,
+      "N08:DENEB-841063": true,
+      "N09:DRACO-913587": true,
+      "N10:POLARIS-108426": true
+    },
+    "turn1_cold_vs_cached_exact": true,
+    "turn2_extrema_ok": true,
+    "turn2_sum_5060698_ok": true,
+    "turn2_repeat_exact": false,
+    "turn3_cross_depth_and_reverse_ok": true,
+    "turn3_repeat_exact": true,
+    "all_determinism_exact": false,
+    "overall_pass": false
+  }
+}

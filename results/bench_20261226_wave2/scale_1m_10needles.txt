@@ -1,0 +1,119 @@
+Building ~1M-token haystack (2070 segments, 10 needles at 5%..95%)...
+Haystack built: 3.71 MiB in 0.00s
+
+=== TURN 1 (COLD ~1M PREFILL + 10-NEEDLE RECALL) ===
+TURN 1 COLD   | in= 996248 (cached=      0) | out=124 | ttft= 75.597s | prefill=13178.4 tok/s | decode=433.3 tok/s | sha=62019bf5c9d9df4f
+  Needles recalled: 10/10 -> {'N01:ORION-194723': True, 'N02:VEGA-281649': True, 'N03:SIRIUS-372914': True, 'N04:ALTAIR-468205': True, 'N05:LYRA-539812': True, 'N06:CYGNUS-614378': True, 'N07:RIGEL-725941': True, 'N08:DENEB-841063': True, 'N09:DRACO-913587': True, 'N10:POLARIS-108426': True}
+  Output:
+N01: ORION-194723
+N02: VEGA-281649
+N03: SIRIUS-372914
+N04: ALTAIR-468205
+N05: LYRA-539812
+N06: CYGNUS-614378
+N07: RIGEL-725941
+N08: DENEB-841063
+N09: DRACO-913587
+N10: POLARIS-108426
+
+All ten archival telemetry authorization codes (N01 through N10) have been recorded verbatim as they appear in the document.
+
+=== TURN 1 REPEAT (WARM ~1M PREFIX-CACHED DETERMINISM CHECK) ===
+TURN 1 REPEAT | in= 996248 (cached= 996247) | out=124 | ttft=  0.959s | decode=445.4 tok/s | sha=62019bf5c9d9df4f
+  EXACT DETERMINISM (cold == cached_repeat): True (common_prefix=308/308 chars)
+
+=== TURN 2 (MULTI-TURN REASONING OVER ALL 10 NEEDLES AT ~1M CONTEXT) ===
+TURN 2 RUN A  | in= 996438 (cached= 996247) | out=512 | ttft=  1.105s | decode=437.9 tok/s | sha=7c70e151b70612e2 | extrema_ok=True sum_ok=True
+  Output:
+**1) Largest and smallest 6-digit integers**
+
+| Label | Code | 6-digit integer |
+|---|---|---|
+| N01 | ORION-194723 | 194723 |
+| N02 | VEGA-281649 | 281649 |
+| N03 | SIRIUS-372914 | 372914 |
+| N04 | ALTAIR-468205 | 468205 |
+| N05 | LYRA-539812 | 539812 |
+| N06 | CYGNUS-614378 | 614378 |
+| N07 | RIGEL-725941 | 725941 |
+| N08 | DENEB-841063 | 841063 |
+| N09 | DRACO-913587 | 913587 |
+| N10 | POLARIS-108426 | 108426 |
+
+- **Largest:** N09 — DRACO-913587 → **913587**
+- **Smallest:** N10 — POLARIS-108426 → **108426**
+
+**2) Exact sum**
+
+194723 + 281649 + 372914 + 468205 + 539812 + 614378 + 725941 + 841063 + 913587 + 108426
+
+Running total: 194723 → 476372 → 849286 → 1317491 → 1857303 → 2471681 → 3197622 → 4038685 → 4952272 → **5060698**
+
+**Sum = 5,060,698**
+
+**3) Python assertion snippet**
+
+```python
+codes = {
+    "N01": "ORION-194723",
+    "N02": "VEGA-281649",
+    "N03": "SIRIUS-372914",
+    "N04": "ALTAIR-468205",
+    "N05": "LYRA-539812",
+    "N06": "CYGNUS-614378",
+    "N07": "RIGEL-725941",
+    "N08": "DENEB-841063",
+    "N09": "DRACO-913587",
+    "N10": "POLARIS-108426",
+}
+
+nums = {k: int(v.split("-")[1]) for k, v in codes.items()}
+
+assert len(nums) == 10
+assert all(100000 <= n <= 999999 for n in nums.values())
+assert max(nums, key=nums.get) == "
+
+TURN 2 RUN B  | in= 996438 (cached= 996247) | out=512 | ttft=  1.038s | decode=431.7 tok/s | sha=d5d144507a89c468
+  EXACT DETERMINISM (Turn2 A == Turn2 B): False (common_prefix=1156/1264 chars)
+
+=== TURN 3 (3RD TURN CROSS-DEPTH RECALL + DETERMINISM AT ~1M CONTEXT) ===
+TURN 3 RUN A  | in= 997004 (cached= 996247) | out= 81 | ttft=  1.347s | decode=386.8 tok/s | sha=54c721221bb3d3f0 | t3_ok=True
+  Output:
+**Codes:**
+- N01 (5% depth): ORION-194723
+- N05 (45% depth): LYRA-539812
+- N10 (95% depth): POLARIS-108426
+
+**Reversed 6-digit integers:**
+- N01: 194723 → **327491**
+- N05: 539812 → **218935**
+
+TURN 3 RUN B  | in= 997004 (cached= 997003) | out= 81 | ttft=  0.941s | decode=410.8 tok/s | sha=54c721221bb3d3f0
+  EXACT DETERMINISM (Turn3 A == Turn3 B): True (common_prefix=192/192 chars)
+
+=== 1M 10-NEEDLE MULTI-TURN SUMMARY ===
+{
+  "needles_recalled": "10/10",
+  "all_10_needles_recalled": true,
+  "needles_detail": {
+    "N01:ORION-194723": true,
+    "N02:VEGA-281649": true,
+    "N03:SIRIUS-372914": true,
+    "N04:ALTAIR-468205": true,
+    "N05:LYRA-539812": true,
+    "N06:CYGNUS-614378": true,
+    "N07:RIGEL-725941": true,
+    "N08:DENEB-841063": true,
+    "N09:DRACO-913587": true,
+    "N10:POLARIS-108426": true
+  },
+  "turn1_cold_vs_cached_exact": true,
+  "turn2_extrema_ok": true,
+  "turn2_sum_5060698_ok": true,
+  "turn2_repeat_exact": false,
+  "turn3_cross_depth_and_reverse_ok": true,
+  "turn3_repeat_exact": true,
+  "all_determinism_exact": false,
+  "overall_pass": false
+}
+Saved results to /work/results/bench_20261226_wave2/scale_1m_10needles.json

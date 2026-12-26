@@ -327,7 +327,7 @@ int ds_engram_cache_gather_dequant_bf16(
     ds_stream_t stream) {
     if (n_ops <= 0) return 0;
     uint32_t full_grid = static_cast<uint32_t>((n_ops + 3) / 4);
-    if (n_ops >= 1024 && world_size > 1) {
+    if (n_ops >= 128 && world_size > 1) {
         uint32_t grid = (full_grid < 16u) ? full_grid : 16u;
         engram_cache_gather_dequant_bf16_prefill_kernel<<<dim3(grid), dim3(128), 0,
                                                           reinterpret_cast<cudaStream_t>(stream)>>>(
