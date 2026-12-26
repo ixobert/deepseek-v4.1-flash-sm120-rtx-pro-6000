@@ -1,0 +1,22 @@
+timestamp=2026-12-26T00:27:27-05:00
+mem_post=14.44GiB / 110GiB
+               total        used        free      shared  buff/cache   available
+Mem:           125Gi        37Gi        34Gi       3.7Gi        58Gi        87Gi
+Swap:           63Gi        14Gi        49Gi
+index, name, memory.used [MiB], memory.free [MiB], memory.total [MiB], power.draw [W], temperature.gpu
+0, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 90300 MiB, 6951 MiB, 97887 MiB, 120.40 W, 61
+1, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 91568 MiB, 5683 MiB, 97887 MiB, 102.70 W, 41
+2, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 90300 MiB, 6951 MiB, 97887 MiB, 109.54 W, 52
+3, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 90300 MiB, 6951 MiB, 97887 MiB, 128.63 W, 70
+# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig
+# TYPE vllm:cache_config_info gauge
+vllm:cache_config_info{engine="0",model_name="deepseek-ai/DeepSeek-V4.1-Flash-1214",block_size="16",cache_dtype="fp4",enable_prefix_caching="True",num_gpu_blocks="441631"} 1.0
+# HELP ds_prefix_cache_snapshots Number of resident Grace-UVA prefix KV snapshots.
+# TYPE ds_prefix_cache_snapshots gauge
+ds_prefix_cache_snapshots{engine="0",model_name="deepseek-ai/DeepSeek-V4.1-Flash-1214"} 8
+# HELP ds_prefix_cache_bytes Unique host RAM bytes in prefix_cache.
+# TYPE ds_prefix_cache_bytes gauge
+ds_prefix_cache_bytes 7653168940
+# HELP ds_vision_cache_bytes Host RAM bytes held by VisionLruCache image embeddings.
+# TYPE ds_vision_cache_bytes gauge
+ds_vision_cache_bytes 0

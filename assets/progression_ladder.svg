@@ -17,8 +17,8 @@
     </style>
   </defs>
   <rect class="bg" width="1160" height="392" rx="10" />
-  <text class="title" x="24" y="30">Vanilla vLLM vs. Lossless SM120 Optimization Ladder (4× RTX PRO 6000)</text>
-  <text class="sub" x="24" y="49">DeepSeek-V4.1-Flash-1214 · Greedy throughput (tok/s) &amp; 4K needle prefill (÷10) · v20261222 hits 2.23× C=1 and +42–50% vs. vLLM</text>
+  <text class="title" x="24" y="30">Vanilla vLLM vs. SM120 Optimization Ladder (4× RTX PRO 6000)</text>
+  <text class="sub" x="24" y="49">DeepSeek-V4.1-Flash-1214 · Greedy throughput (tok/s) &amp; 4K needle prefill (÷10) · v20261226: 1,037 tok/s C=8 (+45% vs. vLLM) · 7.07M GDDR7 FP4 KV</text>
   <rect x="24" y="62" width="11" height="11" rx="2" fill="#58a6ff" />
   <text class="sub" x="40" y="72">C=1 Decode</text>
   <rect x="136" y="62" width="11" height="11" rx="2" fill="#3fb950" />
@@ -45,8 +45,8 @@
   <text class="val" x="113.5" y="226" text-anchor="middle">476</text>
   <rect x="132" y="194" width="23" height="114" rx="3" fill="#d29922" />
   <text class="val" x="143.5" y="188" text-anchor="middle">714</text>
-  <rect x="162" y="186" width="23" height="122" rx="3" fill="#bc8cff" />
-  <text class="val" x="173.5" y="180" text-anchor="middle">7.7k</text>
+  <rect x="162" y="185" width="23" height="123" rx="3" fill="#bc8cff" />
+  <text class="val" x="173.5" y="179" text-anchor="middle">7.7k</text>
   <text class="lbl" x="128" y="332" text-anchor="middle">Vanilla vLLM</text>
   <text class="warn" x="128" y="349" text-anchor="middle">LIL B12X · K7</text>
   <rect x="226" y="275" width="23" height="33" rx="3" fill="#58a6ff" />
@@ -79,35 +79,35 @@
   <text class="val" x="631.5" y="168" text-anchor="middle">8.4k</text>
   <text class="lbl" x="586" y="332" text-anchor="middle">EXP #9–#11</text>
   <text class="mono" x="586" y="349" text-anchor="middle">36G Engram</text>
-  <rect x="682" y="258" width="23" height="50" rx="3" fill="#58a6ff" />
-  <text class="val" x="693.5" y="252" text-anchor="middle">315</text>
-  <rect x="712" y="207" width="23" height="101" rx="3" fill="#3fb950" />
-  <text class="val" x="723.5" y="201" text-anchor="middle">632</text>
+  <rect x="682" y="255" width="23" height="53" rx="3" fill="#58a6ff" />
+  <text class="val" x="693.5" y="249" text-anchor="middle">333</text>
+  <rect x="712" y="206" width="23" height="102" rx="3" fill="#3fb950" />
+  <text class="val" x="723.5" y="200" text-anchor="middle">635</text>
   <rect x="742" y="161" width="23" height="147" rx="3" fill="#d29922" />
-  <text class="val" x="753.5" y="155" text-anchor="middle">916</text>
-  <rect x="772" y="168" width="23" height="140" rx="3" fill="#bc8cff" />
-  <text class="val" x="783.5" y="162" text-anchor="middle">8.8k</text>
-  <text class="lbl" x="738" y="332" text-anchor="middle">EXP #12</text>
-  <text class="mono" x="738" y="349" text-anchor="middle">Decode Auto</text>
-  <rect x="834" y="255" width="23" height="53" rx="3" fill="#58a6ff" />
-  <text class="val" x="845.5" y="249" text-anchor="middle">333</text>
-  <rect x="864" y="206" width="23" height="102" rx="3" fill="#3fb950" />
-  <text class="val" x="875.5" y="200" text-anchor="middle">635</text>
-  <rect x="894" y="161" width="23" height="147" rx="3" fill="#d29922" />
-  <text class="val" x="905.5" y="155" text-anchor="middle">919</text>
-  <rect x="924" y="122" width="23" height="186" rx="3" fill="#bc8cff" />
-  <text class="val" x="935.5" y="116" text-anchor="middle">11.6k</text>
-  <text class="lbl" x="890" y="332" text-anchor="middle">EXP #13</text>
-  <text class="mono" x="890" y="349" text-anchor="middle">Prefill Auto</text>
-  <rect x="990" y="247" width="23" height="61" rx="3" fill="#58a6ff" />
-  <text class="val" x="1001.5" y="241" text-anchor="middle">382</text>
-  <rect x="1020" y="197" width="23" height="111" rx="3" fill="#3fb950" />
-  <text class="val" x="1031.5" y="191" text-anchor="middle">696</text>
-  <rect x="1050" y="146" width="23" height="162" rx="3" fill="#d29922" />
-  <text class="val" x="1061.5" y="140" text-anchor="middle">1012</text>
-  <rect x="1080" y="124" width="23" height="184" rx="3" fill="#bc8cff" />
-  <text class="val" x="1091.5" y="118" text-anchor="middle">11.5k</text>
-  <text class="lbls" x="1046" y="332" text-anchor="middle">v20261222 ★</text>
-  <text class="badge" x="1046" y="349" text-anchor="middle">TP4 MoE+Eng</text>
-  <text class="badge" x="1046" y="365" text-anchor="middle">2.23× C=1 · +42% C=8</text>
+  <text class="val" x="753.5" y="155" text-anchor="middle">919</text>
+  <rect x="772" y="122" width="23" height="186" rx="3" fill="#bc8cff" />
+  <text class="val" x="783.5" y="116" text-anchor="middle">11.6k</text>
+  <text class="lbl" x="738" y="332" text-anchor="middle">EXP #12–#13</text>
+  <text class="mono" x="738" y="349" text-anchor="middle">Autoresearch</text>
+  <rect x="834" y="247" width="23" height="61" rx="3" fill="#58a6ff" />
+  <text class="val" x="845.5" y="241" text-anchor="middle">382</text>
+  <rect x="864" y="197" width="23" height="111" rx="3" fill="#3fb950" />
+  <text class="val" x="875.5" y="191" text-anchor="middle">696</text>
+  <rect x="894" y="146" width="23" height="162" rx="3" fill="#d29922" />
+  <text class="val" x="905.5" y="140" text-anchor="middle">1012</text>
+  <rect x="924" y="124" width="23" height="184" rx="3" fill="#bc8cff" />
+  <text class="val" x="935.5" y="118" text-anchor="middle">11.5k</text>
+  <text class="lbl" x="890" y="332" text-anchor="middle">v20261222</text>
+  <text class="mono" x="890" y="349" text-anchor="middle">BF16 KV · TP4</text>
+  <rect x="990" y="251" width="23" height="57" rx="3" fill="#58a6ff" />
+  <text class="val" x="1001.5" y="245" text-anchor="middle">358</text>
+  <rect x="1020" y="192" width="23" height="116" rx="3" fill="#3fb950" />
+  <text class="val" x="1031.5" y="186" text-anchor="middle">725</text>
+  <rect x="1050" y="142" width="23" height="166" rx="3" fill="#d29922" />
+  <text class="val" x="1061.5" y="136" text-anchor="middle">1037</text>
+  <rect x="1080" y="128" width="23" height="180" rx="3" fill="#bc8cff" />
+  <text class="val" x="1091.5" y="122" text-anchor="middle">11.2k</text>
+  <text class="lbls" x="1046" y="332" text-anchor="middle">v20261226 ★</text>
+  <text class="badge" x="1046" y="349" text-anchor="middle">FP4 KV · 7.07M</text>
+  <text class="badge" x="1046" y="365" text-anchor="middle">2.09× C=1 · +45% C=8</text>
 </svg>

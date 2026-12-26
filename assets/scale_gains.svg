@@ -18,13 +18,13 @@
   </defs>
   <rect class="bg" width="1160" height="404" rx="10" />
   <text class="title" x="24" y="30">Scale &amp; Long-Context Throughput: Vanilla vLLM vs. ds-sm120 (T=0.6, 4× RTX PRO 6000)</text>
-  <text class="sub" x="24" y="49">Every interactive suite from C=1 to C=16 and 6K to 256K · Exact tok/s on every bar · 100% lossless BF16/FP32 KV</text>
+  <text class="sub" x="24" y="49">Every interactive suite from C=1 to C=16 and 6K to 256K · Exact tok/s on every bar · v20261226 runs 7.07M-tok NVFP4/MXFP4 KV</text>
   <rect x="24" y="62" width="11" height="11" rx="2" fill="#f78166" />
   <text class="sub" x="40" y="72">Vanilla vLLM (B12X, FP8 KV)</text>
-  <rect x="222" y="62" width="11" height="11" rx="2" fill="#58a6ff" />
-  <text class="sub" x="238" y="72">ds-sm120 EXP #13</text>
-  <rect x="370" y="62" width="11" height="11" rx="2" fill="#3fb950" />
-  <text class="sub" x="386" y="72">ds-sm120 v20261222 ★</text>
+  <rect x="228" y="62" width="11" height="11" rx="2" fill="#58a6ff" />
+  <text class="sub" x="244" y="72">ds-sm120 v20261222 (BF16 KV)</text>
+  <rect x="444" y="62" width="11" height="11" rx="2" fill="#3fb950" />
+  <text class="sub" x="460" y="72">ds-sm120 v20261226 ★ (NVFP4/MXFP4 KV)</text>
   <rect class="panel" x="20" y="90" width="612" height="294" rx="8" />
   <text class="ptitle" x="36" y="114">Aggregate Output Throughput (tok/s)</text>
   <line class="axis" x1="68" y1="320" x2="616" y2="320" />
@@ -39,52 +39,52 @@
   <text class="mono" x="61" y="144" text-anchor="end">1000</text>
   <rect x="84" y="293" width="19" height="27" rx="3" fill="#f78166" />
   <text class="valv" x="93.5" y="288" text-anchor="middle">152</text>
-  <rect x="109" y="275" width="19" height="45" rx="3" fill="#58a6ff" />
-  <text class="valm" x="118.5" y="270" text-anchor="middle">248</text>
-  <rect x="134" y="271" width="19" height="49" rx="3" fill="#3fb950" />
-  <text class="valg" x="143.5" y="266" text-anchor="middle">273</text>
+  <rect x="109" y="271" width="19" height="49" rx="3" fill="#58a6ff" />
+  <text class="valm" x="118.5" y="266" text-anchor="middle">273</text>
+  <rect x="134" y="270" width="19" height="50" rx="3" fill="#3fb950" />
+  <text class="valg" x="143.5" y="265" text-anchor="middle">277</text>
   <text class="lbl" x="118" y="342" text-anchor="middle">C=1 6K</text>
-  <text class="gain" x="118" y="359" text-anchor="middle">+79%</text>
+  <text class="gain" x="118" y="359" text-anchor="middle">+82%</text>
   <rect x="173" y="224" width="19" height="96" rx="3" fill="#f78166" />
   <text class="valv" x="182.5" y="219" text-anchor="middle">535</text>
-  <rect x="198" y="199" width="19" height="121" rx="3" fill="#58a6ff" />
-  <text class="valm" x="207.5" y="194" text-anchor="middle">674</text>
-  <rect x="223" y="194" width="19" height="126" rx="3" fill="#3fb950" />
-  <text class="valg" x="232.5" y="189" text-anchor="middle">699</text>
+  <rect x="198" y="194" width="19" height="126" rx="3" fill="#58a6ff" />
+  <text class="valm" x="207.5" y="189" text-anchor="middle">699</text>
+  <rect x="223" y="196" width="19" height="124" rx="3" fill="#3fb950" />
+  <text class="valg" x="232.5" y="191" text-anchor="middle">690</text>
   <text class="lbl" x="207" y="342" text-anchor="middle">C=8 6K</text>
-  <text class="gain" x="207" y="359" text-anchor="middle">+31%</text>
+  <text class="gain" x="207" y="359" text-anchor="middle">+29%</text>
   <rect x="262" y="172" width="19" height="148" rx="3" fill="#f78166" />
   <text class="valv" x="271.5" y="167" text-anchor="middle">822</text>
-  <rect x="287" y="165" width="19" height="155" rx="3" fill="#58a6ff" />
-  <text class="valm" x="296.5" y="160" text-anchor="middle">861</text>
-  <rect x="312" y="151" width="19" height="169" rx="3" fill="#3fb950" />
-  <text class="valg" x="321.5" y="146" text-anchor="middle">938</text>
+  <rect x="287" y="151" width="19" height="169" rx="3" fill="#58a6ff" />
+  <text class="valm" x="296.5" y="146" text-anchor="middle">938</text>
+  <rect x="312" y="159" width="19" height="161" rx="3" fill="#3fb950" />
+  <text class="valg" x="321.5" y="154" text-anchor="middle">892</text>
   <text class="lbl" x="296" y="342" text-anchor="middle">C=16 6K</text>
-  <text class="gain" x="296" y="359" text-anchor="middle">+14%</text>
+  <text class="gain" x="296" y="359" text-anchor="middle">+9%</text>
   <rect x="351" y="240" width="19" height="80" rx="3" fill="#f78166" />
   <text class="valv" x="360.5" y="235" text-anchor="middle">444</text>
-  <rect x="376" y="205" width="19" height="115" rx="3" fill="#58a6ff" />
-  <text class="valm" x="385.5" y="200" text-anchor="middle">638</text>
-  <rect x="401" y="191" width="19" height="129" rx="3" fill="#3fb950" />
-  <text class="valg" x="410.5" y="186" text-anchor="middle">717</text>
+  <rect x="376" y="191" width="19" height="129" rx="3" fill="#58a6ff" />
+  <text class="valm" x="385.5" y="186" text-anchor="middle">717</text>
+  <rect x="401" y="194" width="19" height="126" rx="3" fill="#3fb950" />
+  <text class="valg" x="410.5" y="189" text-anchor="middle">702</text>
   <text class="lbl" x="385" y="342" text-anchor="middle">C=8 64K</text>
-  <text class="gain" x="385" y="359" text-anchor="middle">+62%</text>
+  <text class="gain" x="385" y="359" text-anchor="middle">+58%</text>
   <rect x="440" y="248" width="19" height="72" rx="3" fill="#f78166" />
   <text class="valv" x="449.5" y="243" text-anchor="middle">401</text>
-  <rect x="465" y="211" width="19" height="109" rx="3" fill="#58a6ff" />
-  <text class="valm" x="474.5" y="206" text-anchor="middle">606</text>
-  <rect x="490" y="207" width="19" height="113" rx="3" fill="#3fb950" />
-  <text class="valg" x="499.5" y="202" text-anchor="middle">628</text>
+  <rect x="465" y="207" width="19" height="113" rx="3" fill="#58a6ff" />
+  <text class="valm" x="474.5" y="202" text-anchor="middle">628</text>
+  <rect x="490" y="211" width="19" height="109" rx="3" fill="#3fb950" />
+  <text class="valg" x="499.5" y="206" text-anchor="middle">607</text>
   <text class="lbl" x="474" y="342" text-anchor="middle">C=8 128K</text>
-  <text class="gain" x="474" y="359" text-anchor="middle">+57%</text>
+  <text class="gain" x="474" y="359" text-anchor="middle">+52%</text>
   <rect x="529" y="273" width="19" height="47" rx="3" fill="#f78166" />
   <text class="valv" x="538.5" y="268" text-anchor="middle">263</text>
-  <rect x="554" y="249" width="19" height="71" rx="3" fill="#58a6ff" />
-  <text class="valm" x="563.5" y="244" text-anchor="middle">394</text>
-  <rect x="579" y="247" width="19" height="73" rx="3" fill="#3fb950" />
-  <text class="valg" x="588.5" y="242" text-anchor="middle">407</text>
+  <rect x="554" y="247" width="19" height="73" rx="3" fill="#58a6ff" />
+  <text class="valm" x="563.5" y="242" text-anchor="middle">407</text>
+  <rect x="579" y="245" width="19" height="75" rx="3" fill="#3fb950" />
+  <text class="valg" x="588.5" y="240" text-anchor="middle">419</text>
   <text class="lbl" x="563" y="342" text-anchor="middle">C=4 256K</text>
-  <text class="gain" x="563" y="359" text-anchor="middle">+55%</text>
+  <text class="gain" x="563" y="359" text-anchor="middle">+59%</text>
   <rect class="panel" x="648" y="90" width="492" height="294" rx="8" />
   <text class="ptitle" x="664" y="114">Per-Stream Decode Speed (tok/s / stream)</text>
   <line class="axis" x1="692" y1="320" x2="1124" y2="320" />
@@ -99,42 +99,42 @@
   <text class="mono" x="685" y="144" text-anchor="end">300</text>
   <rect x="704" y="213" width="19" height="107" rx="3" fill="#f78166" />
   <text class="valv" x="713.5" y="208" text-anchor="middle">179</text>
-  <rect x="729" y="165" width="19" height="155" rx="3" fill="#58a6ff" />
-  <text class="valm" x="738.5" y="160" text-anchor="middle">258</text>
-  <rect x="754" y="149" width="19" height="171" rx="3" fill="#3fb950" />
-  <text class="valg" x="763.5" y="144" text-anchor="middle">285</text>
+  <rect x="729" y="149" width="19" height="171" rx="3" fill="#58a6ff" />
+  <text class="valm" x="738.5" y="144" text-anchor="middle">285</text>
+  <rect x="754" y="146" width="19" height="174" rx="3" fill="#3fb950" />
+  <text class="valg" x="763.5" y="141" text-anchor="middle">290</text>
   <text class="lbl" x="738" y="342" text-anchor="middle">C=1 6K</text>
-  <text class="gain" x="738" y="359" text-anchor="middle">+59%</text>
+  <text class="gain" x="738" y="359" text-anchor="middle">+62%</text>
   <rect x="789" y="272" width="19" height="48" rx="3" fill="#f78166" />
   <text class="valv" x="798.5" y="267" text-anchor="middle">80</text>
-  <rect x="814" y="264" width="19" height="56" rx="3" fill="#58a6ff" />
-  <text class="valm" x="823.5" y="259" text-anchor="middle">94</text>
-  <rect x="839" y="260" width="19" height="60" rx="3" fill="#3fb950" />
-  <text class="valg" x="848.5" y="255" text-anchor="middle">99</text>
+  <rect x="814" y="260" width="19" height="60" rx="3" fill="#58a6ff" />
+  <text class="valm" x="823.5" y="255" text-anchor="middle">99</text>
+  <rect x="839" y="264" width="19" height="56" rx="3" fill="#3fb950" />
+  <text class="valg" x="848.5" y="259" text-anchor="middle">94</text>
   <text class="lbl" x="823" y="342" text-anchor="middle">C=8 6K</text>
-  <text class="gain" x="823" y="359" text-anchor="middle">+24%</text>
+  <text class="gain" x="823" y="359" text-anchor="middle">+17%</text>
   <rect x="874" y="271" width="19" height="49" rx="3" fill="#f78166" />
   <text class="valv" x="883.5" y="266" text-anchor="middle">82</text>
-  <rect x="899" y="263" width="19" height="57" rx="3" fill="#58a6ff" />
-  <text class="valm" x="908.5" y="258" text-anchor="middle">95</text>
-  <rect x="924" y="259" width="19" height="61" rx="3" fill="#3fb950" />
-  <text class="valg" x="933.5" y="254" text-anchor="middle">102</text>
+  <rect x="899" y="259" width="19" height="61" rx="3" fill="#58a6ff" />
+  <text class="valm" x="908.5" y="254" text-anchor="middle">102</text>
+  <rect x="924" y="260" width="19" height="60" rx="3" fill="#3fb950" />
+  <text class="valg" x="933.5" y="255" text-anchor="middle">99</text>
   <text class="lbl" x="908" y="342" text-anchor="middle">C=8 64K</text>
-  <text class="gain" x="908" y="359" text-anchor="middle">+25%</text>
+  <text class="gain" x="908" y="359" text-anchor="middle">+21%</text>
   <rect x="959" y="271" width="19" height="49" rx="3" fill="#f78166" />
   <text class="valv" x="968.5" y="266" text-anchor="middle">81</text>
-  <rect x="984" y="265" width="19" height="55" rx="3" fill="#58a6ff" />
-  <text class="valm" x="993.5" y="260" text-anchor="middle">92</text>
-  <rect x="1009" y="262" width="19" height="58" rx="3" fill="#3fb950" />
-  <text class="valg" x="1018.5" y="257" text-anchor="middle">97</text>
+  <rect x="984" y="262" width="19" height="58" rx="3" fill="#58a6ff" />
+  <text class="valm" x="993.5" y="257" text-anchor="middle">97</text>
+  <rect x="1009" y="263" width="19" height="57" rx="3" fill="#3fb950" />
+  <text class="valg" x="1018.5" y="258" text-anchor="middle">94</text>
   <text class="lbl" x="993" y="342" text-anchor="middle">C=8 128K</text>
-  <text class="gain" x="993" y="359" text-anchor="middle">+19%</text>
+  <text class="gain" x="993" y="359" text-anchor="middle">+16%</text>
   <rect x="1044" y="243" width="19" height="77" rx="3" fill="#f78166" />
   <text class="valv" x="1053.5" y="238" text-anchor="middle">129</text>
-  <rect x="1069" y="247" width="19" height="73" rx="3" fill="#58a6ff" />
-  <text class="valm" x="1078.5" y="242" text-anchor="middle">121</text>
-  <rect x="1094" y="233" width="19" height="87" rx="3" fill="#3fb950" />
-  <text class="valg" x="1103.5" y="228" text-anchor="middle">145</text>
+  <rect x="1069" y="233" width="19" height="87" rx="3" fill="#58a6ff" />
+  <text class="valm" x="1078.5" y="228" text-anchor="middle">145</text>
+  <rect x="1094" y="239" width="19" height="81" rx="3" fill="#3fb950" />
+  <text class="valg" x="1103.5" y="234" text-anchor="middle">135</text>
   <text class="lbl" x="1078" y="342" text-anchor="middle">C=4 256K</text>
-  <text class="gain" x="1078" y="359" text-anchor="middle">+13%</text>
+  <text class="gain" x="1078" y="359" text-anchor="middle">+5%</text>
 </svg>

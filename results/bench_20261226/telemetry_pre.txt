@@ -1,0 +1,12 @@
+timestamp=2026-12-26T00:24:49-05:00
+git_head=2e00283
+container=/setup-machine-vllm-slot-1-1 image=ds-sm120:latest id=sha256:cbec02d3038a3a03b9537a3ceae9ee95f7e0087c22dc7be1bc82ce70156e1655
+# HELP vllm:cache_config_info Information of the LLMEngine CacheConfig
+# TYPE vllm:cache_config_info gauge
+vllm:cache_config_info{engine="0",model_name="deepseek-ai/DeepSeek-V4.1-Flash-1214",block_size="16",cache_dtype="fp4",enable_prefix_caching="True",num_gpu_blocks="441631"} 1.0
+mem_pre=6.272GiB / 110GiB
+index, name, memory.used [MiB], memory.free [MiB], memory.total [MiB], power.draw [W], temperature.gpu
+0, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 87918 MiB, 9333 MiB, 97887 MiB, 9.29 W, 30
+1, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 89316 MiB, 7935 MiB, 97887 MiB, 14.39 W, 24
+2, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 88046 MiB, 9205 MiB, 97887 MiB, 14.69 W, 27
+3, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 87918 MiB, 9333 MiB, 97887 MiB, 12.62 W, 35

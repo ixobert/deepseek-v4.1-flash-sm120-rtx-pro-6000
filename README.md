@@ -4,13 +4,13 @@ Native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/DeepSeek-V
 
 ## Highlights
 
-- **Lossless and audited (`v20261222`):** Native MXFP4 experts, FP8 attention, and BF16/FP32 KV up to 1M tokens — **87.5% on MMLU-Pro** (175/200, 0 errors), 100% bit-exact greedy repeatability, and **10/10 needles at ~1M tokens**.
-- **Faster than vLLM across the board:** Up to **2.23×** faster single-stream decode, **14–79%** higher concurrent throughput, **3–7×** lower TTFT, and **16.9×** faster cold boot (~74s vs. 21m).
-- **Official API & vision parity:** Matches the official DeepSeek-V4.1 chat template, reasoning effort controls, DSML tool parsing, 262K default output cap, and native GPU-0 vision.
-- **Two memory profiles:** Balanced `C=16` default (256K GDDR7 KV + 36 GiB GPU Engram) and a `1m` specialist (`C=2`, full 1M KV resident in GDDR7 with zero UVM overflow).
-- **Zero Python runtime:** Self-contained ~5.2 GB CUDA 13.4 Docker image serving `/v1/chat/completions`, `/v1/responses`, and `/metrics` with zero swap usage.
+- **Native NVFP4/MXFP4 KV (`v20261226`):** Official `fp4` KV (`890 B/tok`, **3.6× smaller** than BF16) puts **7.07M KV tokens** directly in GDDR7 on one unified `C=16` profile (up to **7× full 1M contexts** simultaneously with zero UVM overflow) while retaining the 36 GiB GPU Engram cache. `DS_KV_DTYPE=bf16` remains available for lossless BF16 KV.
+- **Faster than vLLM — and 8.9× faster at 1M:** Up to **2.09×** faster `C=1` decode (`358 tok/s`), **`1,037 tok/s`** at `C=8` (**+45%**), **3.4–6.8×** lower TTFT, **15.9×** faster cold boot (`79s` vs. `21m`), and **`85.8s` cold ~1M prefill** (`11.6k tok/s`) with **`0.90s` warm TTFT** and **`396–402 tok/s` decode** at ~1M tokens.
+- **Audited quality & vision:** **85.5% MMLU-Pro** (`171/200`, `T=1.0`, `effort=low`, 0 errors — within 1σ of BF16 `86.0–87.5%`), **10/10 needles at ~1M tokens**, 100% bit-exact greedy repeatability, SM120 Tensor-Core ViT SDPA (`222 ms` cold / `20 ms` cached `896×896`), DSML tool parsing, and 262K default output cap.
+- **Production-hardened runtime:** State-machine audited across TP4 collectives and CUDA graphs, MoE hot-swap stream fencing, KV prefix ownership, fail-closed HTTP/SSE streams, and clean `SIGTERM` drain (`3.05s`, exit `0`).
+- **Zero Python runtime:** Self-contained ~5.2 GB CUDA 13.4 Docker image (`6.3 GiB` idle / `14.4 GiB` peak host RAM after 1M sweep) serving `/v1/chat/completions`, `/v1/responses`, and `/metrics`.
 
-![Vanilla vLLM vs. Lossless SM120 Optimization Ladder](assets/progression_ladder.svg)
+![Vanilla vLLM vs. SM120 Optimization Ladder](assets/progression_ladder.svg)
 
 ![Scale and Long-Context Throughput vs. Vanilla vLLM](assets/scale_gains.svg)
 
@@ -22,33 +22,36 @@ Native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/DeepSeek-V
 
 Throughput bars are shown above; this table covers boot time, quality, TTFT, cold prefill, and 1M context on `4× RTX PRO 6000` (125 GiB DDR5, PCIe Gen5 NVMe).
 
-| Metric | Vanilla vLLM LIL* | `ds-sm120` (`v20261222`)† | Delta |
+| Metric | Vanilla vLLM LIL* | `ds-sm120` (`v20261226`)† | Delta |
 |---|---:|---:|---:|
-| Cold boot time | 20m 54s (1,254s) | **~74s** | **16.9× faster** |
-| Greedy repeatability | Fail (98/807 chars) | **Pass (768/768)** | **Bit-exact** |
-| Max context / KV dtype | 262K (FP8 KV) | **1M (BF16/FP32 KV)** | **4× ctx, lossless** |
-| Stratified MMLU-Pro (200q) | — | **87.5% (175/200)** | `T=1.0`, `effort=low` |
-| Host RAM / swap | 40.5 GiB / 2.2 GiB | **~16–19 GiB / 0 KB** | **-53% RAM, 0 swap** |
-| 6K warm prefix TTFT | 263.2 ms | **47.6 ms** | **5.5× lower** |
-| `c1_6k` / `c16_6k` TTFT | 258.6 ms p50 / 1.45s p95 | **43.8 ms p50 / 209 ms p95** | **5.9× / 6.9× lower** |
-| `c8_64k` / `c8_128k` p50 TTFT | 793 ms / 1.83s | **243 ms / 411 ms** | **3.3× / 4.5× lower** |
-| `c4_256k` p50 TTFT | 1.61s | **569 ms** | **2.8× lower** |
-| Cold prefill (`4K` / `64K`) | 7.7k / 12.2k tok/s | **11.5k / 13.0k tok/s** | **+50% / +6.3%** |
-| Cold prefill (`128K` / `256K`) | 12.3k / 12.1k tok/s | **10.8k / 7.1k tok/s**‡ | Cold NVMe Engram |
-| 1M 10-needle (`996K–997K`) | Unsupported | **10/10 exact** (`3.82s` warm) | Exact sum `5,060,698`§ |
+| Cold boot time | 20m 54s (1,254s) | **79s** | **15.9× faster** |
+| Greedy repeatability | Fail (98/807 chars) | **Pass (827/827)** | **Bit-exact** |
+| Max context / GDDR7 KV | 262K (FP8 KV) | **1M (NVFP4/MXFP4, 7.07M tok)** | **4× ctx, 3.6× denser** |
+| Stratified MMLU-Pro (200q) | — | **85.5% (171/200)** | `T=1.0`, `effort=low` (BF16: 86–87.5%) |
+| Host RAM (idle / post-1M) | 40.5 GiB | **6.3 GiB / 14.4 GiB** | **-64% peak RAM** |
+| 6K warm prefix TTFT | 263.2 ms | **46.2 ms** | **5.7× lower** |
+| `c1_6k` / `c16_6k` TTFT | 258.6 ms p50 / 1.45s p95 | **44.7 ms p50 / 214 ms p95** | **5.8× / 6.8× lower** |
+| `c8_64k` / `c8_128k` p50 TTFT | 793 ms / 1.83s | **236 ms / 419 ms** | **3.4× / 4.4× lower** |
+| `c4_256k` p50 TTFT | 1.61s | **449 ms** | **3.6× lower** |
+| Cold prefill (`4K` / `64K`) | 7.7k / 12.2k tok/s | **11.2k / 13.0k tok/s** | **+46% / +6.4%** |
+| Cold prefill (`128K` / `256K`) | 12.3k / 12.1k tok/s | **13.0k / 12.8k tok/s** | **+5.6% / +6.2%** |
+| 1M cold prefill (`996K` tok) | Unsupported | **85.8s (11.6k tok/s)** | **8.9× faster** vs. BF16 UVM (`764s`) |
+| 1M warm TTFT / decode (`996K`) | Unsupported | **0.90s / 396–402 tok/s** | **4.2× lower / 3.5× faster** vs. BF16 UVM |
+| 1M 10-needle (`996K–997K`) | Unsupported | **10/10 exact** | Exact sum `5,060,698`‡ |
 
-*\*Unpatched `ghcr.io/local-inference-lab/vllm:release-10152026` (B12X, FP8 KV, `max-model-len 262144`, `results/scale_vllm_lil_baseline.json`). Upstream vLLM cannot boot this checkpoint on SM120 yet (`#62238`, `#58910`).*
-*†Live production receipts in [results/audit_20261222/](results/audit_20261222/) (`3,237–4,635 MiB` free VRAM post-`c4_256k`). ‡Unprimed live container saw NVMe Engram variance (`EXP #13` hit `13.0k` / `12.8k` warm). §Turn 1 & Turn 3 bit-exact; Turn 2 uncached `k=191` tie-break tracked in `EXP #16`.*
+*\*Unpatched `ghcr.io/local-inference-lab/vllm:release-10152026` (B12X, FP8 KV, `max-model-len 262144`, [results/scale_vllm_lil_baseline.json](results/scale_vllm_lil_baseline.json)). Upstream vLLM cannot boot this checkpoint on SM120 yet (`#62238`, `#58910`).*
+*†Live production receipts in [results/bench_20261226/](results/bench_20261226/) (`5,683–6,951 MiB` free VRAM per GPU post-1M sweep). ‡Turn 1 cold==warm (`308/308` chars) and Turn 3 (`192/192` chars) bit-exact; Turn 2 uncached `k=191` tie-break tracked in `EXP #16`.*
 
 ---
 
 ## How It Works
 
+- **Official NVFP4/MXFP4 KV cache:** Compresses MLA KV latents + RoPE keys to `890 B/tok` (3.6× smaller than BF16) with fused SM120 quantize/dequantize decode & prefill kernels, fitting **7.07M tokens** in GDDR7 with zero UVM spillover up to 1M context.
 - **TP=4 sharded MoE & Engram:** Shards all 384 experts (`384×576`/GPU) and Engram projections across all 4 GPUs to remove EP stragglers and save 243 MiB/GPU.
 - **PCIe Gen5 ring-bijection P2P:** Reaches 44.3 GB/s/GPU without NVLink, fuses decode AllReduces with residual RMSNorm, and overlaps prefill compute with AllReduce.
 - **36 GiB GPU Hot-Engram cache:** Holds the hottest 146M n-gram rows in GDDR7 and uses zero-fault `pread` for cold NVMe misses.
 - **TP=4 batched DSpark-5 drafting:** Runs speculative decoding up to `C=16` with fast integer sampling and a single-barrier rank-0 logits gather.
-- **GPU-local prefix reuse & UVM guardrails:** Restores cached prefixes via GDDR7 copy, runs ViT vision on the coolest GPU, and reclaims idle KV above a 3 GiB free-VRAM watermark.
+- **SM120 TC ViT & prefix reuse:** Runs 0-spill Tensor-Core ViT SDPA on the coolest GPU with a bounded host vision LRU cache, and restores cached prefixes via GDDR7 D2D copy + sparse long-context checkpoints.
 
 ---
 
@@ -64,49 +67,38 @@ ln -s /path/to/huggingface/hub/models--deepseek-ai--DeepSeek-V4.1-Flash-1214/sna
 cargo build --release --bin ds
 
 # Unit and CUDA kernel tests
-cargo test --release -p ds-weights
 cargo test --release -p ds-cuda -- --test-threads=1
-cargo test --release -p ds-engram
-cargo test --release -p ds-engine --lib scheduler::tests
-cargo test --release -p ds-engine --lib engram_gpu
+cargo test -p ds-engram -p ds-frontend -p ds-server
+cargo test -p ds-engine --lib
 ```
 
 ### 2. Serve on 4× RTX PRO 6000
 
-**Default balanced profile (`C=16`, 256K GDDR7 KV + 36 GiB GPU Engram, 1M via UVM tail):**
+**Unified production profile (`C=16`, 7.07M GDDR7 NVFP4/MXFP4 KV + 36 GiB GPU Engram, native 1M context):**
 
 ```bash
 MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=4 \
 DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=9 \
-DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_VRAM_MAX_TOKS=262144 DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
+DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_DTYPE=fp4 DS_KV_VRAM_MAX_TOKS=1048576 \
+DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
   ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 16
 ```
 
-**`1m` full-GDDR7 profile (`C=2`, full 1M KV in GDDR7 + 24 GiB GPU Engram):**
-
-Each 1M slot uses 3.125 GiB/GPU of KV; capping `C=2` keeps worst-case active KV at ≤6.25 GiB/GPU (~4.6 GiB free on Rank 0 above the 3 GiB watermark). The 16 GiB host prefix cache holds 1 independent (8.1 GiB) or up to 3 deduplicated 1M snapshots (14.4 GiB).
-
-```bash
-MALLOC_MMAP_THRESHOLD_=131072 MALLOC_ARENA_MAX=4 \
-DS_GPU_ORDER=1,2,0,3 DS_ENGRAM_BACKEND=mmap DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=6 \
-DS_PREFIX_CACHE_MAX_MIB=16384 DS_KV_VRAM_MAX_TOKS=1048576 DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
-  ./target/release/ds serve --host 0.0.0.0 --port 8000 --max-num-seqs 2
-```
+*For bit-exact BF16/FP32 KV fallback, set `DS_KV_DTYPE=bf16` (and `DS_KV_VRAM_MAX_TOKS=262144` for `C=16`, or `DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=6` + `--max-num-seqs 2` for full-GDDR7 1M BF16 KV).*
 
 **Docker ([deploy/Dockerfile](deploy/Dockerfile)):**
 
-Swap `DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=6`, `DS_KV_VRAM_MAX_TOKS=1048576`, and `--max-num-seqs 2` for the `1m` profile.
-
 ```bash
 docker build -f deploy/Dockerfile -t ds-sm120:latest .
-docker run --rm --gpus all --ipc=host --security-opt seccomp=unconfined \
+docker run --rm --gpus all --ipc=host --ulimit memlock=-1:-1 \
   -v /path/to/huggingface:/mnt/nvme2/huggingface:ro \
   -v /path/to/cache:/root/.cache/vllm \
   -p 127.0.0.1:8000:8000 \
   -e DS_GPU_ORDER=1,2,0,3 \
   -e DS_ENGRAM_GPU_CACHE_GIB_PER_GPU=9 \
   -e DS_PREFIX_CACHE_MAX_MIB=16384 \
-  -e DS_KV_VRAM_MAX_TOKS=262144 \
+  -e DS_KV_DTYPE=fp4 \
+  -e DS_KV_VRAM_MAX_TOKS=1048576 \
   -e DS_DEFAULT_MAX_OUTPUT_TOKENS=262144 \
   ds-sm120:latest --host 0.0.0.0 --port 8000 --max-num-seqs 16
 ```
