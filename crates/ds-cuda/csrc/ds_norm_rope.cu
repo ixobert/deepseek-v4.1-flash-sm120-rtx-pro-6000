@@ -3626,38 +3626,48 @@ __global__ void __launch_bounds__(64, 8) indexer_score_tc_32x128_kernel(
 
 // Fast exact 2-pass 12-bit (4096-bucket) vectorized float4 Radix Top-K + 0-global-read SMEM finish.
 // Cuts global score reads 2.5x (5 passes -> 2 passes), cand_block loads 8x (1 per 8 floats),
-// eliminates 32-to-1 warp SMEM histogram serialization via __match_any_sync, and scales across
-// all 188 SMs for small/medium batches via self-cleaning CUDA-Graph-safe multi-CTA split mode.
-static constexpr int IDX_RADIX12_BUCKETS = 4096;
-static constexpr int IDX_RADIX12_TIE_CAP = 2048;
-static constexpr int IDX_SPLIT_MAX_TOKS  = 96;
+// collapses exact-0.0f warp collisions via 1-cycle __ballot_sync (direct SMEM atomicAdd for non-zero
+// buckets, avoiding SM120 __match_any_sync overhead), unions hist[4096] with tie_k/tie_i (17.2 KiB
+// SMEM -> 4 CTAs/SM), short-circuits all-zero tie buckets in O(1), and scales across all 188 SMs for
+// small decode batches via self-cleaning CUDA-Graph-safe multi-CTA split mode (32K L2 tie buffer).
+static constexpr int IDX_RADIX12_BUCKETS       = 4096;
+static constexpr int IDX_RADIX12_TIE_CAP       = 2048;
+static constexpr int IDX_SPLIT_GLOBAL_TIE_CAP  = 32768;
+static constexpr int IDX_SPLIT_MAX_TOKS        = 8;
 
 struct alignas(128) IdxRadix12Smem {
-    uint32_t hist[IDX_RADIX12_BUCKETS]; // 16 KiB (also reused as 256-bucket hist during SMEM finish)
-    uint32_t tie_k[IDX_RADIX12_TIE_CAP]; // 8 KiB
-    int32_t  tie_i[IDX_RADIX12_TIE_CAP]; // 8 KiB
+    union {
+        uint32_t hist[IDX_RADIX12_BUCKETS]; // 16 KiB (Pass 0 + idx_find_best_b12 only)
+        struct {
+            uint32_t tie_k[IDX_RADIX12_TIE_CAP]; // 8 KiB (Pass 1 + SMEM tie finish)
+            int32_t  tie_i[IDX_RADIX12_TIE_CAP]; // 8 KiB (Pass 1 + SMEM tie finish + bitonic sort)
+        };
+    };
+    uint32_t hist8[256]; // 1 KiB (disjoint 8-bit histogram for tie-finish passes)
     uint32_t warp_tot[8];
     uint32_t best_b;
     uint32_t gt_cnt;
     uint32_t tie_cnt;
+    uint32_t zero_cnt;
     uint32_t tie_w;
     uint32_t out_cnt;
     int      is_last;
-}; // 32.1 KiB static SMEM -> 3 CTAs/SM on SM120 (100 KiB SMEM), zero dynamic smem attribute (CUDA-Graph safe)
+}; // 17.2 KiB static SMEM -> 4-5 CTAs/SM on SM120 (100 KiB SMEM), zero dynamic smem attribute (CUDA-Graph safe)
 
 struct alignas(128) IdxSplitTokState {
     uint32_t out_cnt;
     uint32_t tie_w;
     uint32_t done;
-    uint32_t _pad[29];
+    uint32_t zero_cnt;
+    uint32_t _pad[28];
 };
 
 struct alignas(128) IdxSplitWorkspace {
-    uint32_t         hist[IDX_SPLIT_MAX_TOKS][IDX_RADIX12_BUCKETS]; // 1.50 MiB
-    uint32_t         tie_k[IDX_SPLIT_MAX_TOKS][IDX_RADIX12_TIE_CAP]; // 0.75 MiB
-    int32_t          tie_i[IDX_SPLIT_MAX_TOKS][IDX_RADIX12_TIE_CAP]; // 0.75 MiB
-    IdxSplitTokState state[IDX_SPLIT_MAX_TOKS];                      // 12 KiB
-}; // ~3.01 MiB/GPU total; allocated lazily ONCE outside capture, self-reset to 0 by last CTA
+    uint32_t         hist[IDX_SPLIT_MAX_TOKS][IDX_RADIX12_BUCKETS];      // 128 KiB
+    uint32_t         tie_k[IDX_SPLIT_MAX_TOKS][IDX_SPLIT_GLOBAL_TIE_CAP]; // 1.00 MiB
+    int32_t          tie_i[IDX_SPLIT_MAX_TOKS][IDX_SPLIT_GLOBAL_TIE_CAP]; // 1.00 MiB
+    IdxSplitTokState state[IDX_SPLIT_MAX_TOKS];                           // 1 KiB
+}; // ~2.13 MiB/GPU total; allocated lazily ONCE outside capture, self-reset to 0 by last CTA
 
 static std::atomic<IdxSplitWorkspace*> g_idx_split_ws[DS_MAX_DEVS] = {};
 static std::mutex g_idx_split_ws_mu[DS_MAX_DEVS];
@@ -3690,12 +3700,24 @@ static inline IdxSplitWorkspace* try_get_idx_split_ws(cudaStream_t st) {
     return ptr;
 }
 
-__device__ __forceinline__ void idx_warp_hist_add(uint32_t* s_hist, uint32_t bucket) {
-    unsigned active = __activemask();
-    unsigned peers = __match_any_sync(active, bucket);
-    int leader = __ffs(peers) - 1;
-    if ((threadIdx.x & 31) == leader) {
-        atomicAdd(&s_hist[bucket], static_cast<uint32_t>(__popc(peers)));
+// Fast 12-bit histogram update: collapses exact +0.0f (key == 0x80000000u, bucket 2048) via 1-cycle
+// __ballot_sync (32x less bank contention on ReLU-clamped zeros) and counts exact zeros to enable
+// O(1) zero-scan tie-finish when bucket 2048 contains solely +0.0f. Non-zero keys use 1-instruction
+// direct SMEM atomicAdd (2x faster than __match_any_sync on high-entropy 4096-bucket scores).
+__device__ __forceinline__ void idx_hist12_add_key(
+    uint32_t* s_hist, uint32_t* s_zero_cnt, uint32_t key) {
+    const unsigned active = __activemask();
+    const bool is_z = (key == 0x80000000u);
+    const unsigned zmask = __ballot_sync(active, is_z);
+    if (is_z) {
+        const int leader = __ffs(zmask) - 1;
+        if ((threadIdx.x & 31) == leader) {
+            const uint32_t cnt = static_cast<uint32_t>(__popc(zmask));
+            atomicAdd(&s_hist[2048u], cnt);
+            atomicAdd(s_zero_cnt, cnt);
+        }
+    } else {
+        atomicAdd(&s_hist[key >> 20], 1u);
     }
 }
 
@@ -3862,7 +3884,7 @@ __device__ __forceinline__ void idx_find_best_b12(
 
 __device__ __forceinline__ void idx_find_best_b8(
     IdxRadix12Smem& sm, int rem, int tid, int warp, int lane) {
-    uint32_t cnt = sm.hist[255 - tid];
+    uint32_t cnt = sm.hist8[255 - tid];
     uint32_t wi = cnt;
 #pragma unroll
     for (int off = 1; off < 32; off <<= 1) {
@@ -3952,16 +3974,17 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
 
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u);
 
-    // Zero 4096-bucket histogram (16 uint32/thread = 4 uint4 stores)
+    // Zero 4096-bucket histogram (16 uint32/thread = 4 uint4 stores) + zero counter
     uint4* h4 = reinterpret_cast<uint4*>(sm.hist);
     const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         h4[i * 256 + tid] = z4;
     }
+    if (tid == 0) sm.zero_cnt = 0u;
     __syncthreads();
 
-    // PASS 0: Vectorized float4 warp-aggregated 12-bit histogram
+    // PASS 0: Vectorized float4 12-bit histogram (zero-ballot + direct SMEM atomicAdd)
     if constexpr (FULL_SCORE_STRIDE && HAS_CANDS) {
         if (use_cands) {
             for (int b = tid; b < cand_topk_blocks; b += 256) {
@@ -3970,20 +3993,20 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
                 if (aligned4 && blk >= 0 && base + 8 <= compress_len) {
                     float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + base));
                     float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + base + 4));
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v0.x) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v0.y) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v0.z) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v0.w) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v1.x) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v1.y) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v1.z) >> 20);
-                    idx_warp_hist_add(sm.hist, indexer_score_to_key(v1.w) >> 20);
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.x));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.y));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.z));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v0.w));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.x));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.y));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.z));
+                    idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v1.w));
                 } else {
 #pragma unroll
                     for (int j = 0; j < 8; ++j) {
                         int orig_t = base + j;
                         float v = (blk >= 0 && orig_t < compress_len) ? __ldg(scores + orig_t) : -INFINITY;
-                        idx_warp_hist_add(sm.hist, indexer_score_to_key(v) >> 20);
+                        idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v));
                     }
                 }
             }
@@ -3992,17 +4015,17 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = tid; i < n4; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.x) >> 20);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.y) >> 20);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.z) >> 20);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.w) >> 20);
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.x));
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.y));
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.z));
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.w));
             }
             for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
             }
         } else {
             for (int t = tid; t < scan_len; t += 256) {
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     } else {
@@ -4011,17 +4034,17 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = tid; i < n4; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.x) >> 20);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.y) >> 20);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.z) >> 20);
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(v.w) >> 20);
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.x));
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.y));
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.z));
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(v.w));
             }
             for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
             }
         } else {
             for (int t = tid; t < scan_len; t += 256) {
-                idx_warp_hist_add(sm.hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     }
@@ -4036,9 +4059,13 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
 
     const uint32_t best_b = sm.best_b;
     const uint32_t total_ties = sm.tie_cnt;
+    const uint32_t zero_cnt = sm.zero_cnt;
     const int rem_needed = index_topk - static_cast<int>(sm.gt_cnt);
+    const bool exact_zero_tie = (rem_needed > 0 && best_b == 2048u && zero_cnt == total_ties);
+    const bool collect_smem_ties = (!exact_zero_tie && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP));
 
     // PASS 1: Single vectorized scan — direct emit for b12 > best_b, SMEM collect for b12 == best_b
+    // (sm.hist is dead after __syncthreads() above, so sm.tie_k/sm.tie_i union is safe to write).
     auto process_elem = [&](float val, int orig_t) {
         uint32_t k = indexer_score_to_key(val);
         uint32_t b12 = k >> 20;
@@ -4047,7 +4074,7 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             if (p < static_cast<uint32_t>(index_topk)) {
                 out_row[window_size + p] = (orig_t < compress_len) ? (ring_cap + orig_t) : -1;
             }
-        } else if (b12 == best_b && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+        } else if (b12 == best_b && collect_smem_ties) {
             uint32_t tp = atomicAdd(&sm.tie_w, 1u);
             if (tp < static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
                 sm.tie_k[tp] = k;
@@ -4132,11 +4159,15 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
     }
     __syncthreads();
 
-    // Fast path: finish remaining 20 bits (8/8/4-bit) 100% IN SMEM (0 global reads!)
+    // Fast path: O(1) exact-zero short-circuit OR 0-global-read SMEM finish (sm.hist8)
     uint32_t asc_tie_thresh = 0u;
     int asc_tie_rem = 0;
     bool need_asc_tie_scan = false;
-    if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+    if (exact_zero_tie) {
+        asc_tie_thresh = 0x80000000u;
+        asc_tie_rem = rem_needed;
+        need_asc_tie_scan = true;
+    } else if (rem_needed > 0 && collect_smem_ties) {
         const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)));
         if (n_ties <= rem_needed) {
             const int base_out = static_cast<int>(sm.out_cnt);
@@ -4161,11 +4192,11 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             for (int pass = 0; pass < 3; ++pass) {
                 int sh = shifts[pass];
                 uint32_t bm = bmasks[pass];
-                sm.hist[tid] = 0u;
+                sm.hist8[tid] = 0u;
                 __syncthreads();
                 for (int i = tid; i < n_ties; i += 256) {
                     uint32_t k = sm.tie_k[i];
-                    if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                    if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
                 }
                 __syncthreads();
                 idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -4174,7 +4205,7 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
                 rem -= static_cast<int>(sm.gt_cnt);
             }
             const uint32_t thresh = prefix;
-            const uint32_t eq_cnt = sm.hist[sm.best_b];
+            const uint32_t eq_cnt = sm.hist8[sm.best_b];
             for (int i = tid; i < n_ties; i += 256) {
                 if (sm.tie_k[i] > thresh) {
                     uint32_t p = atomicAdd(&sm.out_cnt, 1u);
@@ -4203,7 +4234,7 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             }
         }
     } else if (rem_needed > 0) {
-        // Rare exact global fallback when > 2048 elements share the exact same top 12 bits
+        // Rare exact global fallback when > 2048 non-zero elements share the exact same top 12 bits
         uint32_t prefix = best_b << 20;
         uint32_t pmask = 0xFFF00000u;
         int rem = rem_needed;
@@ -4231,11 +4262,11 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
         for (int pass = 0; pass < 3; ++pass) {
             int sh = shifts[pass];
             uint32_t bm = bmasks[pass];
-            sm.hist[tid] = 0u;
+            sm.hist8[tid] = 0u;
             __syncthreads();
             for (int t = tid; t < scan_len; t += 256) {
                 uint32_t k = indexer_score_to_key(load_s(t));
-                if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
             }
             __syncthreads();
             idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -4244,7 +4275,7 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
             rem -= static_cast<int>(sm.gt_cnt);
         }
         const uint32_t thresh = prefix;
-        const uint32_t eq_cnt = sm.hist[sm.best_b];
+        const uint32_t eq_cnt = sm.hist8[sm.best_b];
         for (int t = tid; t < scan_len; t += 256) {
             uint32_t k = indexer_score_to_key(load_s(t));
             if ((k >> 20) == best_b && k > thresh) {
@@ -4341,7 +4372,7 @@ __device__ __forceinline__ void indexer_topk_radix12_single_cta_body(
 }
 
 template <bool FULL_SCORE_STRIDE, bool HAS_CANDS>
-__global__ void __launch_bounds__(256, 3) indexer_topk_radix12_v2_kernel(
+__global__ void __launch_bounds__(256, 4) indexer_topk_radix12_v2_kernel(
     const int32_t* __restrict__ pos_ids,
     const float* __restrict__ score_scratch,
     const int32_t* __restrict__ cand_blocks,
@@ -4374,6 +4405,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
     int score_stride,
     int cand_topk_blocks) {
     __shared__ uint32_t s_hist[IDX_RADIX12_BUCKETS];
+    __shared__ uint32_t s_zero_cnt;
 
     const int split_id = static_cast<int>(blockIdx.x);
     const int num_splits = static_cast<int>(gridDim.x);
@@ -4398,6 +4430,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
     for (int i = 0; i < 4; ++i) {
         h4[i * 256 + tid] = z4;
     }
+    if (tid == 0) s_zero_cnt = 0u;
     __syncthreads();
 
     if constexpr (HAS_CANDS) {
@@ -4412,20 +4445,20 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
                     if (aligned4 && blk >= 0 && base + 8 <= compress_len) {
                         float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + base));
                         float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + base + 4));
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.x) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.y) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.z) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.w) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.x) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.y) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.z) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.w) >> 20);
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.x));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.y));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.z));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.w));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.x));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.y));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.z));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.w));
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
                             int orig_t = base + j;
                             float v = (blk >= 0 && orig_t < compress_len) ? __ldg(scores + orig_t) : -INFINITY;
-                            idx_warp_hist_add(s_hist, indexer_score_to_key(v) >> 20);
+                            idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v));
                         }
                     }
                 } else {
@@ -4433,18 +4466,18 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
                     if (aligned4) {
                         float4 v0 = __ldg(reinterpret_cast<const float4*>(scores + s_base));
                         float4 v1 = __ldg(reinterpret_cast<const float4*>(scores + s_base + 4));
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.x) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.y) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.z) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v0.w) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.x) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.y) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.z) >> 20);
-                        idx_warp_hist_add(s_hist, indexer_score_to_key(v1.w) >> 20);
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.x));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.y));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.z));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v0.w));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.x));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.y));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.z));
+                        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v1.w));
                     } else {
 #pragma unroll
                         for (int j = 0; j < 8; ++j) {
-                            idx_warp_hist_add(s_hist, indexer_score_to_key(__ldg(scores + s_base + j)) >> 20);
+                            idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + s_base + j)));
                         }
                     }
                 }
@@ -4457,14 +4490,14 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = i4_begin + tid; i < i4_end; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.x) >> 20);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.y) >> 20);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.z) >> 20);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.w) >> 20);
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.x));
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.y));
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.z));
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.w));
             }
             if (split_id == 0) {
                 for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                    idx_warp_hist_add(s_hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                    idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
                 }
             }
         } else {
@@ -4472,7 +4505,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const int t_begin = min(scan_len, split_id * t_per);
             const int t_end = min(scan_len, t_begin + t_per);
             for (int t = t_begin + tid; t < t_end; t += 256) {
-                idx_warp_hist_add(s_hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     } else {
@@ -4484,14 +4517,14 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const float4* s4 = reinterpret_cast<const float4*>(scores);
             for (int i = i4_begin + tid; i < i4_end; i += 256) {
                 float4 v = __ldg(s4 + i);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.x) >> 20);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.y) >> 20);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.z) >> 20);
-                idx_warp_hist_add(s_hist, indexer_score_to_key(v.w) >> 20);
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.x));
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.y));
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.z));
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(v.w));
             }
             if (split_id == 0) {
                 for (int t = (n4 << 2) + tid; t < scan_len; t += 256) {
-                    idx_warp_hist_add(s_hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                    idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
                 }
             }
         } else {
@@ -4499,7 +4532,7 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             const int t_begin = min(scan_len, split_id * t_per);
             const int t_end = min(scan_len, t_begin + t_per);
             for (int t = t_begin + tid; t < t_end; t += 256) {
-                idx_warp_hist_add(s_hist, indexer_score_to_key(__ldg(scores + t)) >> 20);
+                idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(__ldg(scores + t)));
             }
         }
     }
@@ -4512,12 +4545,15 @@ __global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_hist_kernel
             atomicAdd(&g_hist_tok[b], c);
         }
     }
+    if (tid == 0 && s_zero_cnt != 0u) {
+        atomicAdd(&ws->state[tok].zero_cnt, s_zero_cnt);
+    }
 }
 
 // Multi-CTA split Radix-12 Top-K Kernel 2 (Emit + Last-Arriver Tie-Finish + Sort + Self-Clean):
 // grid = (S, n_tokens), block = 256. Unconditionally resets ws->hist[tok] and ws->state[tok] to 0.
 template <bool FULL_SCORE_STRIDE, bool HAS_CANDS>
-__global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel(
+__global__ void __launch_bounds__(256, 4) indexer_topk_radix12_split_emit_kernel(
     const int32_t* __restrict__ pos_ids,
     const float* __restrict__ score_scratch,
     const int32_t* __restrict__ cand_blocks,
@@ -4609,6 +4645,10 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
     const int rem_needed = index_topk - static_cast<int>(sm.gt_cnt);
 
     IdxSplitTokState* st_tok = &ws->state[tok];
+    const uint32_t zero_cnt = idx_ld_cg_u32(&st_tok->zero_cnt);
+    const bool exact_zero_tie = (rem_needed > 0 && best_b == 2048u && zero_cnt == total_ties);
+    const bool collect_global_ties =
+        (!exact_zero_tie && total_ties <= static_cast<uint32_t>(IDX_SPLIT_GLOBAL_TIE_CAP));
     uint32_t* g_tie_k_tok = ws->tie_k[tok];
     int32_t* g_tie_i_tok = ws->tie_i[tok];
     const bool aligned4 = ((reinterpret_cast<uintptr_t>(scores) & 15u) == 0u);
@@ -4621,9 +4661,9 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
             if (p < static_cast<uint32_t>(index_topk)) {
                 idx_st_cg_s32(out_row + window_size + p, (orig_t < compress_len) ? (ring_cap + orig_t) : -1);
             }
-        } else if (b12 == best_b && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+        } else if (b12 == best_b && collect_global_ties) {
             uint32_t tp = atomicAdd(&st_tok->tie_w, 1u);
-            if (tp < static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+            if (tp < static_cast<uint32_t>(IDX_SPLIT_GLOBAL_TIE_CAP)) {
                 idx_st_cg_u32(g_tie_k_tok + tp, k);
                 idx_st_cg_s32(g_tie_i_tok + tp, orig_t);
             }
@@ -4756,12 +4796,17 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
         idx_st_cg_u32(&st_tok->out_cnt, 0u);
         idx_st_cg_u32(&st_tok->tie_w, 0u);
         idx_st_cg_u32(&st_tok->done, 0u);
+        idx_st_cg_u32(&st_tok->zero_cnt, 0u);
     }
 
     uint32_t asc_tie_thresh = 0u;
     int asc_tie_rem = 0;
     bool need_asc_tie_scan = false;
-    if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+    if (exact_zero_tie) {
+        asc_tie_thresh = 0x80000000u;
+        asc_tie_rem = rem_needed;
+        need_asc_tie_scan = true;
+    } else if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
         const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)));
         for (int i = tid; i < n_ties; i += 256) {
             sm.tie_k[i] = idx_ld_cg_u32(g_tie_k_tok + i);
@@ -4791,11 +4836,11 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
             for (int pass = 0; pass < 3; ++pass) {
                 int sh = shifts[pass];
                 uint32_t bm = bmasks[pass];
-                sm.hist[tid] = 0u;
+                sm.hist8[tid] = 0u;
                 __syncthreads();
                 for (int i = tid; i < n_ties; i += 256) {
                     uint32_t k = sm.tie_k[i];
-                    if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                    if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
                 }
                 __syncthreads();
                 idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -4804,7 +4849,7 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
                 rem -= static_cast<int>(sm.gt_cnt);
             }
             const uint32_t thresh = prefix;
-            const uint32_t eq_cnt = sm.hist[sm.best_b];
+            const uint32_t eq_cnt = sm.hist8[sm.best_b];
             for (int i = tid; i < n_ties; i += 256) {
                 if (sm.tie_k[i] > thresh) {
                     uint32_t p = atomicAdd(&sm.out_cnt, 1u);
@@ -4821,6 +4866,73 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
                         uint32_t p = atomicAdd(&sm.out_cnt, 1u);
                         if (p < static_cast<uint32_t>(index_topk)) {
                             int orig_t = sm.tie_i[i];
+                            idx_st_cg_s32(out_row + window_size + p, (orig_t < compress_len) ? (ring_cap + orig_t) : -1);
+                        }
+                    }
+                }
+                __syncthreads();
+            } else if (rem > 0) {
+                asc_tie_thresh = thresh;
+                asc_tie_rem = rem;
+                need_asc_tie_scan = true;
+            }
+        }
+    } else if (rem_needed > 0 && collect_global_ties) {
+        // L2-hot global tie-buffer finish (2048 < total_ties <= 32768): avoids 5x full score-array rescans!
+        const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_SPLIT_GLOBAL_TIE_CAP)));
+        if (n_ties <= rem_needed) {
+            const int base_out = static_cast<int>(sm.out_cnt);
+            for (int i = tid; i < n_ties; i += 256) {
+                int p = base_out + i;
+                if (p < index_topk) {
+                    int orig_t = idx_ld_cg_s32(g_tie_i_tok + i);
+                    idx_st_cg_s32(out_row + window_size + p, (orig_t < compress_len) ? (ring_cap + orig_t) : -1);
+                }
+            }
+            if (tid == 0) {
+                sm.out_cnt = min(static_cast<uint32_t>(index_topk), static_cast<uint32_t>(base_out + n_ties));
+            }
+            __syncthreads();
+        } else {
+            uint32_t prefix = best_b << 20;
+            uint32_t pmask = 0xFFF00000u;
+            int rem = rem_needed;
+            const int shifts[3] = {12, 4, 0};
+            const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x0Fu};
+#pragma unroll
+            for (int pass = 0; pass < 3; ++pass) {
+                int sh = shifts[pass];
+                uint32_t bm = bmasks[pass];
+                sm.hist8[tid] = 0u;
+                __syncthreads();
+                for (int i = tid; i < n_ties; i += 256) {
+                    uint32_t k = idx_ld_cg_u32(g_tie_k_tok + i);
+                    if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
+                }
+                __syncthreads();
+                idx_find_best_b8(sm, rem, tid, warp, lane);
+                prefix |= (sm.best_b << sh);
+                pmask |= (bm << sh);
+                rem -= static_cast<int>(sm.gt_cnt);
+            }
+            const uint32_t thresh = prefix;
+            const uint32_t eq_cnt = sm.hist8[sm.best_b];
+            for (int i = tid; i < n_ties; i += 256) {
+                if (idx_ld_cg_u32(g_tie_k_tok + i) > thresh) {
+                    uint32_t p = atomicAdd(&sm.out_cnt, 1u);
+                    if (p < static_cast<uint32_t>(index_topk)) {
+                        int orig_t = idx_ld_cg_s32(g_tie_i_tok + i);
+                        idx_st_cg_s32(out_row + window_size + p, (orig_t < compress_len) ? (ring_cap + orig_t) : -1);
+                    }
+                }
+            }
+            __syncthreads();
+            if (eq_cnt <= static_cast<uint32_t>(rem)) {
+                for (int i = tid; i < n_ties; i += 256) {
+                    if (idx_ld_cg_u32(g_tie_k_tok + i) == thresh) {
+                        uint32_t p = atomicAdd(&sm.out_cnt, 1u);
+                        if (p < static_cast<uint32_t>(index_topk)) {
+                            int orig_t = idx_ld_cg_s32(g_tie_i_tok + i);
                             idx_st_cg_s32(out_row + window_size + p, (orig_t < compress_len) ? (ring_cap + orig_t) : -1);
                         }
                     }
@@ -4860,11 +4972,11 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
         for (int pass = 0; pass < 3; ++pass) {
             int sh = shifts[pass];
             uint32_t bm = bmasks[pass];
-            sm.hist[tid] = 0u;
+            sm.hist8[tid] = 0u;
             __syncthreads();
             for (int t = tid; t < scan_len; t += 256) {
                 uint32_t k = indexer_score_to_key(load_s(t));
-                if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
             }
             __syncthreads();
             idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -4873,7 +4985,7 @@ __global__ void __launch_bounds__(256, 3) indexer_topk_radix12_split_emit_kernel
             rem -= static_cast<int>(sm.gt_cnt);
         }
         const uint32_t thresh = prefix;
-        const uint32_t eq_cnt = sm.hist[sm.best_b];
+        const uint32_t eq_cnt = sm.hist8[sm.best_b];
         for (int t = tid; t < scan_len; t += 256) {
             uint32_t k = indexer_score_to_key(load_s(t));
             if ((k >> 20) == best_b && k > thresh) {
@@ -5391,7 +5503,7 @@ __device__ __forceinline__ float idx_cand_blk8_max(
 // Fast single-CTA Radix-12 candidate block selector for cand_block_size == 8 && cand_topk_blocks <= 2048.
 // Fuses vectorized 2x float4 block-max into Pass 0's warp-aggregated 12-bit histogram, then runs
 // 1-pass emit + 0-global-read SMEM tie-finish + in-SMEM ascending bitonic sort.
-__global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
+__global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_v2_kernel(
     const int32_t* __restrict__ pos_ids,
     const float* __restrict__ score_scratch,
     float* __restrict__ cand_block_scores,
@@ -5440,13 +5552,14 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
     for (int i = 0; i < 4; ++i) {
         h4[i * 256 + tid] = z4;
     }
+    if (tid == 0) sm.zero_cnt = 0u;
     __syncthreads();
 
-    // PASS 0: Fused vectorized block-max + write blk_scores + warp-aggregated 12-bit histogram
+    // PASS 0: Fused vectorized block-max + write blk_scores + 12-bit histogram
     for (int b = tid; b < num_blocks; b += 256) {
         float mv = idx_cand_blk8_max(scores, b, last_blk, compress_len, aligned4);
         blk_scores[b] = mv;
-        idx_warp_hist_add(sm.hist, indexer_score_to_key(mv) >> 20);
+        idx_hist12_add_key(sm.hist, &sm.zero_cnt, indexer_score_to_key(mv));
     }
     __syncthreads();
 
@@ -5459,7 +5572,10 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
 
     const uint32_t best_b = sm.best_b;
     const uint32_t total_ties = sm.tie_cnt;
+    const uint32_t zero_cnt = sm.zero_cnt;
     const int rem_needed = cand_topk_blocks - static_cast<int>(sm.gt_cnt);
+    const bool exact_zero_tie = (rem_needed > 0 && best_b == 2048u && zero_cnt == total_ties);
+    const bool collect_smem_ties = (!exact_zero_tie && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP));
 
     // PASS 1: Vectorized scan over L2-hot blk_scores (plain loads: written by this CTA above)
     auto process_blk = [&](float val, int b) {
@@ -5470,7 +5586,7 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
             if (p < static_cast<uint32_t>(cand_topk_blocks)) {
                 out_blocks[p] = b;
             }
-        } else if (b12 == best_b && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+        } else if (b12 == best_b && collect_smem_ties) {
             uint32_t tp = atomicAdd(&sm.tie_w, 1u);
             if (tp < static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
                 sm.tie_k[tp] = k;
@@ -5502,7 +5618,11 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
     uint32_t asc_tie_thresh = 0u;
     int asc_tie_rem = 0;
     bool need_asc_tie_scan = false;
-    if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+    if (exact_zero_tie) {
+        asc_tie_thresh = 0x80000000u;
+        asc_tie_rem = rem_needed;
+        need_asc_tie_scan = true;
+    } else if (rem_needed > 0 && collect_smem_ties) {
         const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)));
         if (n_ties <= rem_needed) {
             const int base_out = static_cast<int>(sm.out_cnt);
@@ -5524,11 +5644,11 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
             for (int pass = 0; pass < 3; ++pass) {
                 int sh = shifts[pass];
                 uint32_t bm = bmasks[pass];
-                sm.hist[tid] = 0u;
+                sm.hist8[tid] = 0u;
                 __syncthreads();
                 for (int i = tid; i < n_ties; i += 256) {
                     uint32_t k = sm.tie_k[i];
-                    if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                    if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
                 }
                 __syncthreads();
                 idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -5537,7 +5657,7 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
                 rem -= static_cast<int>(sm.gt_cnt);
             }
             const uint32_t thresh = prefix;
-            const uint32_t eq_cnt = sm.hist[sm.best_b];
+            const uint32_t eq_cnt = sm.hist8[sm.best_b];
             for (int i = tid; i < n_ties; i += 256) {
                 if (sm.tie_k[i] > thresh) {
                     uint32_t p = atomicAdd(&sm.out_cnt, 1u);
@@ -5568,11 +5688,11 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
         for (int pass = 0; pass < 3; ++pass) {
             int sh = shifts[pass];
             uint32_t bm = bmasks[pass];
-            sm.hist[tid] = 0u;
+            sm.hist8[tid] = 0u;
             __syncthreads();
             for (int b = tid; b < num_blocks; b += 256) {
                 uint32_t k = indexer_score_to_key(blk_scores[b]);
-                if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
             }
             __syncthreads();
             idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -5581,7 +5701,7 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_v2_kernel(
             rem -= static_cast<int>(sm.gt_cnt);
         }
         const uint32_t thresh = prefix;
-        const uint32_t eq_cnt = sm.hist[sm.best_b];
+        const uint32_t eq_cnt = sm.hist8[sm.best_b];
         for (int b = tid; b < num_blocks; b += 256) {
             uint32_t k = indexer_score_to_key(blk_scores[b]);
             if ((k >> 20) == best_b && k > thresh) {
@@ -5661,6 +5781,7 @@ __global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_split_hist
     int cand_block_stride,
     int cand_topk_blocks) {
     __shared__ uint32_t s_hist[IDX_RADIX12_BUCKETS];
+    __shared__ uint32_t s_zero_cnt;
 
     const int split_id = static_cast<int>(blockIdx.x);
     const int num_splits = static_cast<int>(gridDim.x);
@@ -5699,12 +5820,13 @@ __global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_split_hist
     for (int i = 0; i < 4; ++i) {
         h4[i * 256 + tid] = z4;
     }
+    if (tid == 0) s_zero_cnt = 0u;
     __syncthreads();
 
     for (int b = b_begin + tid; b < b_end; b += 256) {
         float mv = idx_cand_blk8_max(scores, b, last_blk, compress_len, aligned4);
         blk_scores[b] = mv;
-        idx_warp_hist_add(s_hist, indexer_score_to_key(mv) >> 20);
+        idx_hist12_add_key(s_hist, &s_zero_cnt, indexer_score_to_key(mv));
     }
     __syncthreads();
 
@@ -5715,11 +5837,14 @@ __global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_split_hist
             atomicAdd(&g_hist_tok[b], c);
         }
     }
+    if (tid == 0 && s_zero_cnt != 0u) {
+        atomicAdd(&ws->state[tok].zero_cnt, s_zero_cnt);
+    }
 }
 
 // Multi-CTA split Radix-12 candidate block selection Kernel 2 (Emit + Tie-Finish + Bitonic Sort + Self-Clean):
 // grid = (S, n_tokens), block = 256. Unconditionally resets ws->hist[tok] and ws->state[tok] to 0.
-__global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit_kernel(
+__global__ void __launch_bounds__(256, 4) indexer_select_cand_radix12_split_emit_kernel(
     const int32_t* __restrict__ pos_ids,
     const float* __restrict__ cand_block_scores,
     IdxSplitWorkspace* __restrict__ ws,
@@ -5772,6 +5897,10 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
 
     const float* blk_scores = cand_block_scores + static_cast<size_t>(tok) * cand_block_stride;
     IdxSplitTokState* st_tok = &ws->state[tok];
+    const uint32_t zero_cnt = idx_ld_cg_u32(&st_tok->zero_cnt);
+    const bool exact_zero_tie = (rem_needed > 0 && best_b == 2048u && zero_cnt == total_ties);
+    const bool collect_global_ties =
+        (!exact_zero_tie && total_ties <= static_cast<uint32_t>(IDX_SPLIT_GLOBAL_TIE_CAP));
     uint32_t* g_tie_k_tok = ws->tie_k[tok];
     int32_t* g_tie_i_tok = ws->tie_i[tok];
 
@@ -5783,9 +5912,9 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
             if (p < static_cast<uint32_t>(cand_topk_blocks)) {
                 idx_st_cg_s32(out_blocks + p, b);
             }
-        } else if (b12 == best_b && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+        } else if (b12 == best_b && collect_global_ties) {
             uint32_t tp = atomicAdd(&st_tok->tie_w, 1u);
-            if (tp < static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+            if (tp < static_cast<uint32_t>(IDX_SPLIT_GLOBAL_TIE_CAP)) {
                 idx_st_cg_u32(g_tie_k_tok + tp, k);
                 idx_st_cg_s32(g_tie_i_tok + tp, b);
             }
@@ -5846,12 +5975,17 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
         idx_st_cg_u32(&st_tok->out_cnt, 0u);
         idx_st_cg_u32(&st_tok->tie_w, 0u);
         idx_st_cg_u32(&st_tok->done, 0u);
+        idx_st_cg_u32(&st_tok->zero_cnt, 0u);
     }
 
     uint32_t asc_tie_thresh = 0u;
     int asc_tie_rem = 0;
     bool need_asc_tie_scan = false;
-    if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
+    if (exact_zero_tie) {
+        asc_tie_thresh = 0x80000000u;
+        asc_tie_rem = rem_needed;
+        need_asc_tie_scan = true;
+    } else if (rem_needed > 0 && total_ties <= static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)) {
         const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_RADIX12_TIE_CAP)));
         for (int i = tid; i < n_ties; i += 256) {
             sm.tie_k[i] = idx_ld_cg_u32(g_tie_k_tok + i);
@@ -5878,11 +6012,11 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
             for (int pass = 0; pass < 3; ++pass) {
                 int sh = shifts[pass];
                 uint32_t bm = bmasks[pass];
-                sm.hist[tid] = 0u;
+                sm.hist8[tid] = 0u;
                 __syncthreads();
                 for (int i = tid; i < n_ties; i += 256) {
                     uint32_t k = sm.tie_k[i];
-                    if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                    if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
                 }
                 __syncthreads();
                 idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -5891,7 +6025,7 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
                 rem -= static_cast<int>(sm.gt_cnt);
             }
             const uint32_t thresh = prefix;
-            const uint32_t eq_cnt = sm.hist[sm.best_b];
+            const uint32_t eq_cnt = sm.hist8[sm.best_b];
             for (int i = tid; i < n_ties; i += 256) {
                 if (sm.tie_k[i] > thresh) {
                     uint32_t p = atomicAdd(&sm.out_cnt, 1u);
@@ -5913,6 +6047,68 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
                 need_asc_tie_scan = true;
             }
         }
+    } else if (rem_needed > 0 && collect_global_ties) {
+        // L2-hot global tie-buffer finish (2048 < total_ties <= 32768)
+        const int n_ties = static_cast<int>(min(sm.tie_w, static_cast<uint32_t>(IDX_SPLIT_GLOBAL_TIE_CAP)));
+        if (n_ties <= rem_needed) {
+            const int base_out = static_cast<int>(sm.out_cnt);
+            for (int i = tid; i < n_ties; i += 256) {
+                int p = base_out + i;
+                if (p < cand_topk_blocks) idx_st_cg_s32(out_blocks + p, idx_ld_cg_s32(g_tie_i_tok + i));
+            }
+            if (tid == 0) {
+                sm.out_cnt = min(static_cast<uint32_t>(cand_topk_blocks), static_cast<uint32_t>(base_out + n_ties));
+            }
+            __syncthreads();
+        } else {
+            uint32_t prefix = best_b << 20;
+            uint32_t pmask = 0xFFF00000u;
+            int rem = rem_needed;
+            const int shifts[3] = {12, 4, 0};
+            const uint32_t bmasks[3] = {0xFFu, 0xFFu, 0x0Fu};
+#pragma unroll
+            for (int pass = 0; pass < 3; ++pass) {
+                int sh = shifts[pass];
+                uint32_t bm = bmasks[pass];
+                sm.hist8[tid] = 0u;
+                __syncthreads();
+                for (int i = tid; i < n_ties; i += 256) {
+                    uint32_t k = idx_ld_cg_u32(g_tie_k_tok + i);
+                    if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
+                }
+                __syncthreads();
+                idx_find_best_b8(sm, rem, tid, warp, lane);
+                prefix |= (sm.best_b << sh);
+                pmask |= (bm << sh);
+                rem -= static_cast<int>(sm.gt_cnt);
+            }
+            const uint32_t thresh = prefix;
+            const uint32_t eq_cnt = sm.hist8[sm.best_b];
+            for (int i = tid; i < n_ties; i += 256) {
+                if (idx_ld_cg_u32(g_tie_k_tok + i) > thresh) {
+                    uint32_t p = atomicAdd(&sm.out_cnt, 1u);
+                    if (p < static_cast<uint32_t>(cand_topk_blocks)) {
+                        idx_st_cg_s32(out_blocks + p, idx_ld_cg_s32(g_tie_i_tok + i));
+                    }
+                }
+            }
+            __syncthreads();
+            if (eq_cnt <= static_cast<uint32_t>(rem)) {
+                for (int i = tid; i < n_ties; i += 256) {
+                    if (idx_ld_cg_u32(g_tie_k_tok + i) == thresh) {
+                        uint32_t p = atomicAdd(&sm.out_cnt, 1u);
+                        if (p < static_cast<uint32_t>(cand_topk_blocks)) {
+                            idx_st_cg_s32(out_blocks + p, idx_ld_cg_s32(g_tie_i_tok + i));
+                        }
+                    }
+                }
+                __syncthreads();
+            } else if (rem > 0) {
+                asc_tie_thresh = thresh;
+                asc_tie_rem = rem;
+                need_asc_tie_scan = true;
+            }
+        }
     } else if (rem_needed > 0) {
         uint32_t prefix = best_b << 20;
         uint32_t pmask = 0xFFF00000u;
@@ -5922,11 +6118,11 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
         for (int pass = 0; pass < 3; ++pass) {
             int sh = shifts[pass];
             uint32_t bm = bmasks[pass];
-            sm.hist[tid] = 0u;
+            sm.hist8[tid] = 0u;
             __syncthreads();
             for (int b = tid; b < num_blocks; b += 256) {
                 uint32_t k = indexer_score_to_key(__ldg(blk_scores + b));
-                if ((k & pmask) == prefix) idx_warp_hist_add(sm.hist, (k >> sh) & bm);
+                if ((k & pmask) == prefix) atomicAdd(&sm.hist8[(k >> sh) & bm], 1u);
             }
             __syncthreads();
             idx_find_best_b8(sm, rem, tid, warp, lane);
@@ -5935,7 +6131,7 @@ __global__ void __launch_bounds__(256, 3) indexer_select_cand_radix12_split_emit
             rem -= static_cast<int>(sm.gt_cnt);
         }
         const uint32_t thresh = prefix;
-        const uint32_t eq_cnt = sm.hist[sm.best_b];
+        const uint32_t eq_cnt = sm.hist8[sm.best_b];
         for (int b = tid; b < num_blocks; b += 256) {
             uint32_t k = indexer_score_to_key(__ldg(blk_scores + b));
             if ((k >> 20) == best_b && k > thresh) {
