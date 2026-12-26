@@ -1,6 +1,9 @@
 #include "ds_common.cuh"
 #include "ds_kernels.h"
 
+#include <atomic>
+#include <mutex>
+
 // ============================================================================
 // GB300 SM103 Zero-Stall, Zero-Fence Cooperative Megakernels (B = 1..16)
 //
@@ -16,9 +19,12 @@
 //                        runs topk_and_group_384_6 (UVA-first + LPT + 4-miss).
 //       * CTAs 384..558: hc_ffn_mixes_dot [M, 24] + row-24 sum_sq -> last-arriver
 //                        (old == 174) runs multi-warp Sinkhorn-20 for all M tokens.
-//   - Attn HC Megakernel (175 CTAs):
-//       * CTAs   0..174: hc_attn_mixes_dot [M, 24] + row-24 sum_sq -> last-arriver
-//                        (old == 174) runs multi-warp Sinkhorn-20 for all M tokens.
+//   - Attn/FFN-aux HC Megakernel (40 CTAs = ATTN_HC_SPLITS, 512 elems/CTA):
+//       * CTAs   0..39: load x_hc [M, 512] ONCE into SMEM (25x less x_hc traffic!),
+//                       8 warps x 3 rows/warp = all 24 hc_fn rows + row-24 sum_sq ->
+//                       __threadfence() + __syncthreads() -> last-arriver (old == 39)
+//                       runs vectorized 10x float4 load + multi-warp Sinkhorn-20.
+//                       120 (splitkv_stage1 at B=6) + 40 = 160 <= 188 SMs (1-wave co-resident!).
 // ============================================================================
 
 struct DsRouterHcSync {
@@ -29,8 +35,11 @@ struct DsRouterHcSync {
 static constexpr int MEGA_MAX_LAYERS = 64;
 static constexpr int MEGA_MAX_GROUPS = 256;
 static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
-static constexpr int MEGA_HC_SPLITS = 7; // 25 x 7 = 175 CTAs (<=188 SM120 SMs: exact 1-wave HC & 384+175=559 <= 3*188 FFN-router+HC!)
+static constexpr int MEGA_HC_SPLITS = 7; // 25 x 7 = 175 CTAs (<=188 SM120 SMs: 384+175=559 <= 3*188 FFN-router+HC!)
 static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
+static constexpr int ATTN_HC_SPLITS = 40; // 40 CTAs x 512 elems = 20480 exact; 120 (splitkv) + 40 = 160 <= 188 SMs!
+static_assert(20480 == ATTN_HC_SPLITS * 512, "HC_DIM=20480 must be exact multiple of ATTN_HC_SPLITS*512");
+static_assert(ATTN_HC_SPLITS % 4 == 0, "ATTN_HC_SPLITS must be multiple of 4 for 16B-aligned float4 partial loads");
 
 static DsRouterHcSync* g_router_hc_sync[DS_MAX_DEVS] = {};
 static float* g_mega_hc_partials[DS_MAX_DEVS] = {}; // [32, 25, MEGA_HC_SPLITS] (row 24 = sum_sq!)
@@ -82,6 +91,13 @@ __device__ __forceinline__ float mega_ld_f32_cg(const float* ptr) {
     return val;
 }
 
+__device__ __forceinline__ float4 mega_ld128_f32_cg(const float4* ptr) {
+    float4 val;
+    asm volatile("ld.global.cg.v4.f32 {%0,%1,%2,%3}, [%4];"
+        : "=f"(val.x), "=f"(val.y), "=f"(val.z), "=f"(val.w) : "l"(ptr) : "memory");
+    return val;
+}
+
 __device__ __forceinline__ void mega_st_u32_cg(uint32_t* ptr, uint32_t val) {
     asm volatile("st.global.cg.u32 [%0], %1;" :: "l"(ptr), "r"(val) : "memory");
 }
@@ -126,6 +142,98 @@ __device__ __forceinline__ void run_one_tok_sinkhorn_20(
         const float* pr = hc_partials + (static_cast<size_t>(tok) * 25 + lane) * MEGA_HC_SPLITS;
 #pragma unroll
         for (int sp = 0; sp < MEGA_HC_SPLITS; ++sp) v += mega_ld_f32_cg(pr + sp);
+    }
+    float rsqrt_val = rsqrtf(v * (1.0f / static_cast<float>(HC_DIM)) + norm_eps);
+    rsqrt_val = __shfl_sync(0xFFFFFFFFu, rsqrt_val, 24);
+    float sc0 = __ldg(hc_scale + 0);
+    float sc1 = __ldg(hc_scale + 1);
+    float sc2 = __ldg(hc_scale + 2);
+    if (lane < 4) {
+        float p = v * rsqrt_val * sc0 + __ldg(hc_base + lane);
+        out_pre[static_cast<size_t>(tok) * 4 + lane] = 1.0f / (1.0f + expf(-p)) + hc_eps;
+    } else if (lane < 8) {
+        int j = lane - 4;
+        float q = v * rsqrt_val * sc1 + __ldg(hc_base + 4 + j);
+        out_post[static_cast<size_t>(tok) * 4 + j] = 2.0f / (1.0f + expf(-q));
+    }
+    float comb_mix_v = __shfl_sync(0xFFFFFFFFu, v, (lane < 16) ? (8 + lane) : 8);
+    float val = (lane < 16)
+        ? (comb_mix_v * rsqrt_val * sc2 + __ldg(hc_base + 8 + lane))
+        : 0.0f;
+    float rmax = val;
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 1));
+    rmax = fmaxf(rmax, __shfl_xor_sync(0xFFFFFFFFu, rmax, 2));
+    val = expf(val - rmax);
+    float rsum = val;
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 1);
+    rsum += __shfl_xor_sync(0xFFFFFFFFu, rsum, 2);
+    val = val / rsum + hc_eps;
+    float csum = val;
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 4);
+    csum += __shfl_xor_sync(0xFFFFFFFFu, csum, 8);
+    val *= __frcp_rn(csum + hc_eps);
+    for (int it = 1; it < 20; ++it) {
+        float rs = val;
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 1);
+        rs += __shfl_xor_sync(0xFFFFFFFFu, rs, 2);
+        val *= __frcp_rn(rs + hc_eps);
+        float cs = val;
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 4);
+        cs += __shfl_xor_sync(0xFFFFFFFFu, cs, 8);
+        val *= __frcp_rn(cs + hc_eps);
+    }
+    if (lane < 16) out_comb[static_cast<size_t>(tok) * 16 + lane] = val;
+}
+
+template <int SPLITS>
+__device__ __forceinline__ void run_one_tok_sinkhorn_20_splits(
+    const float* __restrict__ hc_partials,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    float* __restrict__ out_pre,
+    float* __restrict__ out_post,
+    float* __restrict__ out_comb,
+    int tok,
+    float norm_eps,
+    float hc_eps,
+    int lane) {
+    constexpr int HC_DIM = 20480;
+    float v = 0.0f;
+    if (lane < 25) {
+        const float* pr = hc_partials + (static_cast<size_t>(tok) * 25 + lane) * SPLITS;
+        if constexpr (SPLITS % 4 == 0) {
+            constexpr int Q = SPLITS / 4;
+            const float4* pr4 = reinterpret_cast<const float4*>(pr);
+            float4 s4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if constexpr (Q == 10) {
+                // 2 batches of 5 float4 loads (10x ld.global.cg.v4.f32 = 40 splits, 16B aligned per row).
+#pragma unroll
+                for (int b = 0; b < 2; ++b) {
+                    float4 a0 = mega_ld128_f32_cg(pr4 + b * 5 + 0);
+                    float4 a1 = mega_ld128_f32_cg(pr4 + b * 5 + 1);
+                    float4 a2 = mega_ld128_f32_cg(pr4 + b * 5 + 2);
+                    float4 a3 = mega_ld128_f32_cg(pr4 + b * 5 + 3);
+                    float4 a4 = mega_ld128_f32_cg(pr4 + b * 5 + 4);
+                    s4.x += (a0.x + a1.x) + (a2.x + a3.x) + a4.x;
+                    s4.y += (a0.y + a1.y) + (a2.y + a3.y) + a4.y;
+                    s4.z += (a0.z + a1.z) + (a2.z + a3.z) + a4.z;
+                    s4.w += (a0.w + a1.w) + (a2.w + a3.w) + a4.w;
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < Q; ++q) {
+                    float4 a = mega_ld128_f32_cg(pr4 + q);
+                    s4.x += a.x;
+                    s4.y += a.y;
+                    s4.z += a.z;
+                    s4.w += a.w;
+                }
+            }
+            v = (s4.x + s4.y) + (s4.z + s4.w);
+        } else {
+#pragma unroll
+            for (int sp = 0; sp < SPLITS; ++sp) v += mega_ld_f32_cg(pr + sp);
+        }
     }
     float rsqrt_val = rsqrtf(v * (1.0f / static_cast<float>(HC_DIM)) + norm_eps);
     rsqrt_val = __shfl_sync(0xFFFFFFFFu, rsqrt_val, 24);
@@ -934,7 +1042,7 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_32(
 }
 
 template <int M_CONST>
-__global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
+__global__ void __launch_bounds__(256, 2) hc_mixes_sinkhorn_fused_kernel(
     const uint16_t* __restrict__ x_hc,
     const float* __restrict__ hc_fn,
     const float* __restrict__ hc_scale,
@@ -946,115 +1054,149 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
     DsRouterHcSync* __restrict__ sync,
     float norm_eps,
     float hc_eps) {
-    int tid = threadIdx.x;
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    int hc_bid = blockIdx.x; // 0..MEGA_HC_CTAS-1
-    int row = hc_bid / MEGA_HC_SPLITS; // 0..24
-    int split = hc_bid - row * MEGA_HC_SPLITS;
+    static_assert(M_CONST >= 1 && M_CONST <= 8, "M_CONST must be in [1, 8]");
     constexpr int HC_DIM = 20480;
-    constexpr int HC_DIM8 = HC_DIM >> 3;
-    static_assert(HC_DIM8 / MEGA_HC_SPLITS >= 256 &&
-                  (HC_DIM8 + MEGA_HC_SPLITS - 1) / MEGA_HC_SPLITS <= 512,
-                  "MEGA_HC_SPLITS must give chunk size in [256, 512]");
-    const int start = (split * HC_DIM8) / MEGA_HC_SPLITS;
-    const int end = ((split + 1) * HC_DIM8) / MEGA_HC_SPLITS;
-    const int i0 = start + tid;
-    const int i1 = start + tid + 256;
-    const bool has_i1 = (i1 < end);
+    constexpr int HC_DIM8 = HC_DIM >> 3;        // 2560 uint4s per token
+    constexpr int FN4_ROW_STRIDE = HC_DIM >> 2; // 5120 float4s per hc_fn row
+    static_assert(HC_DIM8 == ATTN_HC_SPLITS * 64, "HC_DIM8 must equal ATTN_HC_SPLITS * 64");
 
-    float2 acc[M_CONST];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = blockIdx.x; // 0..ATTN_HC_SPLITS-1
+
+    // 1. Collaboratively load x_hc[0..M_CONST-1][bid*512 .. +511] ONCE into SMEM (0 bank conflicts).
+    __shared__ uint4 s_x[M_CONST][64];
+    __shared__ int s_is_last;
+
+    const uint4* x_hc4 = reinterpret_cast<const uint4*>(x_hc);
+    const int x_base = bid * 64;
 #pragma unroll
-    for (int m = 0; m < M_CONST; ++m) acc[m] = make_float2(0.0f, 0.0f);
+    for (int idx = tid; idx < M_CONST * 64; idx += 256) {
+        const int m = idx >> 6;
+        const int col = idx & 63;
+        s_x[m][col] = __ldg(x_hc4 + static_cast<size_t>(m) * HC_DIM8 + x_base + col);
+    }
+    __syncthreads();
 
-    if (row < 24) {
-        const float4* fn4 = reinterpret_cast<const float4*>(
-            hc_fn + static_cast<size_t>(row) * HC_DIM);
-        float4 f0_0, f1_0;
-        float4 f0_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        float4 f1_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        mega_ld256_na_f32(fn4 + i0 * 2, f0_0, f1_0);
-        if (has_i1) mega_ld256_na_f32(fn4 + i1 * 2, f0_1, f1_1);
+    // 2. Pre-issue both 256-elem chunks of row r=0 before computing row-24 sum_sq from SMEM.
+    const float4* fn4 = reinterpret_cast<const float4*>(
+        hc_fn + static_cast<size_t>(warp * 3) * HC_DIM) + bid * 128;
+    float4 f0_0, f1_0, f0_1, f1_1;
+    mega_ld256_na_f32(fn4 + lane * 2, f0_0, f1_0);
+    mega_ld256_na_f32(fn4 + 64 + lane * 2, f0_1, f1_1);
+
+    // 3. Row 24 (sum_sq) from SMEM s_x while row r=0 hc_fn loads are in flight (0 extra global loads).
+    if (warp < M_CONST) {
+        float2 sq = make_float2(0.0f, 0.0f);
         {
-            float2 p0 = make_float2(f0_0.x, f0_0.y), p1 = make_float2(f0_0.z, f0_0.w);
-            float2 p2 = make_float2(f1_0.x, f1_0.y), p3 = make_float2(f1_0.z, f1_0.w);
-#pragma unroll
-            for (int m = 0; m < M_CONST; ++m) {
-                uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                    x_hc + static_cast<size_t>(m) * HC_DIM) + i0);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc[m]);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc[m]);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc[m]);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc[m]);
-            }
-        }
-        if (has_i1) {
-            float2 p0 = make_float2(f0_1.x, f0_1.y), p1 = make_float2(f0_1.z, f0_1.w);
-            float2 p2 = make_float2(f1_1.x, f1_1.y), p3 = make_float2(f1_1.z, f1_1.w);
-#pragma unroll
-            for (int m = 0; m < M_CONST; ++m) {
-                uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                    x_hc + static_cast<size_t>(m) * HC_DIM) + i1);
-                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc[m]);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc[m]);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc[m]);
-                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc[m]);
-            }
-        }
-    } else {
-#pragma unroll
-        for (int m = 0; m < M_CONST; ++m) {
-            uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                x_hc + static_cast<size_t>(m) * HC_DIM) + i0);
+            uint4 xv = s_x[warp][lane];
             const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
             float2 a0 = __bfloat1622float2(x2[0]);
             float2 a1 = __bfloat1622float2(x2[1]);
             float2 a2 = __bfloat1622float2(x2[2]);
             float2 a3 = __bfloat1622float2(x2[3]);
-            acc[m] = mega_fma_f32x2(a0, a0, acc[m]);
-            acc[m] = mega_fma_f32x2(a1, a1, acc[m]);
-            acc[m] = mega_fma_f32x2(a2, a2, acc[m]);
-            acc[m] = mega_fma_f32x2(a3, a3, acc[m]);
+            sq = mega_fma_f32x2(a0, a0, sq);
+            sq = mega_fma_f32x2(a1, a1, sq);
+            sq = mega_fma_f32x2(a2, a2, sq);
+            sq = mega_fma_f32x2(a3, a3, sq);
         }
-        if (has_i1) {
+        {
+            uint4 xv = s_x[warp][32 + lane];
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            float2 a0 = __bfloat1622float2(x2[0]);
+            float2 a1 = __bfloat1622float2(x2[1]);
+            float2 a2 = __bfloat1622float2(x2[2]);
+            float2 a3 = __bfloat1622float2(x2[3]);
+            sq = mega_fma_f32x2(a0, a0, sq);
+            sq = mega_fma_f32x2(a1, a1, sq);
+            sq = mega_fma_f32x2(a2, a2, sq);
+            sq = mega_fma_f32x2(a3, a3, sq);
+        }
+        float tot = warp_reduce_sum(sq.x + sq.y);
+        if (lane == 0) {
+            mega_st_f32_cg(
+                hc_partials + (static_cast<size_t>(warp) * 25 + 24) * ATTN_HC_SPLITS + bid,
+                tot);
+        }
+    }
+
+    // 4. All 24 rows of hc_fn (8 warps x 3 rows/warp), software-pipelined across chunks & rows.
+#pragma unroll 1
+    for (int r = 0; r < 3; ++r) {
+        float2 acc[M_CONST];
+#pragma unroll
+        for (int m = 0; m < M_CONST; ++m) acc[m] = make_float2(0.0f, 0.0f);
+
+        // Chunk 0: elements [bid*512 .. bid*512+255]
+        {
+            float2 p0 = make_float2(f0_0.x, f0_0.y);
+            float2 p1 = make_float2(f0_0.z, f0_0.w);
+            float2 p2 = make_float2(f1_0.x, f1_0.y);
+            float2 p3 = make_float2(f1_0.z, f1_0.w);
 #pragma unroll
             for (int m = 0; m < M_CONST; ++m) {
-                uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                    x_hc + static_cast<size_t>(m) * HC_DIM) + i1);
+                uint4 xv = s_x[m][lane];
                 const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                float2 a0 = __bfloat1622float2(x2[0]);
-                float2 a1 = __bfloat1622float2(x2[1]);
-                float2 a2 = __bfloat1622float2(x2[2]);
-                float2 a3 = __bfloat1622float2(x2[3]);
-                acc[m] = mega_fma_f32x2(a0, a0, acc[m]);
-                acc[m] = mega_fma_f32x2(a1, a1, acc[m]);
-                acc[m] = mega_fma_f32x2(a2, a2, acc[m]);
-                acc[m] = mega_fma_f32x2(a3, a3, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc[m]);
+            }
+        }
+        if (r < 2) {
+            mega_ld256_na_f32(fn4 + FN4_ROW_STRIDE + lane * 2, f0_0, f1_0);
+        }
+
+        // Chunk 1: elements [bid*512+256 .. bid*512+511]
+        {
+            float2 p0 = make_float2(f0_1.x, f0_1.y);
+            float2 p1 = make_float2(f0_1.z, f0_1.w);
+            float2 p2 = make_float2(f1_1.x, f1_1.y);
+            float2 p3 = make_float2(f1_1.z, f1_1.w);
+#pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                uint4 xv = s_x[m][32 + lane];
+                const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc[m]);
+                acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc[m]);
+            }
+        }
+        if (r < 2) {
+            mega_ld256_na_f32(fn4 + FN4_ROW_STRIDE + 64 + lane * 2, f0_1, f1_1);
+            fn4 += FN4_ROW_STRIDE;
+        }
+
+        // Interleaved warp reduction across all M_CONST tokens (overlaps with row r+1 loads!).
+        float v[M_CONST];
+#pragma unroll
+        for (int m = 0; m < M_CONST; ++m) v[m] = acc[m].x + acc[m].y;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+#pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                v[m] += __shfl_down_sync(0xFFFFFFFFu, v[m], off);
+            }
+        }
+        if (lane == 0) {
+            const int row = warp * 3 + r;
+            float* row_out_base = hc_partials + static_cast<size_t>(row) * ATTN_HC_SPLITS + bid;
+#pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                mega_st_f32_cg(row_out_base + static_cast<size_t>(m) * (25 * ATTN_HC_SPLITS), v[m]);
             }
         }
     }
 
-    __shared__ float s_w[M_CONST][8];
-    __shared__ int s_is_last;
-#pragma unroll
-    for (int m = 0; m < M_CONST; ++m) {
-        float v = warp_reduce_sum(acc[m].x + acc[m].y);
-        if (lane == 0) s_w[m][warp] = v;
-    }
-    __syncthreads();
-    if (warp == 0 && lane < M_CONST) {
-        float tot = 0.0f;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-        mega_st_f32_cg(
-            hc_partials + (static_cast<size_t>(lane) * 25 + row) * MEGA_HC_SPLITS + split, tot);
-    }
+    // 5. GPU-scope fence + CTA barrier so all 8 warps' st.global.cg are globally visible
+    //    before tid==0 executes the GPU-scope release-acquire last-arriver atomic.
+    __threadfence();
     __syncthreads();
     if (tid == 0) {
         uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
-        if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
+        if (old == static_cast<uint32_t>(ATTN_HC_SPLITS - 1)) {
             mega_st_u32_cg(&sync->hc_done, 0u);
             s_is_last = 1;
         } else {
@@ -1065,7 +1207,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_kernel(
 
     if (s_is_last) {
         if (warp < M_CONST) {
-            run_one_tok_sinkhorn_20(
+            run_one_tok_sinkhorn_20_splits<ATTN_HC_SPLITS>(
                 hc_partials, hc_scale, hc_base, out_pre, out_post, out_comb,
                 warp, norm_eps, hc_eps, lane);
         }
@@ -1085,131 +1227,137 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_32_kernel(
     int m_tot,
     float norm_eps,
     float hc_eps) {
-    int tid = threadIdx.x;
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    int hc_bid = blockIdx.x; // 0..MEGA_HC_CTAS-1
-    int row = hc_bid / MEGA_HC_SPLITS; // 0..24
-    int split = hc_bid - row * MEGA_HC_SPLITS;
     constexpr int HC_DIM = 20480;
-    constexpr int HC_DIM8 = HC_DIM >> 3;
-    static_assert(HC_DIM8 / MEGA_HC_SPLITS >= 256 &&
-                  (HC_DIM8 + MEGA_HC_SPLITS - 1) / MEGA_HC_SPLITS <= 512,
-                  "MEGA_HC_SPLITS must give chunk size in [256, 512]");
-    const int start = (split * HC_DIM8) / MEGA_HC_SPLITS;
-    const int end = ((split + 1) * HC_DIM8) / MEGA_HC_SPLITS;
-    const int i0 = start + tid;
-    const int i1 = start + tid + 256;
-    const bool has_i1 = (i1 < end);
+    constexpr int HC_DIM8 = HC_DIM >> 3;        // 2560 uint4s per token
+    constexpr int FN4_ROW_STRIDE = HC_DIM >> 2; // 5120 float4s per hc_fn row
+    static_assert(HC_DIM8 == ATTN_HC_SPLITS * 64, "HC_DIM8 must equal ATTN_HC_SPLITS * 64");
 
-    // Hoist hc_fn (16 floats) out of base_m -> read 1x instead of 4x at B=32 (0B spills)!
-    float4 f0_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 f1_0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 f0_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    float4 f1_1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (row < 24) {
-        const float4* fn4 = reinterpret_cast<const float4*>(
-            hc_fn + static_cast<size_t>(row) * HC_DIM);
-        mega_ld256_na_f32(fn4 + i0 * 2, f0_0, f1_0);
-        if (has_i1) mega_ld256_na_f32(fn4 + i1 * 2, f0_1, f1_1);
-    }
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int bid = blockIdx.x; // 0..ATTN_HC_SPLITS-1
 
-    __shared__ float s_w[8][8];
+    // 19.13 KiB SMEM total -> >=4 CTAs/SM on SM120; BOTH x_hc and hc_fn read 1x, 0B spills!
+    __shared__ uint4 s_x[32][32];   // 16,384 B: 1 chunk of 256 BF16 elems for up to 32 tokens
+    __shared__ float s_acc[25][32]; //  3,200 B: chunk-0 partial sums across all 25 rows x 32 tokens
     __shared__ int s_is_last;
+
+    const uint4* x_hc4 = reinterpret_cast<const uint4*>(x_hc);
+    const int total_u4 = m_tot * 32;
+
 #pragma unroll 1
-    for (int base_m = 0; base_m < m_tot; base_m += 8) {
-        int m_cnt = min(8, m_tot - base_m);
-        float2 acc[8];
-#pragma unroll
-        for (int m = 0; m < 8; ++m) acc[m] = make_float2(0.0f, 0.0f);
-        if (row < 24) {
-            {
-                float2 p0 = make_float2(f0_0.x, f0_0.y), p1 = make_float2(f0_0.z, f0_0.w);
-                float2 p2 = make_float2(f1_0.x, f1_0.y), p3 = make_float2(f1_0.z, f1_0.w);
-#pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    if (m < m_cnt) {
-                        uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                            x_hc + static_cast<size_t>(base_m + m) * HC_DIM) + i0);
-                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc[m]);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc[m]);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc[m]);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc[m]);
-                    }
+    for (int c = 0; c < 2; ++c) {
+        if (c > 0) __syncthreads();
+
+        // 1. Collaboratively load chunk c (256 BF16 elems = 32 uint4s) for all m_tot tokens.
+        const int x_chunk_base = bid * 64 + c * 32;
+        for (int idx = tid; idx < total_u4; idx += 256) {
+            const int m = idx >> 5;
+            const int col = idx & 31;
+            s_x[m][col] = __ldg(x_hc4 + static_cast<size_t>(m) * HC_DIM8 + x_chunk_base + col);
+        }
+        __syncthreads();
+
+        // 2. Pre-issue row r=0 of chunk c before computing row-24 sum_sq from SMEM.
+        const float4* fn4 = reinterpret_cast<const float4*>(
+            hc_fn + static_cast<size_t>(warp * 3) * HC_DIM) + bid * 128 + c * 64;
+        float4 f0, f1;
+        mega_ld256_na_f32(fn4 + lane * 2, f0, f1);
+
+        // 3. Row 24 (sum_sq) across all m_tot tokens from SMEM s_x while row r=0 is in flight.
+        for (int m = warp; m < m_tot; m += 8) {
+            uint4 xv = s_x[m][lane];
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+            float2 a0 = __bfloat1622float2(x2[0]);
+            float2 a1 = __bfloat1622float2(x2[1]);
+            float2 a2 = __bfloat1622float2(x2[2]);
+            float2 a3 = __bfloat1622float2(x2[3]);
+            float2 sq = make_float2(0.0f, 0.0f);
+            sq = mega_fma_f32x2(a0, a0, sq);
+            sq = mega_fma_f32x2(a1, a1, sq);
+            sq = mega_fma_f32x2(a2, a2, sq);
+            sq = mega_fma_f32x2(a3, a3, sq);
+            float tot = warp_reduce_sum(sq.x + sq.y);
+            if (lane == 0) {
+                if (c == 0) {
+                    s_acc[24][m] = tot;
+                } else {
+                    mega_st_f32_cg(
+                        hc_partials + (static_cast<size_t>(m) * 25 + 24) * ATTN_HC_SPLITS + bid,
+                        s_acc[24][m] + tot);
                 }
             }
-            if (has_i1) {
-                float2 p0 = make_float2(f0_1.x, f0_1.y), p1 = make_float2(f0_1.z, f0_1.w);
-                float2 p2 = make_float2(f1_1.x, f1_1.y), p3 = make_float2(f1_1.z, f1_1.w);
-#pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    if (m < m_cnt) {
-                        uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                            x_hc + static_cast<size_t>(base_m + m) * HC_DIM) + i1);
-                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc[m]);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc[m]);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc[m]);
-                        acc[m] = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc[m]);
-                    }
-                }
+        }
+
+        // 4. All 24 rows of hc_fn (8 warps x 3 rows/warp), software-pipelined across rows.
+#pragma unroll 1
+        for (int r = 0; r < 3; ++r) {
+            const int row = warp * 3 + r;
+            float4 nf0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 nf1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if (r < 2) {
+                mega_ld256_na_f32(fn4 + FN4_ROW_STRIDE + lane * 2, nf0, nf1);
             }
-        } else {
+            const float2 p0 = make_float2(f0.x, f0.y);
+            const float2 p1 = make_float2(f0.z, f0.w);
+            const float2 p2 = make_float2(f1.x, f1.y);
+            const float2 p3 = make_float2(f1.z, f1.w);
+            float* row_out_base = hc_partials + static_cast<size_t>(row) * ATTN_HC_SPLITS + bid;
+
+#pragma unroll 1
+            for (int base_m = 0; base_m < m_tot; base_m += 4) {
+                float v[4];
 #pragma unroll
-            for (int m = 0; m < 8; ++m) {
-                if (m < m_cnt) {
-                    uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                        x_hc + static_cast<size_t>(base_m + m) * HC_DIM) + i0);
+                for (int k = 0; k < 4; ++k) {
+                    const int safe_m = min(base_m + k, m_tot - 1);
+                    uint4 xv = s_x[safe_m][lane];
                     const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                    float2 a0 = __bfloat1622float2(x2[0]);
-                    float2 a1 = __bfloat1622float2(x2[1]);
-                    float2 a2 = __bfloat1622float2(x2[2]);
-                    float2 a3 = __bfloat1622float2(x2[3]);
-                    acc[m] = mega_fma_f32x2(a0, a0, acc[m]);
-                    acc[m] = mega_fma_f32x2(a1, a1, acc[m]);
-                    acc[m] = mega_fma_f32x2(a2, a2, acc[m]);
-                    acc[m] = mega_fma_f32x2(a3, a3, acc[m]);
+                    float2 acc = make_float2(0.0f, 0.0f);
+                    acc = mega_fma_f32x2(__bfloat1622float2(x2[0]), p0, acc);
+                    acc = mega_fma_f32x2(__bfloat1622float2(x2[1]), p1, acc);
+                    acc = mega_fma_f32x2(__bfloat1622float2(x2[2]), p2, acc);
+                    acc = mega_fma_f32x2(__bfloat1622float2(x2[3]), p3, acc);
+                    v[k] = acc.x + acc.y;
                 }
-            }
-            if (has_i1) {
 #pragma unroll
-                for (int m = 0; m < 8; ++m) {
-                    if (m < m_cnt) {
-                        uint4 xv = __ldg(reinterpret_cast<const uint4*>(
-                            x_hc + static_cast<size_t>(base_m + m) * HC_DIM) + i1);
-                        const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
-                        float2 a0 = __bfloat1622float2(x2[0]);
-                        float2 a1 = __bfloat1622float2(x2[1]);
-                        float2 a2 = __bfloat1622float2(x2[2]);
-                        float2 a3 = __bfloat1622float2(x2[3]);
-                        acc[m] = mega_fma_f32x2(a0, a0, acc[m]);
-                        acc[m] = mega_fma_f32x2(a1, a1, acc[m]);
-                        acc[m] = mega_fma_f32x2(a2, a2, acc[m]);
-                        acc[m] = mega_fma_f32x2(a3, a3, acc[m]);
+                for (int off = 16; off > 0; off >>= 1) {
+                    v[0] += __shfl_down_sync(0xFFFFFFFFu, v[0], off);
+                    v[1] += __shfl_down_sync(0xFFFFFFFFu, v[1], off);
+                    v[2] += __shfl_down_sync(0xFFFFFFFFu, v[2], off);
+                    v[3] += __shfl_down_sync(0xFFFFFFFFu, v[3], off);
+                }
+                if (lane == 0) {
+#pragma unroll
+                    for (int k = 0; k < 4; ++k) {
+                        const int m = base_m + k;
+                        if (m < m_tot) {
+                            if (c == 0) {
+                                s_acc[row][m] = v[k];
+                            } else {
+                                mega_st_f32_cg(
+                                    row_out_base + static_cast<size_t>(m) * (25 * ATTN_HC_SPLITS),
+                                    s_acc[row][m] + v[k]);
+                            }
+                        }
                     }
                 }
             }
+
+            if (r < 2) {
+                f0 = nf0;
+                f1 = nf1;
+                fn4 += FN4_ROW_STRIDE;
+            }
         }
-#pragma unroll
-        for (int m = 0; m < 8; ++m) {
-            float v = warp_reduce_sum(acc[m].x + acc[m].y);
-            if (lane == 0) s_w[m][warp] = v;
-        }
-        __syncthreads();
-        if (warp == 0 && lane < m_cnt) {
-            float tot = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-            mega_st_f32_cg(
-                hc_partials + (static_cast<size_t>(base_m + lane) * 25 + row) * MEGA_HC_SPLITS + split,
-                tot);
-        }
-        __syncthreads();
     }
+
+    // 5. GPU-scope fence + CTA barrier so all 8 warps' st.global.cg are globally visible
+    //    before tid==0 executes the GPU-scope release-acquire last-arriver atomic.
+    __threadfence();
+    __syncthreads();
     if (tid == 0) {
         uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
-        if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
+        if (old == static_cast<uint32_t>(ATTN_HC_SPLITS - 1)) {
             mega_st_u32_cg(&sync->hc_done, 0u);
             s_is_last = 1;
         } else {
@@ -1222,7 +1370,7 @@ __global__ void __launch_bounds__(256, 4) hc_mixes_sinkhorn_fused_32_kernel(
         for (int base_t = 0; base_t < m_tot; base_t += 8) {
             int tok = base_t + warp;
             if (tok < m_tot) {
-                run_one_tok_sinkhorn_20(
+                run_one_tok_sinkhorn_20_splits<ATTN_HC_SPLITS>(
                     hc_partials, hc_scale, hc_base, out_pre, out_post, out_comb,
                     tok, norm_eps, hc_eps, lane);
             }
@@ -1747,8 +1895,9 @@ int ds_ffn_router_hc_megakernel(
     return static_cast<int>(cudaGetLastError());
 }
 
-static DsRouterHcSync* g_attn_hc_sync[DS_MAX_DEVS] = {};
-static float* g_attn_hc_partials[DS_MAX_DEVS] = {};
+static std::atomic<DsRouterHcSync*> g_attn_hc_sync[DS_MAX_DEVS] = {};
+static std::atomic<float*> g_attn_hc_partials[DS_MAX_DEVS] = {};
+static std::mutex g_attn_hc_init_mu[DS_MAX_DEVS];
 
 int ds_hc_mixes_sinkhorn_fused_bf16(
     const uint16_t* x_hc,
@@ -1765,26 +1914,50 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
     ds_stream_t stream) {
     if (m <= 0 || m > 32) return -1;
     int d = ds_cur_dev();
-    if (!g_attn_hc_sync[d]) {
-        cudaMalloc(&g_attn_hc_sync[d], MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
-        cudaMemset(g_attn_hc_sync[d], 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
-    }
-    if (!g_attn_hc_partials[d]) {
-        cudaMalloc(&g_attn_hc_partials[d], 32 * 25 * MEGA_HC_SPLITS * sizeof(float));
-    }
+    if (d < 0 || d >= DS_MAX_DEVS) return static_cast<int>(cudaErrorInvalidDevice);
     auto st = static_cast<cudaStream_t>(stream);
-    DsRouterHcSync* sync = g_attn_hc_sync[d] + (layer_id % MEGA_MAX_LAYERS);
-    float* partials = g_attn_hc_partials[d];
+    DsRouterHcSync* sync_base = g_attn_hc_sync[d].load(std::memory_order_acquire);
+    float* partials = g_attn_hc_partials[d].load(std::memory_order_acquire);
+    if (!sync_base || !partials) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+            return static_cast<int>(cudaErrorStreamCaptureUnsupported);
+        }
+        std::lock_guard<std::mutex> lk(g_attn_hc_init_mu[d]);
+        sync_base = g_attn_hc_sync[d].load(std::memory_order_relaxed);
+        partials = g_attn_hc_partials[d].load(std::memory_order_relaxed);
+        if (!sync_base) {
+            DsRouterHcSync* s_ptr = nullptr;
+            cudaError_t err = cudaMalloc(&s_ptr, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync));
+            if (err != cudaSuccess || !s_ptr) return static_cast<int>(err != cudaSuccess ? err : cudaErrorMemoryAllocation);
+            err = cudaMemsetAsync(s_ptr, 0, MEGA_MAX_LAYERS * sizeof(DsRouterHcSync), st);
+            if (err == cudaSuccess) err = cudaStreamSynchronize(st);
+            if (err != cudaSuccess) {
+                cudaFree(s_ptr);
+                return static_cast<int>(err);
+            }
+            g_attn_hc_sync[d].store(s_ptr, std::memory_order_release);
+            sync_base = s_ptr;
+        }
+        if (!partials) {
+            float* p_ptr = nullptr;
+            cudaError_t err = cudaMalloc(&p_ptr, 32 * 25 * ATTN_HC_SPLITS * sizeof(float));
+            if (err != cudaSuccess || !p_ptr) return static_cast<int>(err != cudaSuccess ? err : cudaErrorMemoryAllocation);
+            g_attn_hc_partials[d].store(p_ptr, std::memory_order_release);
+            partials = p_ptr;
+        }
+    }
+    DsRouterHcSync* sync = sync_base + (static_cast<unsigned int>(layer_id) % static_cast<unsigned int>(MEGA_MAX_LAYERS));
     switch (m) {
-        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        default: hc_mixes_sinkhorn_fused_32_kernel<<<MEGA_HC_CTAS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps); break;
+        case 1: hc_mixes_sinkhorn_fused_kernel<1><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 2: hc_mixes_sinkhorn_fused_kernel<2><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 3: hc_mixes_sinkhorn_fused_kernel<3><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 4: hc_mixes_sinkhorn_fused_kernel<4><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 5: hc_mixes_sinkhorn_fused_kernel<5><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 6: hc_mixes_sinkhorn_fused_kernel<6><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 7: hc_mixes_sinkhorn_fused_kernel<7><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        case 8: hc_mixes_sinkhorn_fused_kernel<8><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
+        default: hc_mixes_sinkhorn_fused_32_kernel<<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps); break;
     }
     return static_cast<int>(cudaGetLastError());
 }
