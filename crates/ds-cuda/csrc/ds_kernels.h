@@ -57,6 +57,12 @@ int ds_zero_u16_strided(
     size_t touch_elems,
     int n_slots,
     ds_stream_t stream);
+int ds_zero_u8_strided(
+    uint8_t* ptr,
+    size_t stride_elems,
+    size_t fill_elems,
+    int n_rows,
+    ds_stream_t stream);
 int ds_cuda_stream_create(ds_stream_t* out_stream);
 int ds_cuda_stream_create_priority(ds_stream_t* out_stream, int high_priority);
 int ds_cuda_stream_destroy(ds_stream_t stream);
@@ -340,6 +346,26 @@ int ds_indexer_append_k_and_rope_latent_bf16(
     float eps,
     ds_stream_t stream);
 
+int ds_indexer_append_k_and_rope_latent_fp4(
+    const float* idx_k_raw_f32,     // [N, 128] F32
+    const uint16_t* idx_k_norm_w,   // [128] BF16
+    const uint16_t* comp_latent,    // [N, 512] BF16 (pre-RoPE)
+    const float* cos_sin,           // [max_pos, rope_dim]
+    const int32_t* pos_ids,         // [N]
+    const int32_t* seq_slots,       // [N]
+    uint8_t* index_k_fp4,           // [max_batch, max_comp_len, 64] FP4x2 E2M1
+    uint8_t* index_k_sf,            // [max_batch, max_comp_len, 4] UE8M0
+    uint8_t* compress_kv_fp4,       // [max_batch, max_comp_len, 256] FP4x2 E2M1
+    uint8_t* compress_kv_sf,        // [max_batch, max_comp_len, 32] FP8 E4M3FN
+    int n_tokens,
+    int max_comp_len,
+    int compress_ratio,
+    int head_dim,
+    int index_head_dim,
+    int rope_dim,
+    float eps,
+    ds_stream_t stream);
+
 int ds_build_window_topk_idxs(
     const int32_t* pos_ids,
     int32_t* topk_idxs,        // [N, window_size]
@@ -409,6 +435,58 @@ int ds_indexer_score_topk_candidates_ring_bf16(
     const uint16_t* q_idx_bf16,
     const float* w_idx_f32,
     const uint16_t* index_k_cache,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int max_cand_blocks,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_fp4,
+    const uint8_t* index_k_sf,
+    const int32_t* pos_ids,
+    const int32_t* seq_slots,
+    float* score_scratch,
+    float* cand_block_scores,
+    int32_t* cand_blocks,
+    int32_t* topk_idxs,
+    int n_tokens,
+    int window_size,
+    int ring_cap,
+    int index_topk,
+    int compress_ratio,
+    int max_comp_len,
+    int score_stride,
+    int max_cand_blocks,
+    int cand_block_stride,
+    int cand_topk_blocks,
+    int cand_block_size,
+    int cand_mode,
+    int index_n_heads,
+    int index_head_dim,
+    ds_stream_t stream);
+
+int ds_indexer_score_topk_candidates_ring_mxfp4(
+    const uint16_t* q_idx_bf16,
+    const float* w_idx_f32,
+    const uint8_t* index_k_fp4,
+    const uint8_t* index_k_sf,
     const int32_t* pos_ids,
     const int32_t* seq_slots,
     float* score_scratch,
@@ -605,6 +683,48 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     const int32_t* topk_idxs,     // [M, topk] (<window_size -> win_kv, >=window_size -> comp_kv)
     const float* cos_sin,         // [max_pos, rope_dim]
     const int32_t* pos_ids,       // [M]
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int o_groups,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
+    const uint16_t* q_bf16,
+    const uint16_t* win_kv_base,
+    const uint8_t* comp_kv_fp4_base,
+    const uint8_t* comp_kv_sf_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
+    uint16_t* o_bf16,
+    int m,
+    int n_heads,
+    int head_dim,
+    int rope_dim,
+    int window_size,
+    int max_comp_len,
+    int topk,
+    float softmax_scale,
+    ds_stream_t stream);
+
+int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
+    const uint16_t* q_bf16,
+    const uint16_t* win_kv_base,
+    const uint8_t* comp_kv_fp4_base,
+    const uint8_t* comp_kv_sf_base,
+    const int32_t* seq_slots,
+    const float* attn_sink,
+    const int32_t* topk_idxs,
+    const float* cos_sin,
+    const int32_t* pos_ids,
     int m,
     int n_heads,
     int head_dim,

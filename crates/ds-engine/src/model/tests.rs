@@ -587,7 +587,7 @@
     #[test]
     fn dspark_batch_k_drafts_respects_all_buffer_and_meta_invariants() {
         use super::{
-            DSPARK_BATCH_MAX_DRAFT_LOGITS, DSPARK_BATCH_MAX_STREAMS,
+            DSPARK_BATCH_MAX_DRAFT_LOGITS, DSPARK_BATCH_MAX_STREAMS, KvDtype,
             dspark_batch_k_drafts, slot_kv_vram_max_toks,
         };
 
@@ -656,54 +656,100 @@
             }
         }
 
-        // Tiered KV VRAM caps with Slot-0 512K headroom (`1×512K + 3×256K` fits Rank 0 headroom).
+        // Tiered KV VRAM caps in BF16 mode (`1×512K + 3×256K` fits Rank 0 headroom).
         assert_eq!(
-            slot_kv_vram_max_toks(0, 262_144, 524_288),
+            slot_kv_vram_max_toks(0, 262_144, 524_288, KvDtype::Bf16),
             524_288,
-            "slot 0 must get full 512K GDDR7 KV cap by default"
+            "slot 0 must get full 512K GDDR7 KV cap by default in BF16"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(0, 1_048_576, 524_288),
+            slot_kv_vram_max_toks(0, 1_048_576, 524_288, KvDtype::Bf16),
             1_048_576,
             "slot 0 must floor at base_max_toks when DS_KV_VRAM_MAX_TOKS=1M"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(3, 262_144, 524_288),
+            slot_kv_vram_max_toks(3, 262_144, 524_288, KvDtype::Bf16),
             262_144,
             "slot 3 must get full 262K GDDR7 KV cap for c4_256k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(4, 262_144, 524_288),
+            slot_kv_vram_max_toks(4, 262_144, 524_288, KvDtype::Bf16),
             131_072,
             "slot 4 must cap at 128K GDDR7 KV for c8_128k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(7, 262_144, 524_288),
+            slot_kv_vram_max_toks(7, 262_144, 524_288, KvDtype::Bf16),
             131_072,
             "slot 7 must cap at 128K GDDR7 KV for c8_128k"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(8, 262_144, 524_288),
+            slot_kv_vram_max_toks(8, 262_144, 524_288, KvDtype::Bf16),
             32_768,
             "slot 8 must cap at 32K GDDR7 KV"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(31, 262_144, 524_288),
+            slot_kv_vram_max_toks(31, 262_144, 524_288, KvDtype::Bf16),
             32_768,
             "slot 31 must cap at 32K GDDR7 KV"
         );
         assert_eq!(
-            slot_kv_vram_max_toks(32, 262_144, 524_288),
+            slot_kv_vram_max_toks(32, 262_144, 524_288, KvDtype::Bf16),
             16_384,
             "overflow slot 32 must cap at 16K GDDR7 KV"
         );
         let max_c32_live_bytes: usize = (0..32)
-            .map(|s| slot_kv_vram_max_toks(s, 262_144, 524_288) * 3_200)
+            .map(|s| {
+                slot_kv_vram_max_toks(s, 262_144, 524_288, KvDtype::Bf16)
+                    * KvDtype::Bf16.bytes_per_raw_tok()
+            })
             .sum();
         assert_eq!(
             max_c32_live_bytes,
             8_388_608_000,
-            "worst-case 32-slot live GDDR7 KV (1x512K + 3x256K + 4x128K + 24x32K) must be exactly 7.81 GiB/GPU"
+            "worst-case 32-slot live GDDR7 KV in BF16 (1x512K + 3x256K + 4x128K + 24x32K) must be exactly 7.81 GiB/GPU"
+        );
+    }
+
+    #[test]
+    fn fp4_slot_kv_vram_max_toks_and_live_budget() {
+        use super::{KvDtype, slot_kv_vram_max_toks};
+
+        // Tiered KV VRAM caps in native FP4 mode (`890 B/tok` -> 4x1M + 4x512K + 24x128K = 7.82 GiB/GPU).
+        assert_eq!(
+            slot_kv_vram_max_toks(0, 1_048_576, 1_048_576, KvDtype::Fp4),
+            1_048_576,
+            "FP4 slot 0 must get full 1M GDDR7 KV cap"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(3, 1_048_576, 1_048_576, KvDtype::Fp4),
+            1_048_576,
+            "FP4 slot 3 must get full 1M GDDR7 KV cap"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(4, 1_048_576, 1_048_576, KvDtype::Fp4),
+            524_288,
+            "FP4 slot 4 must cap at 512K GDDR7 KV"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(8, 1_048_576, 1_048_576, KvDtype::Fp4),
+            131_072,
+            "FP4 slot 8 must cap at 128K GDDR7 KV"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(32, 1_048_576, 1_048_576, KvDtype::Fp4),
+            65_536,
+            "FP4 overflow slot 32 must cap at 64K GDDR7 KV"
+        );
+        let max_c32_live_bytes_fp4: usize = (0..32)
+            .map(|s| {
+                slot_kv_vram_max_toks(s, 1_048_576, 1_048_576, KvDtype::Fp4)
+                    * KvDtype::Fp4.bytes_per_raw_tok()
+            })
+            .sum();
+        assert_eq!(
+            max_c32_live_bytes_fp4,
+            8_399_093_760,
+            "worst-case 32-slot live GDDR7 KV in FP4 (4x1M + 4x512K + 24x128K) must be 7.82 GiB/GPU"
         );
     }
 

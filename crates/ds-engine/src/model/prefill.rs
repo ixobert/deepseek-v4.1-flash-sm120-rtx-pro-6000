@@ -10,7 +10,15 @@ use crate::nums::{
     ptr_usize_mut, total_u64, wide_f64,
 };
 
-use super::{ensure, Result, Gb300ModelRunner, Context, prefill_chunk_needs_dspark_seed, FlightGuard, FlightPhase, FlightSubop, PREFIX_WIN_BLOCK, ds41, PREFILL_DSPARK_TAIL_M, WINDOW_RING_CAP, prefill_completed_window_blocks, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, MAX_MTP_BOUNCE_SLOTS, hash_prefill_tokens, bf16, check_cuda, ffi, PREFILL_WIN_RING, prefill_indexer_compact_plan, size_f32, PREFILL_STAGE_MAX_PER_BANK, Ordering, EXP_STRIDE, PendingWinBlock, PrefetchedEngram, Instant, DsparkBatchItem, next_uniform_f32, Arc, tp4};
+use super::{
+    Arc, COMP_KV_FP4_BYTES_PER_POS, COMP_KV_SF_BYTES_PER_POS, Context, DsparkBatchItem, EXP_STRIDE,
+    FlightGuard, FlightPhase, FlightSubop, Gb300ModelRunner, Instant, KvDtype,
+    MAX_MTP_BOUNCE_SLOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, MAX_WIN_BOUNCE_SLOTS, Ordering,
+    PREFILL_DSPARK_TAIL_M, PREFILL_STAGE_MAX_PER_BANK, PREFILL_WIN_RING, PREFIX_WIN_BLOCK,
+    PendingWinBlock, PrefetchedEngram, Result, WINDOW_RING_CAP, bf16, check_cuda, ds41, ensure,
+    ffi, hash_prefill_tokens, next_uniform_f32, prefill_chunk_needs_dspark_seed,
+    prefill_completed_window_blocks, prefill_indexer_compact_plan, size_f32, tp4,
+};
 
 /// Lock-free per-layer readiness barrier for Chunk-0 overlapped GPU Engram population.
 /// Rank 0's background thread populates `eng_idx = 0` while all 4 GPUs execute Layer 0,
@@ -1399,21 +1407,50 @@ impl Gb300ModelRunner {
                     } else {
                         self.rope_cos_sin.as_ptr()
                     };
-                    let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
-                        let clen = self.scratch.compress_max_lens[src];
-                        (
-                            // SAFETY: fixed offset within `compress_kv[src]`.
-                            unsafe {
-                                self.scratch.compress_kv[src]
-                                    .as_ptr()
-                                    .add(seq_slot_u * clen * ds41::HEAD_DIM)
-                            },
-                            count_i32(clen),
-                            count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                        )
-                    } else {
-                        (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
-                    };
+                    let (comp_bf16_ptr, comp_fp4_ptr, comp_sf_ptr, max_comp, topk) =
+                        if let Some(src) = layer.kv_src_idx {
+                            let clen = self.scratch.compress_max_lens[src];
+                            let topk_val = count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK);
+                            match self.scratch.kv_dtype {
+                                KvDtype::Bf16 => (
+                                    // SAFETY: fixed offset within `compress_kv[src]`.
+                                    unsafe {
+                                        self.scratch.compress_kv[src]
+                                            .as_ptr()
+                                            .add(seq_slot_u * clen * ds41::HEAD_DIM)
+                                    },
+                                    std::ptr::null(),
+                                    std::ptr::null(),
+                                    count_i32(clen),
+                                    topk_val,
+                                ),
+                                KvDtype::Fp4 => (
+                                    std::ptr::null(),
+                                    // SAFETY: fixed offset within `compress_kv_fp4[src]`.
+                                    unsafe {
+                                        self.scratch.compress_kv_fp4[src]
+                                            .as_ptr()
+                                            .add(seq_slot_u * clen * COMP_KV_FP4_BYTES_PER_POS)
+                                    },
+                                    // SAFETY: fixed offset within `compress_kv_sf[src]`.
+                                    unsafe {
+                                        self.scratch.compress_kv_sf[src]
+                                            .as_ptr()
+                                            .add(seq_slot_u * clen * COMP_KV_SF_BYTES_PER_POS)
+                                    },
+                                    count_i32(clen),
+                                    topk_val,
+                                ),
+                            }
+                        } else {
+                            (
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                0,
+                                count_i32(ds41::SLIDING_WINDOW),
+                            )
+                        };
                     let (so, sub_m) = halves[half_idx];
                     let sm = count_i32(sub_m);
                     #[expect(
@@ -1577,26 +1614,71 @@ impl Gb300ModelRunner {
                                 "prefill_mb_indexer_wk",
                             )?;
                             check_cuda(
-                                // SAFETY: live UVM KV slabs on `cs`.
-                                unsafe {
-                                    ffi::ds_indexer_append_k_and_rope_latent_bf16(
-                                        prefill.idx_k_raw_f32.as_ptr(),
-                                        kn.as_ptr(),
-                                        prefill.comp_latent.as_ptr(),
-                                        rope_ptr,
-                                        pos_strip,
-                                        slot_s,
-                                        self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
-                                        self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
-                                        count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
-                                        sm,
-                                        count_i32(comp.ratio),
-                                        count_i32(ds41::HEAD_DIM),
-                                        count_i32(ds41::INDEX_HEAD_DIM),
-                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                        ds41::RMS_NORM_EPS,
-                                        cs_raw,
-                                    )
+                                match self.scratch.kv_dtype {
+                                    KvDtype::Bf16 => {
+                                        // SAFETY: live UVM KV slabs on `cs`.
+                                        unsafe {
+                                            ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                                prefill.idx_k_raw_f32.as_ptr(),
+                                                kn.as_ptr(),
+                                                prefill.comp_latent.as_ptr(),
+                                                rope_ptr,
+                                                pos_strip,
+                                                slot_s,
+                                                self.scratch.index_k[comp.kv_src_idx]
+                                                    .as_ptr()
+                                                    .cast_mut(),
+                                                self.scratch.compress_kv[comp.kv_src_idx]
+                                                    .as_ptr()
+                                                    .cast_mut(),
+                                                count_i32(
+                                                    self.scratch.compress_max_lens[comp.kv_src_idx],
+                                                ),
+                                                sm,
+                                                count_i32(comp.ratio),
+                                                count_i32(ds41::HEAD_DIM),
+                                                count_i32(ds41::INDEX_HEAD_DIM),
+                                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                                ds41::RMS_NORM_EPS,
+                                                cs_raw,
+                                            )
+                                        }
+                                    }
+                                    KvDtype::Fp4 => {
+                                        // SAFETY: live UVM FP4/SF KV slabs on `cs`.
+                                        unsafe {
+                                            ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                                                prefill.idx_k_raw_f32.as_ptr(),
+                                                kn.as_ptr(),
+                                                prefill.comp_latent.as_ptr(),
+                                                rope_ptr,
+                                                pos_strip,
+                                                slot_s,
+                                                self.scratch.index_k_fp4[comp.kv_src_idx]
+                                                    .as_ptr()
+                                                    .cast_mut(),
+                                                self.scratch.index_k_sf[comp.kv_src_idx]
+                                                    .as_ptr()
+                                                    .cast_mut(),
+                                                self.scratch.compress_kv_fp4[comp.kv_src_idx]
+                                                    .as_ptr()
+                                                    .cast_mut(),
+                                                self.scratch.compress_kv_sf[comp.kv_src_idx]
+                                                    .as_ptr()
+                                                    .cast_mut(),
+                                                sm,
+                                                count_i32(
+                                                    self.scratch.compress_max_lens[comp.kv_src_idx],
+                                                ),
+                                                count_i32(comp.ratio),
+                                                count_i32(ds41::HEAD_DIM),
+                                                count_i32(ds41::INDEX_HEAD_DIM),
+                                                count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                                ds41::RMS_NORM_EPS,
+                                                cs_raw,
+                                            )
+                                        }
+                                    }
                                 },
                                 "prefill_mb_indexer_append_k",
                             )?;
@@ -1711,43 +1793,97 @@ impl Gb300ModelRunner {
                                 let sub = (rank_tok_len - off).min(idx_batch);
                                 let tok_off = rank_tok_off + off;
                                 check_cuda(
-                                    #[expect(
-                                        clippy::multiple_unsafe_ops_per_block,
-                                        reason = "indexer slice offsets and launch on `cs`"
-                                    )]
-                                    // SAFETY: live device buffers sized for `sub_m`, queued on `cs`.
-                                    unsafe {
-                                        ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
-                                            prefill.idx_q_bf16.as_ptr().add(tok_off * idx_q_row),
-                                            prefill
-                                                .idx_w_f32
-                                                .as_ptr()
-                                                .add(tok_off * ds41::INDEX_N_HEADS),
-                                            self.scratch.index_k[idx.kv_src_idx].as_ptr(),
-                                            pos_strip.add(tok_off),
-                                            slot_s.add(tok_off),
-                                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
-                                            cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
-                                            topk_s.add(tok_off * topk_row),
-                                            count_i32(sub),
-                                            count_i32(ds41::SLIDING_WINDOW),
-                                            count_i32(PREFILL_WIN_RING),
-                                            count_i32(ds41::INDEX_TOPK),
-                                            count_i32(idx.ratio),
-                                            count_i32(
-                                                self.scratch.compress_max_lens[idx.kv_src_idx],
-                                            ),
-                                            count_i32(score_stride),
-                                            count_i32(max_cand_blocks),
-                                            count_i32(cand_block_stride),
-                                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
-                                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
-                                            cand_mode,
-                                            count_i32(ds41::INDEX_N_HEADS),
-                                            count_i32(ds41::INDEX_HEAD_DIM),
-                                            cs_raw,
-                                        )
+                                    match self.scratch.kv_dtype {
+                                        KvDtype::Bf16 => {
+                                            #[expect(
+                                                clippy::multiple_unsafe_ops_per_block,
+                                                reason = "indexer slice offsets and launch on `cs`"
+                                            )]
+                                            // SAFETY: live device buffers sized for `sub_m`, queued on `cs`.
+                                            unsafe {
+                                                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                                    prefill
+                                                        .idx_q_bf16
+                                                        .as_ptr()
+                                                        .add(tok_off * idx_q_row),
+                                                    prefill
+                                                        .idx_w_f32
+                                                        .as_ptr()
+                                                        .add(tok_off * ds41::INDEX_N_HEADS),
+                                                    self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                                    pos_strip.add(tok_off),
+                                                    slot_s.add(tok_off),
+                                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                                    cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                                    topk_s.add(tok_off * topk_row),
+                                                    count_i32(sub),
+                                                    count_i32(ds41::SLIDING_WINDOW),
+                                                    count_i32(PREFILL_WIN_RING),
+                                                    count_i32(ds41::INDEX_TOPK),
+                                                    count_i32(idx.ratio),
+                                                    count_i32(
+                                                        self.scratch.compress_max_lens
+                                                            [idx.kv_src_idx],
+                                                    ),
+                                                    count_i32(score_stride),
+                                                    count_i32(max_cand_blocks),
+                                                    count_i32(cand_block_stride),
+                                                    count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                                    count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                                    cand_mode,
+                                                    count_i32(ds41::INDEX_N_HEADS),
+                                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                                    cs_raw,
+                                                )
+                                            }
+                                        }
+                                        KvDtype::Fp4 => {
+                                            #[expect(
+                                                clippy::multiple_unsafe_ops_per_block,
+                                                reason = "indexer slice offsets and MXFP4 launch on `cs`"
+                                            )]
+                                            // SAFETY: live device & MXFP4 index_k buffers sized for `sub_m`, queued on `cs`.
+                                            unsafe {
+                                                ffi::ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+                                                    prefill
+                                                        .idx_q_bf16
+                                                        .as_ptr()
+                                                        .add(tok_off * idx_q_row),
+                                                    prefill
+                                                        .idx_w_f32
+                                                        .as_ptr()
+                                                        .add(tok_off * ds41::INDEX_N_HEADS),
+                                                    self.scratch.index_k_fp4[idx.kv_src_idx]
+                                                        .as_ptr(),
+                                                    self.scratch.index_k_sf[idx.kv_src_idx].as_ptr(),
+                                                    pos_strip.add(tok_off),
+                                                    slot_s.add(tok_off),
+                                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                                    cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                                    topk_s.add(tok_off * topk_row),
+                                                    count_i32(sub),
+                                                    count_i32(ds41::SLIDING_WINDOW),
+                                                    count_i32(PREFILL_WIN_RING),
+                                                    count_i32(ds41::INDEX_TOPK),
+                                                    count_i32(idx.ratio),
+                                                    count_i32(
+                                                        self.scratch.compress_max_lens
+                                                            [idx.kv_src_idx],
+                                                    ),
+                                                    count_i32(score_stride),
+                                                    count_i32(max_cand_blocks),
+                                                    count_i32(cand_block_stride),
+                                                    count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                                    count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                                    cand_mode,
+                                                    count_i32(ds41::INDEX_N_HEADS),
+                                                    count_i32(ds41::INDEX_HEAD_DIM),
+                                                    cs_raw,
+                                                )
+                                            }
+                                        }
                                     },
                                     "prefill_mb_indexer_score_topk",
                                 )?;
@@ -1813,28 +1949,58 @@ impl Gb300ModelRunner {
                     }
 
                     check_cuda(
-                        // SAFETY: live scratch & KV slabs on `cs`.
-                        unsafe {
-                            ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
-                                prefill.q_or_shared.as_ptr(),
-                                prefill.prefill_win_kv.as_ptr(),
-                                comp_ptr,
-                                prefill.d_zero_slots.as_ptr(),
-                                layer.attn_sink.as_ptr(),
-                                topk_s,
-                                rope_ptr,
-                                pos_strip,
-                                sm,
-                                count_i32(local_heads),
-                                count_i32(ds41::HEAD_DIM),
-                                count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                count_i32(local_o_groups),
-                                count_i32(PREFILL_WIN_RING),
-                                max_comp,
-                                topk,
-                                size_f32(ds41::HEAD_DIM).sqrt().recip(),
-                                cs_raw,
-                            )
+                        match self.scratch.kv_dtype {
+                            KvDtype::Bf16 => {
+                                // SAFETY: live scratch & KV slabs on `cs`.
+                                unsafe {
+                                    ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                                        prefill.q_or_shared.as_ptr(),
+                                        prefill.prefill_win_kv.as_ptr(),
+                                        comp_bf16_ptr,
+                                        prefill.d_zero_slots.as_ptr(),
+                                        layer.attn_sink.as_ptr(),
+                                        topk_s,
+                                        rope_ptr,
+                                        pos_strip,
+                                        sm,
+                                        count_i32(local_heads),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        count_i32(local_o_groups),
+                                        count_i32(PREFILL_WIN_RING),
+                                        max_comp,
+                                        topk,
+                                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                        cs_raw,
+                                    )
+                                }
+                            }
+                            KvDtype::Fp4 => {
+                                // SAFETY: live scratch & pre-offset NVFP4 KV/SF slabs on `cs`.
+                                unsafe {
+                                    ffi::ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
+                                        prefill.q_or_shared.as_ptr(),
+                                        prefill.prefill_win_kv.as_ptr(),
+                                        comp_fp4_ptr,
+                                        comp_sf_ptr,
+                                        prefill.d_zero_slots.as_ptr(),
+                                        layer.attn_sink.as_ptr(),
+                                        topk_s,
+                                        rope_ptr,
+                                        pos_strip,
+                                        sm,
+                                        count_i32(local_heads),
+                                        count_i32(ds41::HEAD_DIM),
+                                        count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                        count_i32(local_o_groups),
+                                        count_i32(PREFILL_WIN_RING),
+                                        max_comp,
+                                        topk,
+                                        size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                        cs_raw,
+                                    )
+                                }
+                            }
                         },
                         "prefill_mb_sparse_mla",
                     )?;
@@ -2831,21 +2997,50 @@ impl Gb300ModelRunner {
             // STEP B: Causal <=strip_m strips for Attention + Compressor/Indexer + MLA + wo + Shared Expert.
             // DeepSeek-V4.1 LLM attention is strictly causal across both text and image tokens
             // (matching official `inference/model.py` and vLLM `deepseek_v4_1`; only the ViT is bidirectional).
-            let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
-                let clen = self.scratch.compress_max_lens[src];
-                (
-                    // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                    unsafe {
-                        self.scratch.compress_kv[src]
-                            .as_ptr()
-                            .add(seq_slot_u * clen * ds41::HEAD_DIM)
-                    },
-                    count_i32(clen),
-                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                )
-            } else {
-                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
-            };
+            let (comp_bf16_ptr, comp_fp4_ptr, comp_sf_ptr, max_comp, topk) =
+                if let Some(src) = layer.kv_src_idx {
+                    let clen = self.scratch.compress_max_lens[src];
+                    let topk_val = count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK);
+                    match self.scratch.kv_dtype {
+                        KvDtype::Bf16 => (
+                            // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
+                            unsafe {
+                                self.scratch.compress_kv[src]
+                                    .as_ptr()
+                                    .add(seq_slot_u * clen * ds41::HEAD_DIM)
+                            },
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            count_i32(clen),
+                            topk_val,
+                        ),
+                        KvDtype::Fp4 => (
+                            std::ptr::null(),
+                            // SAFETY: fixed per-slot offset inside `compress_kv_fp4[src]`.
+                            unsafe {
+                                self.scratch.compress_kv_fp4[src]
+                                    .as_ptr()
+                                    .add(seq_slot_u * clen * COMP_KV_FP4_BYTES_PER_POS)
+                            },
+                            // SAFETY: fixed per-slot offset inside `compress_kv_sf[src]`.
+                            unsafe {
+                                self.scratch.compress_kv_sf[src]
+                                    .as_ptr()
+                                    .add(seq_slot_u * clen * COMP_KV_SF_BYTES_PER_POS)
+                            },
+                            count_i32(clen),
+                            topk_val,
+                        ),
+                    }
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        count_i32(ds41::SLIDING_WINDOW),
+                    )
+                };
 
             let mut aux_d2h_pending = false;
             let mut so = 0usize;
@@ -3032,26 +3227,71 @@ impl Gb300ModelRunner {
                             "prefill_indexer_wk",
                         )?;
                         check_cuda(
-                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                            unsafe {
-                                ffi::ds_indexer_append_k_and_rope_latent_bf16(
-                                    prefill.idx_k_raw_f32.as_ptr(),
-                                    kn.as_ptr(),
-                                    prefill.comp_latent.as_ptr(),
-                                    rope_ptr,
-                                    pos_strip,
-                                    slot_s,
-                                    self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
-                                    sm,
-                                    count_i32(comp.ratio),
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
+                            match self.scratch.kv_dtype {
+                                KvDtype::Bf16 => {
+                                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                    unsafe {
+                                        ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                            prefill.idx_k_raw_f32.as_ptr(),
+                                            kn.as_ptr(),
+                                            prefill.comp_latent.as_ptr(),
+                                            rope_ptr,
+                                            pos_strip,
+                                            slot_s,
+                                            self.scratch.index_k[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.compress_kv[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[comp.kv_src_idx],
+                                            ),
+                                            sm,
+                                            count_i32(comp.ratio),
+                                            count_i32(ds41::HEAD_DIM),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    }
+                                }
+                                KvDtype::Fp4 => {
+                                    // SAFETY: live UVM FP4/SF KV slabs sized for `max_batch` / `max_comp_len` on `s`.
+                                    unsafe {
+                                        ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                                            prefill.idx_k_raw_f32.as_ptr(),
+                                            kn.as_ptr(),
+                                            prefill.comp_latent.as_ptr(),
+                                            rope_ptr,
+                                            pos_strip,
+                                            slot_s,
+                                            self.scratch.index_k_fp4[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.index_k_sf[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.compress_kv_fp4[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.compress_kv_sf[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            sm,
+                                            count_i32(
+                                                self.scratch.compress_max_lens[comp.kv_src_idx],
+                                            ),
+                                            count_i32(comp.ratio),
+                                            count_i32(ds41::HEAD_DIM),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    }
+                                }
                             },
                             "prefill_indexer_append_k",
                         )?;
@@ -3188,38 +3428,88 @@ impl Gb300ModelRunner {
                             let sub = (rank_tok_len - off).min(idx_batch);
                             let tok_off = rank_tok_off + off;
                             check_cuda(
-                                #[expect(
-                                    clippy::multiple_unsafe_ops_per_block,
-                                    reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
-                                )]
-                                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                                unsafe {
-                                    ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
-                                        prefill.idx_q_bf16.as_ptr().add(tok_off * idx_q_row),
-                                        prefill.idx_w_f32.as_ptr().add(tok_off * ds41::INDEX_N_HEADS),
-                                        self.scratch.index_k[idx.kv_src_idx].as_ptr(),
-                                        pos_strip.add(tok_off),
-                                        slot_s.add(tok_off),
-                                        self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                                        self.scratch.cand_block_scores.as_ptr().cast_mut(),
-                                        cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
-                                        topk_s.add(tok_off * topk_row),
-                                        count_i32(sub),
-                                        count_i32(ds41::SLIDING_WINDOW),
-                                        count_i32(PREFILL_WIN_RING),
-                                        count_i32(ds41::INDEX_TOPK),
-                                        count_i32(idx.ratio),
-                                        count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
-                                        count_i32(score_stride),
-                                        count_i32(max_cand_blocks),
-                                        count_i32(cand_block_stride),
-                                        count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
-                                        count_i32(ds41::CANDIDATE_BLOCK_SIZE),
-                                        cand_mode,
-                                        count_i32(ds41::INDEX_N_HEADS),
-                                        count_i32(ds41::INDEX_HEAD_DIM),
-                                        s,
-                                    )
+                                match self.scratch.kv_dtype {
+                                    KvDtype::Bf16 => {
+                                        #[expect(
+                                            clippy::multiple_unsafe_ops_per_block,
+                                            reason = "the argument list computes the slab offsets the kernel reads, so the arithmetic and the lauch are one devic step on the same stream"
+                                        )]
+                                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                                        unsafe {
+                                            ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                                prefill.idx_q_bf16.as_ptr().add(tok_off * idx_q_row),
+                                                prefill
+                                                    .idx_w_f32
+                                                    .as_ptr()
+                                                    .add(tok_off * ds41::INDEX_N_HEADS),
+                                                self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                                pos_strip.add(tok_off),
+                                                slot_s.add(tok_off),
+                                                self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                                self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                                cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                                topk_s.add(tok_off * topk_row),
+                                                count_i32(sub),
+                                                count_i32(ds41::SLIDING_WINDOW),
+                                                count_i32(PREFILL_WIN_RING),
+                                                count_i32(ds41::INDEX_TOPK),
+                                                count_i32(idx.ratio),
+                                                count_i32(
+                                                    self.scratch.compress_max_lens[idx.kv_src_idx],
+                                                ),
+                                                count_i32(score_stride),
+                                                count_i32(max_cand_blocks),
+                                                count_i32(cand_block_stride),
+                                                count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                                count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                                cand_mode,
+                                                count_i32(ds41::INDEX_N_HEADS),
+                                                count_i32(ds41::INDEX_HEAD_DIM),
+                                                s,
+                                            )
+                                        }
+                                    }
+                                    KvDtype::Fp4 => {
+                                        #[expect(
+                                            clippy::multiple_unsafe_ops_per_block,
+                                            reason = "indexer slice offsets and MXFP4 launch on `s`"
+                                        )]
+                                        // SAFETY: live device & MXFP4 index_k slabs sized for `sub`, queued on `s`.
+                                        unsafe {
+                                            ffi::ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+                                                prefill.idx_q_bf16.as_ptr().add(tok_off * idx_q_row),
+                                                prefill
+                                                    .idx_w_f32
+                                                    .as_ptr()
+                                                    .add(tok_off * ds41::INDEX_N_HEADS),
+                                                self.scratch.index_k_fp4[idx.kv_src_idx].as_ptr(),
+                                                self.scratch.index_k_sf[idx.kv_src_idx].as_ptr(),
+                                                pos_strip.add(tok_off),
+                                                slot_s.add(tok_off),
+                                                self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                                self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                                cand_s.add(tok_off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                                topk_s.add(tok_off * topk_row),
+                                                count_i32(sub),
+                                                count_i32(ds41::SLIDING_WINDOW),
+                                                count_i32(PREFILL_WIN_RING),
+                                                count_i32(ds41::INDEX_TOPK),
+                                                count_i32(idx.ratio),
+                                                count_i32(
+                                                    self.scratch.compress_max_lens[idx.kv_src_idx],
+                                                ),
+                                                count_i32(score_stride),
+                                                count_i32(max_cand_blocks),
+                                                count_i32(cand_block_stride),
+                                                count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                                count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                                cand_mode,
+                                                count_i32(ds41::INDEX_N_HEADS),
+                                                count_i32(ds41::INDEX_HEAD_DIM),
+                                                s,
+                                            )
+                                        }
+                                    }
                                 },
                                 "prefill_indexer_score_topk_strip",
                             )?;
@@ -3293,28 +3583,58 @@ impl Gb300ModelRunner {
                 let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
                 let t_mla0 = if prof_lid { self.stream.sync()?; Some(Instant::now()) } else { None };
                 check_cuda(
-                    // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                    unsafe {
-                        ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
-                            prefill.q_or_shared.as_ptr(),
-                            prefill.prefill_win_kv.as_ptr(),
-                            comp_ptr,
-                            prefill.d_zero_slots.as_ptr(),
-                            layer.attn_sink.as_ptr(),
-                            topk_s,
-                            rope_ptr,
-                            pos_strip,
-                            sm,
-                            count_i32(local_heads),
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            count_i32(local_o_groups),
-                            count_i32(PREFILL_WIN_RING),
-                            max_comp,
-                            topk,
-                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
-                            s,
-                        )
+                    match self.scratch.kv_dtype {
+                        KvDtype::Bf16 => {
+                            // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                                    prefill.q_or_shared.as_ptr(),
+                                    prefill.prefill_win_kv.as_ptr(),
+                                    comp_bf16_ptr,
+                                    prefill.d_zero_slots.as_ptr(),
+                                    layer.attn_sink.as_ptr(),
+                                    topk_s,
+                                    rope_ptr,
+                                    pos_strip,
+                                    sm,
+                                    count_i32(local_heads),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    count_i32(local_o_groups),
+                                    count_i32(PREFILL_WIN_RING),
+                                    max_comp,
+                                    topk,
+                                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                    s,
+                                )
+                            }
+                        }
+                        KvDtype::Fp4 => {
+                            // SAFETY: live scratch & pre-offset NVFP4 KV/SF slabs sized for this strip on `s`.
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
+                                    prefill.q_or_shared.as_ptr(),
+                                    prefill.prefill_win_kv.as_ptr(),
+                                    comp_fp4_ptr,
+                                    comp_sf_ptr,
+                                    prefill.d_zero_slots.as_ptr(),
+                                    layer.attn_sink.as_ptr(),
+                                    topk_s,
+                                    rope_ptr,
+                                    pos_strip,
+                                    sm,
+                                    count_i32(local_heads),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    count_i32(local_o_groups),
+                                    count_i32(PREFILL_WIN_RING),
+                                    max_comp,
+                                    topk,
+                                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                    s,
+                                )
+                            }
+                        }
                     },
                     "prefill_sparse_mla_attn_mxfp8",
                 )?;
@@ -5265,16 +5585,35 @@ impl Gb300ModelRunner {
                     .cast_mut()
                     .add(lid * max_b * win_ring_elems)
             };
-            let (comp_ptr, max_comp, topk) = if let Some(src) = layer.kv_src_idx {
-                let clen = self.scratch.compress_max_lens[src];
-                (
-                    self.scratch.compress_kv[src].as_ptr(),
-                    count_i32(clen),
-                    count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK),
-                )
-            } else {
-                (std::ptr::null(), 0, count_i32(ds41::SLIDING_WINDOW))
-            };
+            let (comp_bf16_ptr, comp_fp4_ptr, comp_sf_ptr, max_comp, topk) =
+                if let Some(src) = layer.kv_src_idx {
+                    let clen = self.scratch.compress_max_lens[src];
+                    let topk_val = count_i32(ds41::SLIDING_WINDOW + ds41::INDEX_TOPK);
+                    match self.scratch.kv_dtype {
+                        KvDtype::Bf16 => (
+                            self.scratch.compress_kv[src].as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            count_i32(clen),
+                            topk_val,
+                        ),
+                        KvDtype::Fp4 => (
+                            std::ptr::null(),
+                            self.scratch.compress_kv_fp4[src].as_ptr(),
+                            self.scratch.compress_kv_sf[src].as_ptr(),
+                            count_i32(clen),
+                            topk_val,
+                        ),
+                    }
+                } else {
+                    (
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        0,
+                        count_i32(ds41::SLIDING_WINDOW),
+                    )
+                };
 
             let mut so = 0usize;
             while so < k {
@@ -5435,26 +5774,71 @@ impl Gb300ModelRunner {
                             "packed_prefill_indexer_wk",
                         )?;
                         check_cuda(
-                            // SAFETY: appends per-token `(slot_s, pos_strip)` into `index_k`/`compress_kv`.
-                            unsafe {
-                                ffi::ds_indexer_append_k_and_rope_latent_bf16(
-                                    prefill.idx_k_raw_f32.as_ptr(),
-                                    kn.as_ptr(),
-                                    prefill.comp_latent.as_ptr(),
-                                    rope_ptr,
-                                    pos_strip,
-                                    slot_s,
-                                    self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
-                                    count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
-                                    sm,
-                                    count_i32(comp.ratio),
-                                    count_i32(ds41::HEAD_DIM),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
-                                    ds41::RMS_NORM_EPS,
-                                    s,
-                                )
+                            match self.scratch.kv_dtype {
+                                KvDtype::Bf16 => {
+                                    // SAFETY: appends per-token `(slot_s, pos_strip)` into `index_k`/`compress_kv`.
+                                    unsafe {
+                                        ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                                            prefill.idx_k_raw_f32.as_ptr(),
+                                            kn.as_ptr(),
+                                            prefill.comp_latent.as_ptr(),
+                                            rope_ptr,
+                                            pos_strip,
+                                            slot_s,
+                                            self.scratch.index_k[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.compress_kv[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[comp.kv_src_idx],
+                                            ),
+                                            sm,
+                                            count_i32(comp.ratio),
+                                            count_i32(ds41::HEAD_DIM),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    }
+                                }
+                                KvDtype::Fp4 => {
+                                    // SAFETY: appends per-token `(slot_s, pos_strip)` into FP4/SF `index_k`/`compress_kv`.
+                                    unsafe {
+                                        ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                                            prefill.idx_k_raw_f32.as_ptr(),
+                                            kn.as_ptr(),
+                                            prefill.comp_latent.as_ptr(),
+                                            rope_ptr,
+                                            pos_strip,
+                                            slot_s,
+                                            self.scratch.index_k_fp4[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.index_k_sf[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.compress_kv_fp4[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            self.scratch.compress_kv_sf[comp.kv_src_idx]
+                                                .as_ptr()
+                                                .cast_mut(),
+                                            sm,
+                                            count_i32(
+                                                self.scratch.compress_max_lens[comp.kv_src_idx],
+                                            ),
+                                            count_i32(comp.ratio),
+                                            count_i32(ds41::HEAD_DIM),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                            ds41::RMS_NORM_EPS,
+                                            s,
+                                        )
+                                    }
+                                }
                             },
                             "packed_prefill_indexer_append_k",
                         )?;
@@ -5554,38 +5938,88 @@ impl Gb300ModelRunner {
                     while off < sub_m {
                         let sub = (sub_m - off).min(idx_batch);
                         check_cuda(
-                            #[expect(
-                                clippy::multiple_unsafe_ops_per_block,
-                                reason = "sub-batch offset arithmetic and indexer launch are one stream step"
-                            )]
-                            // SAFETY: live buffers sized for `sub <= idx_batch`, ring_cap = WINDOW_RING_CAP.
-                            unsafe {
-                                ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
-                                    prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
-                                    prefill.idx_w_f32.as_ptr().add(off * ds41::INDEX_N_HEADS),
-                                    self.scratch.index_k[idx.kv_src_idx].as_ptr(),
-                                    pos_strip.add(off),
-                                    slot_s.add(off),
-                                    self.scratch.idx_score_scratch.as_ptr().cast_mut(),
-                                    self.scratch.cand_block_scores.as_ptr().cast_mut(),
-                                    cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
-                                    topk_s.add(off * topk_row),
-                                    count_i32(sub),
-                                    count_i32(ds41::SLIDING_WINDOW),
-                                    count_i32(WINDOW_RING_CAP),
-                                    count_i32(ds41::INDEX_TOPK),
-                                    count_i32(idx.ratio),
-                                    count_i32(self.scratch.compress_max_lens[idx.kv_src_idx]),
-                                    count_i32(score_stride),
-                                    count_i32(max_cand_blocks),
-                                    count_i32(cand_block_stride),
-                                    count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
-                                    count_i32(ds41::CANDIDATE_BLOCK_SIZE),
-                                    cand_mode,
-                                    count_i32(ds41::INDEX_N_HEADS),
-                                    count_i32(ds41::INDEX_HEAD_DIM),
-                                    s,
-                                )
+                            match self.scratch.kv_dtype {
+                                KvDtype::Bf16 => {
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "sub-batch offset arithmetic and indexer launch are one stream step"
+                                    )]
+                                    // SAFETY: live buffers sized for `sub <= idx_batch`, ring_cap = WINDOW_RING_CAP.
+                                    unsafe {
+                                        ffi::ds_indexer_score_topk_candidates_ring_strided_bf16(
+                                            prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                                            prefill
+                                                .idx_w_f32
+                                                .as_ptr()
+                                                .add(off * ds41::INDEX_N_HEADS),
+                                            self.scratch.index_k[idx.kv_src_idx].as_ptr(),
+                                            pos_strip.add(off),
+                                            slot_s.add(off),
+                                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                            cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                            topk_s.add(off * topk_row),
+                                            count_i32(sub),
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(WINDOW_RING_CAP),
+                                            count_i32(ds41::INDEX_TOPK),
+                                            count_i32(idx.ratio),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                            ),
+                                            count_i32(score_stride),
+                                            count_i32(max_cand_blocks),
+                                            count_i32(cand_block_stride),
+                                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                            cand_mode,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            s,
+                                        )
+                                    }
+                                }
+                                KvDtype::Fp4 => {
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "sub-batch offset arithmetic and MXFP4 indexer launch are one stream step"
+                                    )]
+                                    // SAFETY: live buffers & MXFP4 index_k slabs sized for `sub <= idx_batch`, ring_cap = WINDOW_RING_CAP.
+                                    unsafe {
+                                        ffi::ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+                                            prefill.idx_q_bf16.as_ptr().add(off * idx_q_row),
+                                            prefill
+                                                .idx_w_f32
+                                                .as_ptr()
+                                                .add(off * ds41::INDEX_N_HEADS),
+                                            self.scratch.index_k_fp4[idx.kv_src_idx].as_ptr(),
+                                            self.scratch.index_k_sf[idx.kv_src_idx].as_ptr(),
+                                            pos_strip.add(off),
+                                            slot_s.add(off),
+                                            self.scratch.idx_score_scratch.as_ptr().cast_mut(),
+                                            self.scratch.cand_block_scores.as_ptr().cast_mut(),
+                                            cand_s.add(off * ds41::CANDIDATE_TOPK_BLOCKS),
+                                            topk_s.add(off * topk_row),
+                                            count_i32(sub),
+                                            count_i32(ds41::SLIDING_WINDOW),
+                                            count_i32(WINDOW_RING_CAP),
+                                            count_i32(ds41::INDEX_TOPK),
+                                            count_i32(idx.ratio),
+                                            count_i32(
+                                                self.scratch.compress_max_lens[idx.kv_src_idx],
+                                            ),
+                                            count_i32(score_stride),
+                                            count_i32(max_cand_blocks),
+                                            count_i32(cand_block_stride),
+                                            count_i32(ds41::CANDIDATE_TOPK_BLOCKS),
+                                            count_i32(ds41::CANDIDATE_BLOCK_SIZE),
+                                            cand_mode,
+                                            count_i32(ds41::INDEX_N_HEADS),
+                                            count_i32(ds41::INDEX_HEAD_DIM),
+                                            s,
+                                        )
+                                    }
+                                }
                             },
                             "packed_prefill_indexer_score_topk",
                         )?;
@@ -5630,28 +6064,58 @@ impl Gb300ModelRunner {
                 }
 
                 check_cuda(
-                    // SAFETY: multi-sequence `slot_s` + `pos_strip` over per-slot `win_layer_ptr` & `comp_ptr`.
-                    unsafe {
-                        ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
-                            prefill.q_or_shared.as_ptr(),
-                            win_layer_ptr,
-                            comp_ptr,
-                            slot_s,
-                            layer.attn_sink.as_ptr(),
-                            topk_s,
-                            rope_ptr,
-                            pos_strip,
-                            sm,
-                            count_i32(local_heads),
-                            count_i32(ds41::HEAD_DIM),
-                            count_i32(ds41::QK_ROPE_HEAD_DIM),
-                            count_i32(local_o_groups),
-                            count_i32(WINDOW_RING_CAP),
-                            max_comp,
-                            topk,
-                            size_f32(ds41::HEAD_DIM).sqrt().recip(),
-                            s,
-                        )
+                    match self.scratch.kv_dtype {
+                        KvDtype::Bf16 => {
+                            // SAFETY: multi-sequence `slot_s` + `pos_strip` over per-slot `win_layer_ptr` & `comp_bf16_ptr`.
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                                    prefill.q_or_shared.as_ptr(),
+                                    win_layer_ptr,
+                                    comp_bf16_ptr,
+                                    slot_s,
+                                    layer.attn_sink.as_ptr(),
+                                    topk_s,
+                                    rope_ptr,
+                                    pos_strip,
+                                    sm,
+                                    count_i32(local_heads),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    count_i32(local_o_groups),
+                                    count_i32(WINDOW_RING_CAP),
+                                    max_comp,
+                                    topk,
+                                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                    s,
+                                )
+                            }
+                        }
+                        KvDtype::Fp4 => {
+                            // SAFETY: multi-sequence `slot_s` + `pos_strip` over per-slot `win_layer_ptr` & NVFP4 `comp_{fp4,sf}_ptr`.
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
+                                    prefill.q_or_shared.as_ptr(),
+                                    win_layer_ptr,
+                                    comp_fp4_ptr,
+                                    comp_sf_ptr,
+                                    slot_s,
+                                    layer.attn_sink.as_ptr(),
+                                    topk_s,
+                                    rope_ptr,
+                                    pos_strip,
+                                    sm,
+                                    count_i32(local_heads),
+                                    count_i32(ds41::HEAD_DIM),
+                                    count_i32(ds41::QK_ROPE_HEAD_DIM),
+                                    count_i32(local_o_groups),
+                                    count_i32(WINDOW_RING_CAP),
+                                    max_comp,
+                                    topk,
+                                    size_f32(ds41::HEAD_DIM).sqrt().recip(),
+                                    s,
+                                )
+                            }
+                        }
                     },
                     "packed_prefill_sparse_mla",
                 )?;

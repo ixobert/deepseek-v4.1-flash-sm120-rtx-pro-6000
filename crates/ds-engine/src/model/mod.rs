@@ -136,11 +136,79 @@ pub const WINDOW_RING_CAP: usize = 256;
 /// Enables race-free causal multi-token compressor pooling and zero-cost `DSpark` rollback!
 pub const COMP_STATE_RING: usize = 32;
 
+/// NVFP4 compressed KV payload bytes per compressed position (`HEAD_DIM / 2 = 256`, two E2M1 nibbles per byte).
+pub const COMP_KV_FP4_BYTES_PER_POS: usize = ds41::HEAD_DIM / 2;
+/// NVFP4 compressed KV scale-factor bytes per compressed position (`HEAD_DIM / 16 = 32`, one E4M3 scale per 16 values).
+pub const COMP_KV_SF_BYTES_PER_POS: usize = ds41::HEAD_DIM / 16;
+/// MXFP4 Lightning Indexer key payload bytes per compressed position (`INDEX_HEAD_DIM / 2 = 64`).
+pub const INDEX_K_FP4_BYTES_PER_POS: usize = ds41::INDEX_HEAD_DIM / 2;
+/// MXFP4 Lightning Indexer key scale-factor bytes per compressed position (`INDEX_HEAD_DIM / 32 = 4`, one UE8M0 scale per 32 values).
+pub const INDEX_K_SF_BYTES_PER_POS: usize = ds41::INDEX_HEAD_DIM / 32;
+/// BF16 compressed KV + Lightning Indexer bytes per raw token per GPU (`2560 + 640`).
+const KV_BYTES_PER_RAW_TOK_BF16: usize = 3_200;
+/// Official native FP4 (`NVFP4` `compress_kv` + `MXFP4` `index_k`) bytes per raw token per GPU (`720 + 170`).
+const KV_BYTES_PER_RAW_TOK_FP4: usize = 890;
+
+/// Storage dtype for compressed MLA KV (`compress_kv`) and Lightning Indexer keys (`index_k`).
+///
+/// Sliding-window KV (`window_kv`, 128 tokens) always remains native BF16.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed two-valued KV storage dtype (BF16 vs official NVFP4/MXFP4)"
+)]
+pub enum KvDtype {
+    /// Native BF16 (`3,200 B/raw_tok`, `3.125 GiB` per 1M stream).
+    Bf16,
+    /// Official DeepSeek-V4.1 native FP4: NVFP4 `compress_kv` + MXFP4 `index_k`
+    /// (`890 B/raw_tok`, `0.869 GiB` per 1M stream).
+    Fp4,
+}
+
+impl KvDtype {
+    /// Compressed KV + Lightning Indexer bytes per raw token per GPU for this storage dtype.
+    #[inline]
+    pub const fn bytes_per_raw_tok(self) -> usize {
+        match self {
+            Self::Bf16 => KV_BYTES_PER_RAW_TOK_BF16,
+            Self::Fp4 => KV_BYTES_PER_RAW_TOK_FP4,
+        }
+    }
+}
+
+/// Parse `DS_KV_DTYPE` into a [`KvDtype`].
+///
+/// Accepts `"fp4"` / `"nvfp4"` (`KvDtype::Fp4`, default when unset or empty) and `"bf16"`
+/// (`KvDtype::Bf16`), case-insensitively. Unknown values log a warning and fall back to
+/// `KvDtype::Fp4`.
+pub fn parse_kv_dtype(raw: Option<&str>) -> KvDtype {
+    let Some(trimmed) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return KvDtype::Fp4;
+    };
+    if trimmed.eq_ignore_ascii_case("fp4") || trimmed.eq_ignore_ascii_case("nvfp4") {
+        KvDtype::Fp4
+    } else if trimmed.eq_ignore_ascii_case("bf16") {
+        KvDtype::Bf16
+    } else {
+        tracing::warn!(
+            value = trimmed,
+            "Unrecognized DS_KV_DTYPE; falling back to default KvDtype::Fp4"
+        );
+        KvDtype::Fp4
+    }
+}
+
+/// Read `DS_KV_DTYPE` from the process environment (defaulting to [`KvDtype::Fp4`]).
+fn configured_kv_dtype() -> KvDtype {
+    let raw = std::env::var("DS_KV_DTYPE").ok();
+    parse_kv_dtype(raw.as_deref())
+}
+
 /// Full native DeepSeek-V4.1-Flash-1017 per-request context window (`1,048,576` tokens = 1M).
-/// Backed by demand-paged ATS-coherent Grace-C2C UVA native `BF16` compressed MLA KV + Indexer K
-/// (4 KV source layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]` = 3.125 GiB per full 1M stream,
-/// 50.0 GiB virtual across 16 concurrent slots, 0 `HBM3e` cost, zero extra quantization), full 1M
-/// `YaRN` + SW `RoPE` tables, and exact Layer-20 two-level candidate block pre-filtering.
+/// Backed by demand-paged ATS-coherent Grace-C2C UVA compressed MLA KV + Indexer K (4 KV source
+/// layers `[2, 8, 14, 20]`, ratios `[2, 2, 2, 1]`: `0.869 GiB` per 1M stream in official native
+/// `NVFP4`/`MXFP4` or `3.125 GiB` in `BF16`), full 1M `YaRN` + SW `RoPE` tables, and exact
+/// Layer-20 two-level candidate block pre-filtering.
 pub const GB300_ACTUAL_MAX_CONTEXT_TOKENS: usize = 1_048_576;
 
 /// Parallel in-place `YaRN` `RoPE` interleaved `(cos, sin)` builder directly into a `UvaAtsBuf<f32>`
@@ -839,12 +907,22 @@ pub struct ScratchBuffers {
     pub cand_block_scores: DeviceBuf<f32>,
     /// `[B, 2048]` (128 KiB HBM for Layers 24/28/32/36)
     pub cand_blocks: DeviceBuf<i32>,
-    /// 4 KV sources in ATS Grace UVA: [B, `max_comp_len`[src], 512]
+    /// Active compressed KV & Lightning Indexer storage dtype (`Bf16` vs official `Fp4`).
+    pub kv_dtype: KvDtype,
+    /// 4 KV sources in ATS Grace UVA (`Bf16` mode): [B, `max_comp_len`[src], 512]
     pub compress_kv: Vec<UvaAtsBuf<u16>>,
+    /// 4 NVFP4 KV sources in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 256]
+    pub compress_kv_fp4: Vec<UvaAtsBuf<u8>>,
+    /// 4 NVFP4 KV scale factors in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 32] (E4M3 per 16)
+    pub compress_kv_sf: Vec<UvaAtsBuf<u8>>,
     /// `[524288, 524288, 524288, 1048576]`
     pub compress_max_lens: [usize; 4],
-    /// 4 owners in ATS Grace UVA: [B, `max_comp_len`[src], 128]
+    /// 4 owners in ATS Grace UVA (`Bf16` mode): [B, `max_comp_len`[src], 128]
     pub index_k: Vec<UvaAtsBuf<u16>>,
+    /// 4 MXFP4 owners in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 64]
+    pub index_k_fp4: Vec<UvaAtsBuf<u8>>,
+    /// 4 MXFP4 owner scale factors in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 4] (UE8M0 per 32)
+    pub index_k_sf: Vec<UvaAtsBuf<u8>>,
     /// 3 ratio=2 sources: `[B, 32, 512]`
     pub comp_kv_state: Vec<DeviceBuf<f32>>,
     /// 3 ratio=2 sources: `[B, 32, 512]`
@@ -863,7 +941,12 @@ impl ScratchBuffers {
     ///
     /// Fails when `max_batch` leaves `1..=MAX_RUNNER_TOKENS`, and propagates the `HBM3e`/`Uva`
     /// allocator error of any buffer that cannot be sized.
-    pub fn alloc(num_layers: usize, max_batch: usize, vocab_size: usize) -> Result<Self> {
+    pub fn alloc(
+        num_layers: usize,
+        max_batch: usize,
+        vocab_size: usize,
+        kv_dtype: KvDtype,
+    ) -> Result<Self> {
         ensure!(
             max_batch > 0 && max_batch <= MAX_RUNNER_TOKENS,
             "ScratchBuffers::alloc max_batch ({max_batch}) must be in 1..={MAX_RUNNER_TOKENS}"
@@ -882,13 +965,35 @@ impl ScratchBuffers {
             max_seq_len,
         ];
         let mut compress_kv = Vec::new();
+        let mut compress_kv_fp4 = Vec::new();
+        let mut compress_kv_sf = Vec::new();
         let mut index_k = Vec::new();
+        let mut index_k_fp4 = Vec::new();
+        let mut index_k_sf = Vec::new();
         let mut comp_kv_state = Vec::new();
         let mut comp_sc_state = Vec::new();
         if full {
             for (src, &clen) in compress_max_lens.iter().enumerate() {
-                compress_kv.push(UvaAtsBuf::alloc(max_batch * clen * ds41::HEAD_DIM)?);
-                index_k.push(UvaAtsBuf::alloc(max_batch * clen * ds41::INDEX_HEAD_DIM)?);
+                match kv_dtype {
+                    KvDtype::Bf16 => {
+                        compress_kv.push(UvaAtsBuf::alloc(max_batch * clen * ds41::HEAD_DIM)?);
+                        index_k.push(UvaAtsBuf::alloc(max_batch * clen * ds41::INDEX_HEAD_DIM)?);
+                    }
+                    KvDtype::Fp4 => {
+                        compress_kv_fp4.push(UvaAtsBuf::alloc(
+                            max_batch * clen * COMP_KV_FP4_BYTES_PER_POS,
+                        )?);
+                        compress_kv_sf.push(UvaAtsBuf::alloc(
+                            max_batch * clen * COMP_KV_SF_BYTES_PER_POS,
+                        )?);
+                        index_k_fp4.push(UvaAtsBuf::alloc(
+                            max_batch * clen * INDEX_K_FP4_BYTES_PER_POS,
+                        )?);
+                        index_k_sf.push(UvaAtsBuf::alloc(
+                            max_batch * clen * INDEX_K_SF_BYTES_PER_POS,
+                        )?);
+                    }
+                }
                 if src < 3 {
                     comp_kv_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
                     comp_sc_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
@@ -989,9 +1094,14 @@ impl ScratchBuffers {
             } else {
                 1
             })?,
+            kv_dtype,
             compress_kv,
+            compress_kv_fp4,
+            compress_kv_sf,
             compress_max_lens,
             index_k,
+            index_k_fp4,
+            index_k_sf,
             comp_kv_state,
             comp_sc_state,
         })
@@ -2046,6 +2156,39 @@ pub(super) fn alloc_u16_uninit_cap_thp(len: usize) -> Vec<u16> {
     v
 }
 
+/// Allocates a `u8` buffer whose `len` bytes are *uninitialised* capacity, optionally backed by
+/// 2 MiB transparent hugepages (`MADV_HUGEPAGE`) for buffers >= 2 MiB when Linux THP `defrag` is
+/// non-blocking (`[defer]` or `[never]`), mirroring [`alloc_u16_uninit_cap_thp`] for native FP4
+/// KV snapshots.
+///
+/// The vector comes back with `len` of capacity and **no** initialised element (`len() == 0`).
+#[inline]
+pub(super) fn alloc_u8_uninit_cap_thp(len: usize) -> Vec<u8> {
+    let v = Vec::with_capacity(len);
+    if len >= 2 * 1024 * 1024 && thp_madvise_is_nonblocking() {
+        #[cfg(target_os = "linux")]
+        {
+            unsafe extern "C" {
+                fn madvise(addr: *mut core::ffi::c_void, len: usize, advice: i32) -> i32;
+            }
+            const MADV_HUGEPAGE: i32 = 14;
+            let ptr = ptr_usize(v.as_ptr());
+            let page_aligned = ptr & !4095usize;
+            let adj_len = len + (ptr - page_aligned);
+            // SAFETY: the range handed to `madvise` starts page-aligned inside the buffer just
+            // allocated and cannot alias other live host state.
+            unsafe {
+                let _ = madvise(
+                    addr_ptr_mut::<core::ffi::c_void>(page_aligned),
+                    adj_len,
+                    MADV_HUGEPAGE,
+                );
+            }
+        }
+    }
+    v
+}
+
 /// Initialises the whole capacity of `dst` from `src` — 72-core `par_chunks` for buffers >= 1 MiB
 /// — and only then promotes the vector's length, so `set_len` never claims an uninitialised
 /// element.
@@ -2113,6 +2256,20 @@ fn par_copy_u16(dst: &mut [u16], src: &[u16]) {
 pub use prefill::PackedPrefillItem;
 
 #[derive(Debug)]
+enum CompressedKvSnap {
+    Bf16 {
+        compress_kv: Vec<Vec<u16>>, // 4 x [comp_len, 512]
+        index_k: Vec<Vec<u16>>,     // 4 x [comp_len, 128]
+    },
+    Fp4 {
+        compress_kv_fp4: Vec<Vec<u8>>, // 4 x [comp_len, 256]
+        compress_kv_sf: Vec<Vec<u8>>,  // 4 x [comp_len, 32]
+        index_k_fp4: Vec<Vec<u8>>,     // 4 x [comp_len, 64]
+        index_k_sf: Vec<Vec<u8>>,      // 4 x [comp_len, 4]
+    },
+}
+
+#[derive(Debug)]
 struct PrefixSnapshot {
     /// Monotonic unique ID for live-slot GPU D2D reuse of immutable `compress_kv` / `index_k`.
     snap_id: u64,
@@ -2132,8 +2289,7 @@ struct PrefixSnapshot {
     /// Earliest prompt position whose KV in `mtp_window_kv` is valid and contiguous through
     /// `prefix_tokens.len()` (`usize::MAX` when `mtp_window_kv` is `None`).
     mtp_tail_valid_from: usize,
-    compress_kv: Vec<Vec<u16>>,      // 4 x [comp_len, 512]
-    index_k: Vec<Vec<u16>>,          // 4 x [comp_len, 128]
+    compressed_kv: CompressedKvSnap,
     comp_kv_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     comp_sc_state: Vec<Vec<f32>>,    // 3 x [32, 512]
     /// Private (non-shared) RAM bytes excluding `Arc<WindowBlock>`s, for exact deduped LRU accounting.
@@ -2607,25 +2763,41 @@ pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize>
     }
 }
 
-/// BF16 compressed KV + Lightning Indexer bytes per raw token per GPU (`2560 + 640`).
-const KV_BYTES_PER_RAW_TOK: usize = 3_200;
-/// Default Slot-0 GDDR7 KV ceiling (`524,288` tokens = 1.56 GiB BF16, fitting `1×512K + 3×256K`
-/// inside Rank 0 headroom; overridable via `DS_KV_SLOT0_VRAM_MAX_TOKS`).
-const DEFAULT_KV_SLOT0_VRAM_MAX_TOKS: usize = 524_288;
+/// Default per-slot base GDDR7 KV ceiling in BF16 mode (`262,144` tokens = 0.78 GiB/slot).
+const DEFAULT_KV_VRAM_MAX_TOKS_BF16: usize = 262_144;
+/// Default per-slot base GDDR7 KV ceiling in native FP4 mode (`1,048,576` tokens = 0.869 GiB/slot).
+const DEFAULT_KV_VRAM_MAX_TOKS_FP4: usize = GB300_ACTUAL_MAX_CONTEXT_TOKENS;
+/// Default Slot-0 GDDR7 KV ceiling in BF16 mode (`524,288` tokens = 1.56 GiB, fitting
+/// `1×512K + 3×256K` inside Rank 0 headroom; overridable via `DS_KV_SLOT0_VRAM_MAX_TOKS`).
+const DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_BF16: usize = 524_288;
+/// Default Slot-0 GDDR7 KV ceiling in native FP4 mode (`1,048,576` tokens = 0.869 GiB, so
+/// full 1M single-stream stays 100% GDDR7-resident even when `DS_KV_VRAM_MAX_TOKS` is lower).
+const DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_FP4: usize = GB300_ACTUAL_MAX_CONTEXT_TOKENS;
 
 /// Tiered per-slot GDDR7 KV ceiling matching min-index slot allocation:
-/// - Slot `0`: `slot0_max_toks.max(base_max_toks)` (default 524,288 = 1.56 GiB BF16) so
-///   single-stream 512K stays 100% resident in GDDR7 while `1×512K + 3×256K` fits Rank 0 headroom.
-/// - Slots `1..4`: full `base_max_toks` (default 262,144) for low-concurrency 256K runs (`c4_256k`).
-/// - Slots `4..8`: capped at 131,072 in GDDR7 for `C=8` @ 128K (`c8_128k`).
-/// - Slots `8..32`: capped at 32,768 in GDDR7 (overflow past 32K advised to host RAM).
-/// - Slots `32..`: capped at 16,384 in GDDR7 (overflow past 16K advised to host RAM).
+/// - `KvDtype::Bf16` (`3,200 B/tok`):
+///   - Slot `0`: `slot0_max_toks.max(base_max_toks)` (default `524,288` = 1.56 GiB)
+///   - Slots `1..4`: `base_max_toks` (default `262,144`)
+///   - Slots `4..8`: `base_max_toks.min(131_072)`
+///   - Slots `8..32`: `base_max_toks.min(32_768)`
+///   - Slots `32..`: `base_max_toks.min(16_384)`
+/// - `KvDtype::Fp4` (`890 B/tok`, `3.60×` smaller):
+///   - Slot `0`: `slot0_max_toks.max(base_max_toks)` (default `1,048,576` = 0.869 GiB)
+///   - Slots `1..4`: `base_max_toks` (default `1,048,576` -> `4×1M = 3.48 GiB/GPU`)
+///   - Slots `4..8`: `base_max_toks.min(524_288)`
+///   - Slots `8..32`: `base_max_toks.min(131_072)`
+///   - Slots `32..`: `base_max_toks.min(65_536)`
 #[inline]
 const fn slot_kv_vram_max_toks(
     slot: usize,
     base_max_toks: usize,
     slot0_max_toks: usize,
+    kv_dtype: KvDtype,
 ) -> usize {
+    let (tier_4_8, tier_8_32, tier_32_plus) = match kv_dtype {
+        KvDtype::Bf16 => (131_072, 32_768, 16_384),
+        KvDtype::Fp4 => (524_288, 131_072, 65_536),
+    };
     let cap = if slot == 0 {
         if slot0_max_toks > base_max_toks {
             slot0_max_toks
@@ -2635,13 +2807,13 @@ const fn slot_kv_vram_max_toks(
     } else if slot < 4 {
         base_max_toks
     } else if slot < 8 {
-        if base_max_toks < 131_072 { base_max_toks } else { 131_072 }
+        if base_max_toks < tier_4_8 { base_max_toks } else { tier_4_8 }
     } else if slot < 32 {
-        if base_max_toks < 32_768 { base_max_toks } else { 32_768 }
-    } else if base_max_toks < 16_384 {
+        if base_max_toks < tier_8_32 { base_max_toks } else { tier_8_32 }
+    } else if base_max_toks < tier_32_plus {
         base_max_toks
     } else {
-        16_384
+        tier_32_plus
     };
     if cap < GPU_PREFAULT_TOKS {
         GPU_PREFAULT_TOKS
@@ -2658,9 +2830,14 @@ const UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES: usize = UVM_KV_DISCARD_FREE_VRAM_WATERM
 const UVM_KV_PENDING_DISCARD_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Conservative 64 KiB inward-aligned GDDR7-eligible UVM KV tail bytes above `GPU_PREFAULT_TOKS`
-/// for a slot with high-water `hw` and GDDR7 ceiling `slot_vram_max` (matches `aligned_discard_span`).
+/// for a slot with high-water `hw`, GDDR7 ceiling `slot_vram_max`, and storage dtype `kv_dtype`
+/// (matches `aligned_discard_span`).
 #[inline]
-const fn slot_gddr7_aligned_discard_bytes(hw: usize, slot_vram_max: usize) -> usize {
+const fn slot_gddr7_aligned_discard_bytes(
+    hw: usize,
+    slot_vram_max: usize,
+    kv_dtype: KvDtype,
+) -> usize {
     const PAGE: usize = 65_536;
     let capped = if hw < slot_vram_max {
         hw
@@ -2678,12 +2855,27 @@ const fn slot_gddr7_aligned_discard_bytes(hw: usize, slot_vram_max: usize) -> us
         let end_comp = capped.div_ceil(ratio);
         if end_comp > start_comp {
             let comp_count = end_comp - start_comp;
-            let c_bytes = comp_count.saturating_mul(ds41::HEAD_DIM * 2);
-            let i_bytes = comp_count.saturating_mul(ds41::INDEX_HEAD_DIM * 2);
-            // Subtract one 64 KiB page conservatively to match worst-case inward page alignment.
-            total = total
-                .saturating_add(c_bytes.saturating_sub(PAGE) & !(PAGE - 1))
-                .saturating_add(i_bytes.saturating_sub(PAGE) & !(PAGE - 1));
+            // Subtract one 64 KiB page per span conservatively to match worst-case inward page alignment.
+            match kv_dtype {
+                KvDtype::Bf16 => {
+                    let c_bytes = comp_count.saturating_mul(ds41::HEAD_DIM * 2);
+                    let i_bytes = comp_count.saturating_mul(ds41::INDEX_HEAD_DIM * 2);
+                    total = total
+                        .saturating_add(c_bytes.saturating_sub(PAGE) & !(PAGE - 1))
+                        .saturating_add(i_bytes.saturating_sub(PAGE) & !(PAGE - 1));
+                }
+                KvDtype::Fp4 => {
+                    let comp_fp4 = comp_count.saturating_mul(COMP_KV_FP4_BYTES_PER_POS);
+                    let comp_sf = comp_count.saturating_mul(COMP_KV_SF_BYTES_PER_POS);
+                    let idx_fp4 = comp_count.saturating_mul(INDEX_K_FP4_BYTES_PER_POS);
+                    let idx_sf = comp_count.saturating_mul(INDEX_K_SF_BYTES_PER_POS);
+                    total = total
+                        .saturating_add(comp_fp4.saturating_sub(PAGE) & !(PAGE - 1))
+                        .saturating_add(comp_sf.saturating_sub(PAGE) & !(PAGE - 1))
+                        .saturating_add(idx_fp4.saturating_sub(PAGE) & !(PAGE - 1))
+                        .saturating_add(idx_sf.saturating_sub(PAGE) & !(PAGE - 1));
+                }
+            }
         }
         src += 1;
     }
@@ -2691,9 +2883,9 @@ const fn slot_gddr7_aligned_discard_bytes(hw: usize, slot_vram_max: usize) -> us
 }
 
 /// Exact GDDR7-eligible UVM KV tail bytes above `GPU_PREFAULT_TOKS` for a slot with high-water
-/// `hw` and GDDR7 ceiling `slot_vram_max`.
+/// `hw`, GDDR7 ceiling `slot_vram_max`, and storage dtype `kv_dtype`.
 #[inline]
-const fn slot_gddr7_kv_bytes(hw: usize, slot_vram_max: usize) -> usize {
+const fn slot_gddr7_kv_bytes(hw: usize, slot_vram_max: usize, kv_dtype: KvDtype) -> usize {
     let capped = if hw < slot_vram_max {
         hw
     } else {
@@ -2701,7 +2893,7 @@ const fn slot_gddr7_kv_bytes(hw: usize, slot_vram_max: usize) -> usize {
     };
     capped
         .saturating_sub(GPU_PREFAULT_TOKS)
-        .saturating_mul(KV_BYTES_PER_RAW_TOK)
+        .saturating_mul(kv_dtype.bytes_per_raw_tok())
 }
 
 /// Reconcile `pending_discarded_vram_bytes` against `observed_free_b`, TTL expiry, and the hard
@@ -2717,6 +2909,7 @@ fn reconcile_and_select_hot_kv_discards(
     watermark: usize,
     emergency_floor: usize,
     pending_ttl: std::time::Duration,
+    kv_dtype: KvDtype,
     burst_kv_to_discard: &[(usize, usize)],
     hot_kv_candidates: &[(usize, usize)],
     slot_vram_max_toks: &[usize],
@@ -2758,7 +2951,7 @@ fn reconcile_and_select_hot_kv_discards(
         .iter()
         .map(|&(slot, hw)| {
             let vmax = slot_vram_max_toks.get(slot).copied().unwrap_or(0);
-            slot_gddr7_aligned_discard_bytes(hw, vmax)
+            slot_gddr7_aligned_discard_bytes(hw, vmax, kv_dtype)
         })
         .sum();
     let mut projected_free = effective_free.saturating_add(burst_bytes);
@@ -2775,7 +2968,7 @@ fn reconcile_and_select_hot_kv_discards(
             break;
         }
         let vmax = slot_vram_max_toks.get(slot).copied().unwrap_or(0);
-        let bytes = slot_gddr7_aligned_discard_bytes(hw, vmax);
+        let bytes = slot_gddr7_aligned_discard_bytes(hw, vmax, kv_dtype);
         if bytes == 0 {
             continue;
         }
@@ -4293,7 +4486,8 @@ impl Gb300ModelRunner {
             1.0,
             &stream,
         )?;
-        let mut scratch = ScratchBuffers::alloc(1, max_batch, 1024)?;
+        let kv_dtype = configured_kv_dtype();
+        let mut scratch = ScratchBuffers::alloc(1, max_batch, 1024, kv_dtype)?;
         // Pre-seed h_hc & identity pre_mix & window indices once on GPU (CUDA Graph friendly!)
         let seed_h: Vec<u16> = (0..max_batch * ds41::HC_MULT * ds41::HIDDEN_SIZE)
             .map(|i| bf16::from_f32((size_f32(i % 31) - 15.0) * 0.05).to_bits())
@@ -4388,7 +4582,19 @@ impl Gb300ModelRunner {
             slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
             slot_kv_high_water: vec![0; max_batch],
             slot_vram_max_toks: (0..max_batch)
-                .map(|s| slot_kv_vram_max_toks(s, 262_144, DEFAULT_KV_SLOT0_VRAM_MAX_TOKS))
+                .map(|s| {
+                    let (base, s0) = match kv_dtype {
+                        KvDtype::Bf16 => (
+                            DEFAULT_KV_VRAM_MAX_TOKS_BF16,
+                            DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_BF16,
+                        ),
+                        KvDtype::Fp4 => (
+                            DEFAULT_KV_VRAM_MAX_TOKS_FP4,
+                            DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_FP4,
+                        ),
+                    };
+                    slot_kv_vram_max_toks(s, base, s0, kv_dtype)
+                })
                 .collect(),
             slot_last_active_tick: vec![0; max_batch],
             slot_activity_clock: 0,
@@ -4761,7 +4967,9 @@ impl Gb300ModelRunner {
         )?;
 
         on_phase("Allocating MLA KV caches & SM103 scratch buffers");
-        let mut scratch = ScratchBuffers::alloc(ds41::NUM_HIDDEN_LAYERS, max_batch, ds41::VOCAB_SIZE)?;
+        let kv_dtype = configured_kv_dtype();
+        let mut scratch =
+            ScratchBuffers::alloc(ds41::NUM_HIDDEN_LAYERS, max_batch, ds41::VOCAB_SIZE, kv_dtype)?;
         let mut init_pre = Vec::with_capacity(max_batch * ds41::HC_MULT);
         let mut win_idxs = Vec::with_capacity(max_batch * 8);
         for _ in 0..max_batch {
@@ -4774,24 +4982,34 @@ impl Gb300ModelRunner {
         scratch.d_win_idxs.copy_from_host(&win_idxs, &stream)?;
         scratch.window_kv.zero_async(&stream)?;
         scratch.sub_out_f32.zero_async(&stream)?;
-        on_phase("Placing hot KV pages in VRAM / binding >256k overflow to host RAM");
-        // Eagerly prefault the first 8,192 tokens/slot (~1.56 GiB at max_batch=64) so ~16.8 GiB
-        // GDDR7 stays free per GPU for demand-paged long-context KV (`compress_kv`/`index_k` =
-        // 3.2 KB/tok -> 4x256k or 8x128k takes only 3.28 GiB VRAM!). Only advise host RAM overflow
-        // past `kv_vram_max_toks` (default 262,144 tokens, override via `DS_KV_VRAM_MAX_TOKS`).
+        on_phase("Placing hot KV pages in VRAM / binding overflow tail to host RAM");
+        // Eagerly prefault the first 8,192 tokens/slot so GDDR7 stays free per GPU for demand-paged
+        // long-context KV (`compress_kv`/`index_k` = 890 B/tok in native FP4 -> 0.869 GiB/1M stream,
+        // or 3,200 B/tok in BF16 -> 3.125 GiB/1M stream). Only advise host RAM overflow past each
+        // slot's GDDR7 ceiling (`DS_KV_VRAM_MAX_TOKS` / `DS_KV_SLOT0_VRAM_MAX_TOKS`).
         let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
+        let (default_vram_max_toks, default_slot0_vram_max_toks) = match kv_dtype {
+            KvDtype::Bf16 => (
+                DEFAULT_KV_VRAM_MAX_TOKS_BF16,
+                DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_BF16,
+            ),
+            KvDtype::Fp4 => (
+                DEFAULT_KV_VRAM_MAX_TOKS_FP4,
+                DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_FP4,
+            ),
+        };
         let kv_vram_max_toks: usize = std::env::var("DS_KV_VRAM_MAX_TOKS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(262_144);
+            .unwrap_or(default_vram_max_toks);
         let kv_slot0_vram_max_toks: usize = std::env::var("DS_KV_SLOT0_VRAM_MAX_TOKS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_KV_SLOT0_VRAM_MAX_TOKS);
+            .unwrap_or(default_slot0_vram_max_toks);
         let slot_vram_max_toks: Vec<usize> = (0..max_batch)
             .map(|slot| {
                 if slot < active_slots {
-                    slot_kv_vram_max_toks(slot, kv_vram_max_toks, kv_slot0_vram_max_toks)
+                    slot_kv_vram_max_toks(slot, kv_vram_max_toks, kv_slot0_vram_max_toks, kv_dtype)
                 } else {
                     0
                 }
@@ -4801,40 +5019,80 @@ impl Gb300ModelRunner {
             let ratio = if src < 3 { 2 } else { 1 };
             let clen = scratch.compress_max_lens[src];
             let pf_comp = (gpu_prefault_toks / ratio).min(clen);
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_zero_u16_strided(
-                        scratch.compress_kv[src].as_mut_ptr(),
-                        clen * ds41::HEAD_DIM,
-                        pf_comp * ds41::HEAD_DIM,
-                        count_i32(active_slots),
-                        stream.raw(),
-                    )
-                },
-                "gpu_prefault_compress_kv",
-            )?;
-            check_cuda(
-                // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
-                unsafe {
-                    ffi::ds_zero_u16_strided(
-                        scratch.index_k[src].as_mut_ptr(),
-                        clen * ds41::INDEX_HEAD_DIM,
-                        pf_comp * ds41::INDEX_HEAD_DIM,
-                        count_i32(active_slots),
-                        stream.raw(),
-                    )
-                },
-                "gpu_prefault_index_k",
-            )?;
+            match kv_dtype {
+                KvDtype::Bf16 => {
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_zero_u16_strided(
+                                scratch.compress_kv[src].as_mut_ptr(),
+                                clen * ds41::HEAD_DIM,
+                                pf_comp * ds41::HEAD_DIM,
+                                count_i32(active_slots),
+                                stream.raw(),
+                            )
+                        },
+                        "gpu_prefault_compress_kv",
+                    )?;
+                    check_cuda(
+                        // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
+                        unsafe {
+                            ffi::ds_zero_u16_strided(
+                                scratch.index_k[src].as_mut_ptr(),
+                                clen * ds41::INDEX_HEAD_DIM,
+                                pf_comp * ds41::INDEX_HEAD_DIM,
+                                count_i32(active_slots),
+                                stream.raw(),
+                            )
+                        },
+                        "gpu_prefault_index_k",
+                    )?;
+                }
+                KvDtype::Fp4 => {
+                    let fp4_targets: [(*mut u8, usize, &str); 4] = [
+                        (
+                            scratch.compress_kv_fp4[src].as_mut_ptr(),
+                            COMP_KV_FP4_BYTES_PER_POS,
+                            "gpu_prefault_compress_kv_fp4",
+                        ),
+                        (
+                            scratch.compress_kv_sf[src].as_mut_ptr(),
+                            COMP_KV_SF_BYTES_PER_POS,
+                            "gpu_prefault_compress_kv_sf",
+                        ),
+                        (
+                            scratch.index_k_fp4[src].as_mut_ptr(),
+                            INDEX_K_FP4_BYTES_PER_POS,
+                            "gpu_prefault_index_k_fp4",
+                        ),
+                        (
+                            scratch.index_k_sf[src].as_mut_ptr(),
+                            INDEX_K_SF_BYTES_PER_POS,
+                            "gpu_prefault_index_k_sf",
+                        ),
+                    ];
+                    for (ptr, bpp, tag) in fp4_targets {
+                        check_cuda(
+                            // SAFETY: `ptr` points into a live `UvaAtsBuf<u8>` sized for
+                            // `max_batch * clen * bpp` bytes (`active_slots <= max_batch`,
+                            // `pf_comp <= clen`), queued on `stream`.
+                            unsafe {
+                                ffi::ds_zero_u8_strided(
+                                    ptr,
+                                    clen * bpp,
+                                    pf_comp * bpp,
+                                    count_i32(active_slots),
+                                    stream.raw(),
+                                )
+                            },
+                            tag,
+                        )?;
+                    }
+                }
+            }
         }
         // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every active slot to host RAM
-        // (and the entire range `[0 .. max_seq_len)` for unused verify-only slots `active_slots..max_batch`):
-        // - Slot 0       (hot C=1 512K/1M):       `kv_slot0_vram_max_toks.max(kv_vram_max_toks)` (default 524,288)
-        // - Slots 1..4   (hot C=2..4 + 256K):     full `kv_vram_max_toks` (default 262,144)
-        // - Slots 4..8   (hot C=5..8 + 128K):     capped at 131,072 in GDDR7
-        // - Slots 8..32  (warm C=9..32):          capped at 32,768 in GDDR7 (~5.47 GiB worst-case @ C=16)
-        // - Slots 32..   (overflow C=33..64):     capped at 16,384 in GDDR7
+        // (and the entire range `[0 .. max_seq_len)` for unused verify-only slots `active_slots..max_batch`).
         // Combined with LRU watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
         // hot long-context turns resident without UVM page re-faults while bounding GDDR7 pressure.
         let mut bound_overflow_bytes = 0usize;
@@ -4845,20 +5103,66 @@ impl Gb300ModelRunner {
                 let ov_comp = (slot_max / ratio).min(clen);
                 if ov_comp < clen {
                     let tail = clen - ov_comp;
-                    let comp_off = (slot * clen + ov_comp) * ds41::HEAD_DIM;
-                    let idx_off = (slot * clen + ov_comp) * ds41::INDEX_HEAD_DIM;
-                    match scratch.compress_kv[src].bind_range_node0(comp_off, tail * ds41::HEAD_DIM) {
-                        Ok(b) => bound_overflow_bytes += b,
-                        Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) compress_kv overflow failed"),
-                    }
-                    match scratch.index_k[src].bind_range_node0(idx_off, tail * ds41::INDEX_HEAD_DIM) {
-                        Ok(b) => bound_overflow_bytes += b,
-                        Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) index_k overflow failed"),
+                    let pos_base = slot * clen + ov_comp;
+                    match kv_dtype {
+                        KvDtype::Bf16 => {
+                            match scratch.compress_kv[src]
+                                .bind_range_node0(pos_base * ds41::HEAD_DIM, tail * ds41::HEAD_DIM)
+                            {
+                                Ok(b) => bound_overflow_bytes += b,
+                                Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) compress_kv overflow failed"),
+                            }
+                            match scratch.index_k[src].bind_range_node0(
+                                pos_base * ds41::INDEX_HEAD_DIM,
+                                tail * ds41::INDEX_HEAD_DIM,
+                            ) {
+                                Ok(b) => bound_overflow_bytes += b,
+                                Err(e) => tracing::warn!(src, slot, error = %e, "mbind(node0) index_k overflow failed"),
+                            }
+                        }
+                        KvDtype::Fp4 => {
+                            let fp4_bufs: [(&UvaAtsBuf<u8>, usize, &str); 4] = [
+                                (
+                                    &scratch.compress_kv_fp4[src],
+                                    COMP_KV_FP4_BYTES_PER_POS,
+                                    "compress_kv_fp4",
+                                ),
+                                (
+                                    &scratch.compress_kv_sf[src],
+                                    COMP_KV_SF_BYTES_PER_POS,
+                                    "compress_kv_sf",
+                                ),
+                                (
+                                    &scratch.index_k_fp4[src],
+                                    INDEX_K_FP4_BYTES_PER_POS,
+                                    "index_k_fp4",
+                                ),
+                                (
+                                    &scratch.index_k_sf[src],
+                                    INDEX_K_SF_BYTES_PER_POS,
+                                    "index_k_sf",
+                                ),
+                            ];
+                            for (buf, bpp, name) in fp4_bufs {
+                                match buf.bind_range_node0(pos_base * bpp, tail * bpp) {
+                                    Ok(b) => bound_overflow_bytes += b,
+                                    Err(e) => tracing::warn!(
+                                        src,
+                                        slot,
+                                        buf = name,
+                                        error = %e,
+                                        "mbind(node0) fp4 kv overflow failed"
+                                    ),
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
         info!(
+            kv_dtype = ?kv_dtype,
+            bytes_per_raw_tok = kv_dtype.bytes_per_raw_tok(),
             bound_overflow_gib = format_args!("{:.2}", size_f64(bound_overflow_bytes) / (1024.0 * 1024.0 * 1024.0)),
             gpu_prefault_toks,
             active_slots,
@@ -5044,9 +5348,9 @@ impl Gb300ModelRunner {
         };
         let engram_gpu_active = engram_gpu_shard.is_some();
 
-        // Compute physical GDDR7 KV pool capacity (3,200 B/tok/GPU for compress_kv + index_k)
+        // Compute physical GDDR7 KV pool capacity (890 B/tok in native FP4, 3,200 B/tok in BF16)
         // from post-load free GDDR7 + prefaulted KV pages, reserving 2 GiB for CUDA graphs/workspaces (M1).
-        let kv_bytes_per_tok: usize = 3_200;
+        let kv_bytes_per_tok: usize = kv_dtype.bytes_per_raw_tok();
         let prefaulted_kv_bytes = active_slots
             .saturating_mul(gpu_prefault_toks)
             .saturating_mul(kv_bytes_per_tok);
@@ -5387,7 +5691,7 @@ impl Gb300ModelRunner {
 
     /// Recompute physical GDDR7 KV pool capacity from current free VRAM + prefaulted KV pages.
     pub(super) fn recompute_kv_vram_capacity_blocks(&mut self) {
-        let kv_bytes_per_tok: usize = 3_200;
+        let kv_bytes_per_tok: usize = self.scratch.kv_dtype.bytes_per_raw_tok();
         let gpu_prefault_toks: usize = GPU_PREFAULT_TOKS;
         let prefaulted_kv_bytes = self
             .max_active_slots
@@ -5761,8 +6065,9 @@ impl Gb300ModelRunner {
             && end_pos > *hw
         {
             let vmax = self.slot_vram_max_toks.get(seq_slot).copied().unwrap_or(0);
-            let old_bytes = slot_gddr7_kv_bytes(*hw, vmax);
-            let new_bytes = slot_gddr7_kv_bytes(end_pos, vmax);
+            let kv_dtype = self.scratch.kv_dtype;
+            let old_bytes = slot_gddr7_kv_bytes(*hw, vmax, kv_dtype);
+            let new_bytes = slot_gddr7_kv_bytes(end_pos, vmax, kv_dtype);
             let newly_faulted = new_bytes.saturating_sub(old_bytes);
             self.pending_discarded_vram_bytes =
                 self.pending_discarded_vram_bytes.saturating_sub(newly_faulted);
@@ -5776,7 +6081,13 @@ impl Gb300ModelRunner {
         if slots.is_empty() || self.is_probe_mode {
             return Ok(());
         }
-        let mut spans: Vec<(*mut std::ffi::c_void, usize)> = Vec::with_capacity(slots.len() * 8);
+        let kv_dtype = self.scratch.kv_dtype;
+        let spans_per_slot = match kv_dtype {
+            KvDtype::Bf16 => 8,
+            KvDtype::Fp4 => 16,
+        };
+        let mut spans: Vec<(*mut std::ffi::c_void, usize)> =
+            Vec::with_capacity(slots.len() * spans_per_slot);
         for &(seq_slot, high_water) in slots {
             if seq_slot >= self.scratch.max_batch || high_water <= GPU_PREFAULT_TOKS {
                 continue;
@@ -5790,31 +6101,64 @@ impl Gb300ModelRunner {
                     continue;
                 }
                 let comp_count = end_comp - start_comp;
-                let slot_comp_base = seq_slot * clen * ds41::HEAD_DIM;
-                let slot_comp_end = (seq_slot + 1) * clen * ds41::HEAD_DIM;
-                if let Some(sp) = self.scratch.compress_kv[src].aligned_discard_span(
-                    slot_comp_base + start_comp * ds41::HEAD_DIM,
-                    comp_count * ds41::HEAD_DIM,
-                    slot_comp_end,
-                ) {
-                    spans.push(sp);
-                }
-                let slot_idx_base = seq_slot * clen * ds41::INDEX_HEAD_DIM;
-                let slot_idx_end = (seq_slot + 1) * clen * ds41::INDEX_HEAD_DIM;
-                if let Some(sp) = self.scratch.index_k[src].aligned_discard_span(
-                    slot_idx_base + start_comp * ds41::INDEX_HEAD_DIM,
-                    comp_count * ds41::INDEX_HEAD_DIM,
-                    slot_idx_end,
-                ) {
-                    spans.push(sp);
+                match kv_dtype {
+                    KvDtype::Bf16 => {
+                        let slot_comp_base = seq_slot * clen * ds41::HEAD_DIM;
+                        let slot_comp_end = (seq_slot + 1) * clen * ds41::HEAD_DIM;
+                        if let Some(sp) = self.scratch.compress_kv[src].aligned_discard_span(
+                            slot_comp_base + start_comp * ds41::HEAD_DIM,
+                            comp_count * ds41::HEAD_DIM,
+                            slot_comp_end,
+                        ) {
+                            spans.push(sp);
+                        }
+                        let slot_idx_base = seq_slot * clen * ds41::INDEX_HEAD_DIM;
+                        let slot_idx_end = (seq_slot + 1) * clen * ds41::INDEX_HEAD_DIM;
+                        if let Some(sp) = self.scratch.index_k[src].aligned_discard_span(
+                            slot_idx_base + start_comp * ds41::INDEX_HEAD_DIM,
+                            comp_count * ds41::INDEX_HEAD_DIM,
+                            slot_idx_end,
+                        ) {
+                            spans.push(sp);
+                        }
+                    }
+                    KvDtype::Fp4 => {
+                        let fp4_bufs: [(&UvaAtsBuf<u8>, usize); 4] = [
+                            (&self.scratch.compress_kv_fp4[src], COMP_KV_FP4_BYTES_PER_POS),
+                            (&self.scratch.compress_kv_sf[src], COMP_KV_SF_BYTES_PER_POS),
+                            (&self.scratch.index_k_fp4[src], INDEX_K_FP4_BYTES_PER_POS),
+                            (&self.scratch.index_k_sf[src], INDEX_K_SF_BYTES_PER_POS),
+                        ];
+                        for (buf, bpp) in fp4_bufs {
+                            let slot_base = seq_slot * clen * bpp;
+                            let slot_end = (seq_slot + 1) * clen * bpp;
+                            if let Some(sp) = buf.aligned_discard_span(
+                                slot_base + start_comp * bpp,
+                                comp_count * bpp,
+                                slot_end,
+                            ) {
+                                spans.push(sp);
+                            }
+                        }
+                    }
                 }
             }
         }
         if !spans.is_empty() {
-            // SAFETY: all `seq_slot`s are retired (in `free_slots`), `prefill_async_in_flight` is
-            // false on rank 0, and `self.stream` is the sole stream accessing `compress_kv` and
-            // `index_k`, so the discard executes strictly in stream order after prior accesses.
-            let _ = unsafe { UvaAtsBuf::<u16>::discard_batch_async(&spans, &self.stream) }?;
+            match kv_dtype {
+                KvDtype::Bf16 => {
+                    // SAFETY: all `seq_slot`s are retired (in `free_slots`), `prefill_async_in_flight` is
+                    // false on rank 0, and `self.stream` is the sole stream accessing `compress_kv` and
+                    // `index_k`, so the discard executes strictly in stream order after prior accesses.
+                    let _ = unsafe { UvaAtsBuf::<u16>::discard_batch_async(&spans, &self.stream) }?;
+                }
+                KvDtype::Fp4 => {
+                    // SAFETY: all `seq_slot`s are retired (in `free_slots`), `prefill_async_in_flight` is
+                    // false on rank 0, and `self.stream` is the sole stream accessing `compress_kv_{fp4,sf}`
+                    // and `index_k_{fp4,sf}`, so the discard executes strictly in stream order after prior accesses.
+                    let _ = unsafe { UvaAtsBuf::<u8>::discard_batch_async(&spans, &self.stream) }?;
+                }
+            }
         }
         Ok(())
     }
@@ -5845,11 +6189,12 @@ impl Gb300ModelRunner {
         let ok = match (follower_ok, local_res, wait_res) {
             (Ok(()), Ok(()), Ok(())) => {
                 if let Some(sampled_at) = credit_pending {
+                    let kv_dtype = self.scratch.kv_dtype;
                     let discarded_bytes: usize = kv_to_discard
                         .iter()
                         .map(|&(slot, hw)| {
                             let vmax = self.slot_vram_max_toks.get(slot).copied().unwrap_or(0);
-                            slot_gddr7_aligned_discard_bytes(hw, vmax)
+                            slot_gddr7_aligned_discard_bytes(hw, vmax, kv_dtype)
                         })
                         .sum();
                     if discarded_bytes > 0 {
@@ -5941,6 +6286,7 @@ impl Gb300ModelRunner {
                         UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES,
                         UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES,
                         UVM_KV_PENDING_DISCARD_TTL,
+                        self.scratch.kv_dtype,
                         &kv_to_discard,
                         &hot_kv_candidates,
                         &self.slot_vram_max_toks,
@@ -6122,10 +6468,13 @@ pub(crate) fn sample_batch_logits(
 #[cfg(test)]
 mod phase1_policy_tests {
     use super::{
-        DEFAULT_KV_SLOT0_VRAM_MAX_TOKS, GPU_PREFAULT_TOKS, Instant,
-        UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES, UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES,
-        UVM_KV_PENDING_DISCARD_TTL, reconcile_and_select_hot_kv_discards,
-        slot_gddr7_aligned_discard_bytes, slot_gddr7_kv_bytes, slot_kv_vram_max_toks,
+        COMP_KV_FP4_BYTES_PER_POS, COMP_KV_SF_BYTES_PER_POS,
+        DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_BF16, DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_FP4,
+        DEFAULT_KV_VRAM_MAX_TOKS_FP4, GPU_PREFAULT_TOKS, INDEX_K_FP4_BYTES_PER_POS,
+        INDEX_K_SF_BYTES_PER_POS, Instant, KvDtype, UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES,
+        UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES, UVM_KV_PENDING_DISCARD_TTL, parse_kv_dtype,
+        reconcile_and_select_hot_kv_discards, slot_gddr7_aligned_discard_bytes,
+        slot_gddr7_kv_bytes, slot_kv_vram_max_toks,
         thp_defrag_policy_allows_nonblocking_madvise,
     };
 
@@ -6187,7 +6536,14 @@ mod phase1_policy_tests {
         let ttl = UVM_KV_PENDING_DISCARD_TTL; // 5 s
         let t0 = Instant::now();
         let slot_vmax: Vec<usize> = (0..16)
-            .map(|s| slot_kv_vram_max_toks(s, 262_144, DEFAULT_KV_SLOT0_VRAM_MAX_TOKS))
+            .map(|s| {
+                slot_kv_vram_max_toks(
+                    s,
+                    262_144,
+                    DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_BF16,
+                    KvDtype::Bf16,
+                )
+            })
             .collect();
         // Slot 0 (MRU, tick=30, 512K), Slot 1 (LRU, tick=10, 256K), Slot 2 (mid, tick=20, 256K).
         let mut ticks = vec![0u64; 16];
@@ -6209,6 +6565,7 @@ mod phase1_policy_tests {
             watermark,
             emergency,
             ttl,
+            KvDtype::Bf16,
             &[],
             &hot_candidates,
             &slot_vmax,
@@ -6224,11 +6581,12 @@ mod phase1_policy_tests {
         );
 
         // Simulate successful cudaMemDiscardBatchAsync for Slot 1: credit aligned pending bytes.
-        let slot1_bytes = slot_gddr7_aligned_discard_bytes(262_144, slot_vmax[1]);
+        let slot1_bytes = slot_gddr7_aligned_discard_bytes(262_144, slot_vmax[1], KvDtype::Bf16);
         pending = pending.saturating_add(slot1_bytes);
         pending_at = Some(t0);
         assert!(
-            slot1_bytes > gib / 2 && slot1_bytes <= slot_gddr7_kv_bytes(262_144, slot_vmax[1]),
+            slot1_bytes > gib / 2
+                && slot1_bytes <= slot_gddr7_kv_bytes(262_144, slot_vmax[1], KvDtype::Bf16),
             "aligned discard bytes must be conservative yet exceed 0.5 GiB"
         );
 
@@ -6242,6 +6600,7 @@ mod phase1_policy_tests {
             watermark,
             emergency,
             ttl,
+            KvDtype::Bf16,
             &[],
             &remaining_hot,
             &slot_vmax,
@@ -6263,6 +6622,7 @@ mod phase1_policy_tests {
             watermark,
             emergency,
             ttl,
+            KvDtype::Bf16,
             &[],
             &remaining_hot,
             &slot_vmax,
@@ -6290,6 +6650,7 @@ mod phase1_policy_tests {
             watermark,
             emergency,
             ttl,
+            KvDtype::Bf16,
             &[],
             &remaining_hot,
             &slot_vmax,
@@ -6315,6 +6676,7 @@ mod phase1_policy_tests {
             watermark,
             emergency,
             ttl,
+            KvDtype::Bf16,
             &[],
             &remaining_hot,
             &slot_vmax,
@@ -6334,13 +6696,14 @@ mod phase1_policy_tests {
 
         // Verify burst slot discard bytes are credited before touching any hot slot.
         let burst = vec![(12, 32_768)]; // 24K * 3200 = ~78.6 MiB
-        let burst_bytes = slot_gddr7_aligned_discard_bytes(32_768, slot_vmax[12]);
+        let burst_bytes = slot_gddr7_aligned_discard_bytes(32_768, slot_vmax[12], KvDtype::Bf16);
         let chosen_with_burst = reconcile_and_select_hot_kv_discards(
             t_expired + std::time::Duration::from_millis(300),
             watermark - burst_bytes / 2,
             watermark,
             emergency,
             ttl,
+            KvDtype::Bf16,
             &burst,
             &remaining_hot,
             &slot_vmax,
@@ -6356,14 +6719,172 @@ mod phase1_policy_tests {
 
         // Verify Slot-0 512K GDDR7 ceiling + high-water debit below prefault window.
         assert_eq!(
-            slot_gddr7_kv_bytes(GPU_PREFAULT_TOKS, slot_vmax[0]),
+            slot_gddr7_kv_bytes(GPU_PREFAULT_TOKS, slot_vmax[0], KvDtype::Bf16),
             0,
             "prefaulted window must count as 0 discardable tail bytes"
         );
         assert_eq!(
-            slot_gddr7_kv_bytes(1_048_576, slot_vmax[0]),
+            slot_gddr7_kv_bytes(1_048_576, slot_vmax[0], KvDtype::Bf16),
             (524_288 - GPU_PREFAULT_TOKS) * 3_200,
             "overflow tokens above Slot-0 512K ceiling live in host RAM, not GDDR7"
+        );
+    }
+
+    #[test]
+    fn test_phase2_fp4_kv_dtype_and_tiers() {
+        // 1. DS_KV_DTYPE parser contract: default Fp4, explicit fp4/nvfp4/bf16, safe fallback.
+        assert_eq!(parse_kv_dtype(None), KvDtype::Fp4, "unset DS_KV_DTYPE must default to Fp4");
+        assert_eq!(parse_kv_dtype(Some("")), KvDtype::Fp4, "empty DS_KV_DTYPE must default to Fp4");
+        assert_eq!(parse_kv_dtype(Some("fp4")), KvDtype::Fp4, "fp4 must parse to Fp4");
+        assert_eq!(
+            parse_kv_dtype(Some("NVFP4")),
+            KvDtype::Fp4,
+            "nvfp4 must parse case-insensitively to Fp4"
+        );
+        assert_eq!(parse_kv_dtype(Some(" bf16 ")), KvDtype::Bf16, "bf16 must parse to Bf16");
+        assert_eq!(
+            parse_kv_dtype(Some("BF16")),
+            KvDtype::Bf16,
+            "BF16 must parse case-insensitively to Bf16"
+        );
+        assert_eq!(
+            parse_kv_dtype(Some("unknown_dtype")),
+            KvDtype::Fp4,
+            "unrecognized DS_KV_DTYPE must fall back to Fp4"
+        );
+
+        // 2. Exact per-position SoA byte sizes and per-raw-token footprint (890 B vs 3,200 B).
+        assert_eq!(
+            COMP_KV_FP4_BYTES_PER_POS, 256,
+            "NVFP4 compress_kv payload must be 256 B/comp_pos"
+        );
+        assert_eq!(
+            COMP_KV_SF_BYTES_PER_POS, 32,
+            "NVFP4 compress_kv E4M3 scales must be 32 B/comp_pos"
+        );
+        assert_eq!(
+            INDEX_K_FP4_BYTES_PER_POS, 64,
+            "MXFP4 index_k payload must be 64 B/comp_pos"
+        );
+        assert_eq!(
+            INDEX_K_SF_BYTES_PER_POS, 4,
+            "MXFP4 index_k UE8M0 scales must be 4 B/comp_pos"
+        );
+        assert_eq!(
+            KvDtype::Fp4.bytes_per_raw_tok(),
+            890,
+            "FP4 KV footprint must be 890 B/raw_tok (0.869 GiB @ 1M)"
+        );
+        assert_eq!(
+            KvDtype::Bf16.bytes_per_raw_tok(),
+            3_200,
+            "BF16 KV footprint must be 3,200 B/raw_tok (3.125 GiB @ 1M)"
+        );
+        assert_eq!(
+            1_048_576 * KvDtype::Fp4.bytes_per_raw_tok(),
+            933_232_640,
+            "1M FP4 stream must be exactly 933,232,640 bytes (0.869 GiB)"
+        );
+
+        // 3. FP4 GDDR7 per-slot ceiling tiers.
+        let base_1m = DEFAULT_KV_VRAM_MAX_TOKS_FP4;
+        let slot0_1m = DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_FP4;
+        assert_eq!(base_1m, 1_048_576, "FP4 default base ceiling must be full 1M");
+        assert_eq!(slot0_1m, 1_048_576, "FP4 default Slot-0 ceiling must be full 1M");
+        for s in 0..4 {
+            assert_eq!(
+                slot_kv_vram_max_toks(s, base_1m, slot0_1m, KvDtype::Fp4),
+                1_048_576,
+                "FP4 slots 0..4 must get full 1M GDDR7 ceiling"
+            );
+        }
+        assert_eq!(
+            slot_kv_vram_max_toks(0, 262_144, slot0_1m, KvDtype::Fp4),
+            1_048_576,
+            "FP4 Slot 0 must still default to 1M even when legacy base=262K"
+        );
+        assert_eq!(
+            slot_kv_vram_max_toks(1, 262_144, slot0_1m, KvDtype::Fp4),
+            262_144,
+            "FP4 slots 1..4 must respect explicit DS_KV_VRAM_MAX_TOKS"
+        );
+        for s in 4..8 {
+            assert_eq!(
+                slot_kv_vram_max_toks(s, base_1m, slot0_1m, KvDtype::Fp4),
+                524_288,
+                "FP4 slots 4..8 must cap at 512K"
+            );
+        }
+        for s in 8..32 {
+            assert_eq!(
+                slot_kv_vram_max_toks(s, base_1m, slot0_1m, KvDtype::Fp4),
+                131_072,
+                "FP4 slots 8..32 must cap at 128K"
+            );
+        }
+        assert_eq!(
+            slot_kv_vram_max_toks(32, base_1m, slot0_1m, KvDtype::Fp4),
+            65_536,
+            "FP4 slots 32.. must cap at 64K"
+        );
+    }
+
+    #[test]
+    fn test_phase2_fp4_kv_uvm_discard_accounting() {
+        let base_1m = DEFAULT_KV_VRAM_MAX_TOKS_FP4;
+        let slot0_1m = DEFAULT_KV_SLOT0_VRAM_MAX_TOKS_FP4;
+
+        // 1. FP4 aligned discard bytes <= exact kv bytes and ~3.6x smaller than BF16.
+        assert_eq!(
+            slot_gddr7_aligned_discard_bytes(GPU_PREFAULT_TOKS, slot0_1m, KvDtype::Fp4),
+            0,
+            "prefault window must report 0 aligned discard bytes in FP4"
+        );
+        let fp4_kv_1m = slot_gddr7_kv_bytes(1_048_576, slot0_1m, KvDtype::Fp4);
+        let fp4_aligned_1m = slot_gddr7_aligned_discard_bytes(1_048_576, slot0_1m, KvDtype::Fp4);
+        let bf16_aligned_1m = slot_gddr7_aligned_discard_bytes(1_048_576, 1_048_576, KvDtype::Bf16);
+        assert!(
+            fp4_aligned_1m > 0 && fp4_aligned_1m <= fp4_kv_1m,
+            "FP4 aligned discard bytes ({fp4_aligned_1m}) must be positive and <= exact tail ({fp4_kv_1m})"
+        );
+        // Exact BF16/FP4 ratio is 3200/890 = 3.5955x; aligned ratio at 1M stays in [3.55x, 3.65x].
+        let ratio_x100 = (bf16_aligned_1m * 100) / fp4_aligned_1m;
+        assert!(
+            (355..=365).contains(&ratio_x100),
+            "BF16/FP4 aligned discard ratio at 1M must be ~3.60x (got {ratio_x100}/100)"
+        );
+
+        // 2. Watermark LRU reconciliation in FP4 mode picks minimum oldest 1M slots (~0.86 GiB each).
+        let gib = 1024 * 1024 * 1024;
+        let slot_vmax: Vec<usize> = (0..16)
+            .map(|s| slot_kv_vram_max_toks(s, base_1m, slot0_1m, KvDtype::Fp4))
+            .collect();
+        let mut ticks = vec![0u64; 16];
+        ticks[0] = 30;
+        ticks[1] = 10;
+        ticks[2] = 20;
+        let mut pending = 0usize;
+        let mut pending_at: Option<Instant> = None;
+        let mut last_free: Option<usize> = None;
+        let chosen = reconcile_and_select_hot_kv_discards(
+            Instant::now(),
+            2 * gib + gib / 2, // 0.5 GiB below 3.0 GiB watermark -> 1 FP4 1M slot (~0.86 GiB) suffices
+            UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES,
+            UVM_KV_EMERGENCY_VRAM_FLOOR_BYTES,
+            UVM_KV_PENDING_DISCARD_TTL,
+            KvDtype::Fp4,
+            &[],
+            &[(0, 1_048_576), (1, 1_048_576), (2, 1_048_576)],
+            &slot_vmax,
+            &ticks,
+            &mut pending,
+            &mut pending_at,
+            &mut last_free,
+        );
+        assert_eq!(
+            chosen,
+            vec![(1, 1_048_576)],
+            "a single 1M FP4 LRU slot (~0.86 GiB) must cover a 0.5 GiB watermark deficit without touching MRU slots"
         );
     }
 }

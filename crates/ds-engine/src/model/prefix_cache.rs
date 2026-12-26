@@ -4,7 +4,16 @@ use crate::alined::{alined_slice, alined_slice_mut};
 use crate::nums::count_i32;
 use crate::vision::{ImageSpanKey, clamp_outside_image_spans, multimodal_common_prefix_len};
 
-use super::{Gb300ModelRunner, Result, PREFIX_WIN_BLOCK, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, WINDOW_RING_CAP, ds41, check_cuda, ffi, PendingWinBlock, FlightGuard, FlightPhase, COMP_STATE_RING, alloc_u16_uninit_cap_thp, u16_copy_alloc_thp, Context, Arc, WindowBlock, MAX_PREFIX_SNAPSHOTS, prefix_cache_max_bytes, trim_glibc_heap, PrefixSnapshot, par_copy_u16, IdleWarmupTask, Instant, size_f64, size_f32, tp4, ptr_usize, should_capture_win_block};
+use super::{
+    Arc, COMP_KV_FP4_BYTES_PER_POS, COMP_KV_SF_BYTES_PER_POS, COMP_STATE_RING, CompressedKvSnap,
+    Context, FlightGuard, FlightPhase, GPU_PREFAULT_TOKS, Gb300ModelRunner,
+    INDEX_K_FP4_BYTES_PER_POS, INDEX_K_SF_BYTES_PER_POS, IdleWarmupTask, Instant, KvDtype,
+    MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PendingWinBlock,
+    PrefixSnapshot, Result, WINDOW_RING_CAP, WindowBlock, alloc_u8_uninit_cap_thp,
+    alloc_u16_uninit_cap_thp, bail, check_cuda, ds41, ffi, par_copy_u16, prefix_cache_max_bytes,
+    ptr_usize, should_capture_win_block, size_f32, size_f64, tp4, trim_glibc_heap,
+    u16_copy_alloc_thp,
+};
 
 /// Exact resident host RAM bytes of `cache` plus a candidate snapshot, deduplicating shared
 /// `Arc<WindowBlock>` allocations so multi-turn conversations aren't evicted prematurely.
@@ -592,11 +601,9 @@ impl Gb300ModelRunner {
             comp_sc_state.push(scs);
         }
 
-        // Pinned-bounce GPU DMA D2H of compress_kv & index_k into host Vec<u16> so UVM KV pages
-        // stay 100% resident in 1.8 TB/s GDDR7 AND PCIe Gen5 DMA runs at full pinned speed
-        // (zero GPU->CPU UVM migration faults AND zero slow pageable-from-managed driver staging!).
-        let mut compress_kv = Vec::with_capacity(4);
-        let mut index_k = Vec::with_capacity(4);
+        // Pinned-bounce GPU DMA D2H of compress_kv & index_k (BF16 or native NVFP4/MXFP4) into
+        // host buffers so UVM KV pages stay 100% resident in 1.8 TB/s GDDR7 AND PCIe Gen5 DMA runs
+        // at full pinned speed (zero GPU->CPU UVM migration faults AND zero slow pageable staging!).
         let mut approx_bytes = win_total * 2 + 6 * st_elems * 4;
         if mtp_window_kv.is_some() {
             approx_bytes += mtp_total * 2;
@@ -611,73 +618,197 @@ impl Gb300ModelRunner {
             .as_mut()
             .expect("prefix_bounce_u16 allocated for full runner")
             .as_mut_ptr();
-        for src in 0..4 {
-            let ratio = if src < 3 { 2 } else { 1 };
-            let comp_len = (len / ratio).min(self.scratch.compress_max_lens[src]);
-            let c_elems = comp_len * ds41::HEAD_DIM;
-            let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
-            approx_bytes += (c_elems + i_elems) * 2;
-            let mut c_buf = alloc_u16_uninit_cap_thp(c_elems);
-            let mut i_buf = alloc_u16_uninit_cap_thp(i_elems);
-            if comp_len > 0 {
-                let c_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-                let i_src_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                let c_dev_base = self.scratch.compress_kv[src].as_ptr();
-                let mut done = 0usize;
-                while done < c_elems {
-                    let n = (c_elems - done).min(bounce_cap);
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "pointer offset and pinned D2H DMA are one stream operation"
-                        )]
-                        // SAFETY: `bounce_mut_ptr` has capacity `bounce_cap >= n` and is synced before read.
-                        unsafe {
-                            ffi::ds_cuda_memcpy_d2h(
-                                bounce_mut_ptr.cast(),
-                                c_dev_base.add(c_src_off + done).cast(),
-                                n * 2,
-                                s,
-                            )
-                        },
-                        "prefix_save_compress_kv_d2h",
-                    )?;
-                    self.stream.sync()?;
-                    // SAFETY: `self.stream.sync()` completed the D2H into `bounce_mut_ptr[..n]`.
-                    let sl = unsafe { std::slice::from_raw_parts(bounce_mut_ptr, n) };
-                    c_buf.extend_from_slice(sl);
-                    done += n;
+        let compressed_kv = match self.scratch.kv_dtype {
+            KvDtype::Bf16 => {
+                let mut compress_kv = Vec::with_capacity(4);
+                let mut index_k = Vec::with_capacity(4);
+                for src in 0..4 {
+                    let ratio = if src < 3 { 2 } else { 1 };
+                    let comp_len = (len / ratio).min(self.scratch.compress_max_lens[src]);
+                    let c_elems = comp_len * ds41::HEAD_DIM;
+                    let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+                    approx_bytes += (c_elems + i_elems) * 2;
+                    let mut c_buf = alloc_u16_uninit_cap_thp(c_elems);
+                    let mut i_buf = alloc_u16_uninit_cap_thp(i_elems);
+                    if comp_len > 0 {
+                        let c_src_off =
+                            seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
+                        let i_src_off =
+                            seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
+                        let c_dev_base = self.scratch.compress_kv[src].as_ptr();
+                        let mut done = 0usize;
+                        while done < c_elems {
+                            let n = (c_elems - done).min(bounce_cap);
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "pointer offset and pinned D2H DMA are one stream operation"
+                                )]
+                                // SAFETY: `bounce_mut_ptr` has capacity `bounce_cap >= n` and is synced before read.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_d2h(
+                                        bounce_mut_ptr.cast(),
+                                        c_dev_base.add(c_src_off + done).cast(),
+                                        n * 2,
+                                        s,
+                                    )
+                                },
+                                "prefix_save_compress_kv_d2h",
+                            )?;
+                            self.stream.sync()?;
+                            // SAFETY: `self.stream.sync()` completed the D2H into `bounce_mut_ptr[..n]`.
+                            let sl = unsafe { std::slice::from_raw_parts(bounce_mut_ptr, n) };
+                            c_buf.extend_from_slice(sl);
+                            done += n;
+                        }
+                        let i_dev_base = self.scratch.index_k[src].as_ptr();
+                        let mut done = 0usize;
+                        while done < i_elems {
+                            let n = (i_elems - done).min(bounce_cap);
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "pointer offset and pinned D2H DMA are one stream operation"
+                                )]
+                                // SAFETY: `bounce_mut_ptr` has capacity `bounce_cap >= n` and is synced before read.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_d2h(
+                                        bounce_mut_ptr.cast(),
+                                        i_dev_base.add(i_src_off + done).cast(),
+                                        n * 2,
+                                        s,
+                                    )
+                                },
+                                "prefix_save_index_k_d2h",
+                            )?;
+                            self.stream.sync()?;
+                            // SAFETY: `self.stream.sync()` completed the D2H into `bounce_mut_ptr[..n]`.
+                            let sl = unsafe { std::slice::from_raw_parts(bounce_mut_ptr, n) };
+                            i_buf.extend_from_slice(sl);
+                            done += n;
+                        }
+                    }
+                    compress_kv.push(c_buf);
+                    index_k.push(i_buf);
                 }
-                let i_dev_base = self.scratch.index_k[src].as_ptr();
-                let mut done = 0usize;
-                while done < i_elems {
-                    let n = (i_elems - done).min(bounce_cap);
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "pointer offset and pinned D2H DMA are one stream operation"
-                        )]
-                        // SAFETY: `bounce_mut_ptr` has capacity `bounce_cap >= n` and is synced before read.
-                        unsafe {
-                            ffi::ds_cuda_memcpy_d2h(
-                                bounce_mut_ptr.cast(),
-                                i_dev_base.add(i_src_off + done).cast(),
-                                n * 2,
-                                s,
-                            )
-                        },
-                        "prefix_save_index_k_d2h",
-                    )?;
-                    self.stream.sync()?;
-                    // SAFETY: `self.stream.sync()` completed the D2H into `bounce_mut_ptr[..n]`.
-                    let sl = unsafe { std::slice::from_raw_parts(bounce_mut_ptr, n) };
-                    i_buf.extend_from_slice(sl);
-                    done += n;
+                CompressedKvSnap::Bf16 {
+                    compress_kv,
+                    index_k,
                 }
             }
-            compress_kv.push(c_buf);
-            index_k.push(i_buf);
-        }
+            KvDtype::Fp4 => {
+                let bounce_cap_bytes = bounce_cap * 2;
+                let bounce_u8_ptr = bounce_mut_ptr.cast::<u8>();
+                let mut compress_kv_fp4 = Vec::with_capacity(4);
+                let mut compress_kv_sf = Vec::with_capacity(4);
+                let mut index_k_fp4 = Vec::with_capacity(4);
+                let mut index_k_sf = Vec::with_capacity(4);
+                for src in 0..4 {
+                    let ratio = if src < 3 { 2 } else { 1 };
+                    let clen = self.scratch.compress_max_lens[src];
+                    let comp_len = (len / ratio).min(clen);
+                    let comp_fp4_bytes = comp_len * COMP_KV_FP4_BYTES_PER_POS;
+                    let comp_sf_bytes = comp_len * COMP_KV_SF_BYTES_PER_POS;
+                    let idx_fp4_bytes = comp_len * INDEX_K_FP4_BYTES_PER_POS;
+                    let idx_sf_bytes = comp_len * INDEX_K_SF_BYTES_PER_POS;
+                    approx_bytes += comp_fp4_bytes + comp_sf_bytes + idx_fp4_bytes + idx_sf_bytes;
+                    let mut comp_fp4_buf = alloc_u8_uninit_cap_thp(comp_fp4_bytes);
+                    let mut comp_sf_buf = alloc_u8_uninit_cap_thp(comp_sf_bytes);
+                    let mut idx_fp4_buf = alloc_u8_uninit_cap_thp(idx_fp4_bytes);
+                    let mut idx_sf_buf = alloc_u8_uninit_cap_thp(idx_sf_bytes);
+                    if comp_len > 0 {
+                        let slot_pos = seq_slot * clen;
+                        // SAFETY: `slot_pos * 256 + comp_fp4_bytes` lies inside `compress_kv_fp4[src]`.
+                        let comp_fp4_dev = unsafe {
+                            self.scratch.compress_kv_fp4[src]
+                                .as_ptr()
+                                .add(slot_pos * COMP_KV_FP4_BYTES_PER_POS)
+                        };
+                        // SAFETY: `slot_pos * 32 + comp_sf_bytes` lies inside `compress_kv_sf[src]`.
+                        let comp_sf_dev = unsafe {
+                            self.scratch.compress_kv_sf[src]
+                                .as_ptr()
+                                .add(slot_pos * COMP_KV_SF_BYTES_PER_POS)
+                        };
+                        // SAFETY: `slot_pos * 64 + idx_fp4_bytes` lies inside `index_k_fp4[src]`.
+                        let idx_fp4_dev = unsafe {
+                            self.scratch.index_k_fp4[src]
+                                .as_ptr()
+                                .add(slot_pos * INDEX_K_FP4_BYTES_PER_POS)
+                        };
+                        // SAFETY: `slot_pos * 4 + idx_sf_bytes` lies inside `index_k_sf[src]`.
+                        let idx_sf_dev = unsafe {
+                            self.scratch.index_k_sf[src]
+                                .as_ptr()
+                                .add(slot_pos * INDEX_K_SF_BYTES_PER_POS)
+                        };
+                        let targets: [(*const u8, usize, &mut Vec<u8>, &str); 4] = [
+                            (
+                                comp_fp4_dev,
+                                comp_fp4_bytes,
+                                &mut comp_fp4_buf,
+                                "prefix_save_compress_kv_fp4_d2h",
+                            ),
+                            (
+                                comp_sf_dev,
+                                comp_sf_bytes,
+                                &mut comp_sf_buf,
+                                "prefix_save_compress_kv_sf_d2h",
+                            ),
+                            (
+                                idx_fp4_dev,
+                                idx_fp4_bytes,
+                                &mut idx_fp4_buf,
+                                "prefix_save_index_k_fp4_d2h",
+                            ),
+                            (
+                                idx_sf_dev,
+                                idx_sf_bytes,
+                                &mut idx_sf_buf,
+                                "prefix_save_index_k_sf_d2h",
+                            ),
+                        ];
+                        for (dev_src, total_bytes, host_dst, tag) in targets {
+                            let mut done = 0usize;
+                            while done < total_bytes {
+                                let n = (total_bytes - done).min(bounce_cap_bytes);
+                                check_cuda(
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "pointer offset and pinned D2H DMA are one stream operation"
+                                    )]
+                                    // SAFETY: `bounce_u8_ptr` has capacity `bounce_cap_bytes >= n` and is synced before read.
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_d2h(
+                                            bounce_u8_ptr.cast(),
+                                            dev_src.add(done).cast(),
+                                            n,
+                                            s,
+                                        )
+                                    },
+                                    tag,
+                                )?;
+                                self.stream.sync()?;
+                                // SAFETY: `self.stream.sync()` completed the D2H into `bounce_u8_ptr[..n]`.
+                                let sl = unsafe { std::slice::from_raw_parts(bounce_u8_ptr, n) };
+                                host_dst.extend_from_slice(sl);
+                                done += n;
+                            }
+                        }
+                    }
+                    compress_kv_fp4.push(comp_fp4_buf);
+                    compress_kv_sf.push(comp_sf_buf);
+                    index_k_fp4.push(idx_fp4_buf);
+                    index_k_sf.push(idx_sf_buf);
+                }
+                CompressedKvSnap::Fp4 {
+                    compress_kv_fp4,
+                    compress_kv_sf,
+                    index_k_fp4,
+                    index_k_sf,
+                }
+            }
+        };
 
         let want_blocks = len / PREFIX_WIN_BLOCK;
         let mut window_blocks: Vec<(usize, Arc<WindowBlock>)> = self
@@ -773,8 +904,7 @@ impl Gb300ModelRunner {
                     window_blocks,
                     tail_valid_from,
                     mtp_tail_valid_from,
-                    compress_kv,
-                    index_k,
+                    compressed_kv,
                     comp_kv_state,
                     comp_sc_state,
                     non_block_bytes,
@@ -1269,117 +1399,294 @@ impl Gb300ModelRunner {
         } else if let Some(donor) = donor_comp_slot {
             for src in 0..4 {
                 let ratio = if src < 3 { 2 } else { 1 };
-                let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
+                let clen = self.scratch.compress_max_lens[src];
+                let comp_len = (best_len / ratio).min(clen);
                 if comp_len == 0 {
                     continue;
                 }
-                let c_elems = comp_len * ds41::HEAD_DIM;
-                let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
-                let c_src_off = donor * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-                let c_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-                let i_src_off = donor * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                let i_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                check_cuda(
-                    // SAFETY: disjoint per-slot ranges within UVM `compress_kv[src]`, bounded by `compress_max_lens[src]`.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_default(
-                            self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off).cast(),
-                            self.scratch.compress_kv[src].as_ptr().add(c_src_off).cast(),
-                            c_elems * 2,
-                            s,
-                        )
-                    },
-                    "prefix_restore_donor_compress_kv_d2d",
-                )?;
-                check_cuda(
-                    // SAFETY: disjoint per-slot ranges within UVM `index_k[src]`, bounded by `compress_max_lens[src]`.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_default(
-                            self.scratch.index_k[src].as_mut_ptr().add(i_dst_off).cast(),
-                            self.scratch.index_k[src].as_ptr().add(i_src_off).cast(),
-                            i_elems * 2,
-                            s,
-                        )
-                    },
-                    "prefix_restore_donor_index_k_d2d",
-                )?;
-            }
-        } else {
-        // Pinned-bounce GPU DMA H2D of compress_kv & index_k straight into GDDR7-resident UVM pages!
-        // Wait for preceding window_kv / comp_state H2D from `prefix_bounce_u16` before reusing it.
-        self.stream.sync()?;
-        let bounce_cap = self
-            .prefix_bounce_u16
-            .as_ref()
-            .expect("prefix_bounce_u16 allocated for full runner")
-            .len();
-        let bounce_mut_ptr = self
-            .prefix_bounce_u16
-            .as_mut()
-            .expect("prefix_bounce_u16 allocated for full runner")
-            .as_mut_ptr();
-        // Pack multiple small slices (e.g. all 6K compress_kv/index_k) into `prefix_bounce_u16`
-        // before syncing so 6K restore runs in 1-2 pinned PCIe Gen5 DMA bursts (~1 ms total!).
-        let mut bounce_used = 0usize;
-        for src in 0..4 {
-            let ratio = if src < 3 { 2 } else { 1 };
-            let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
-            if comp_len == 0 {
-                continue;
-            }
-            let c_elems = comp_len * ds41::HEAD_DIM;
-            let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
-            let c_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-            let i_dst_off = seq_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-
-            let pairs: [(*mut u16, &[u16], &str); 2] = [
-                (
-                    // SAFETY: `c_dst_off + c_elems` is bounded by `compress_max_lens[src]`.
-                    unsafe { self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off) },
-                    &snap.compress_kv[src][..c_elems],
-                    "prefix_restore_compress_kv_h2d",
-                ),
-                (
-                    // SAFETY: `i_dst_off + i_elems` is bounded by `compress_max_lens[src]`.
-                    unsafe { self.scratch.index_k[src].as_mut_ptr().add(i_dst_off) },
-                    &snap.index_k[src][..i_elems],
-                    "prefix_restore_index_k_h2d",
-                ),
-            ];
-            for (dev_dst, host_src, tag) in pairs {
-                let mut done = 0usize;
-                while done < host_src.len() {
-                    if bounce_used == bounce_cap {
-                        self.stream.sync()?;
-                        bounce_used = 0;
+                match self.scratch.kv_dtype {
+                    KvDtype::Bf16 => {
+                        let c_elems = comp_len * ds41::HEAD_DIM;
+                        let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+                        let c_src_off = donor * clen * ds41::HEAD_DIM;
+                        let c_dst_off = seq_slot * clen * ds41::HEAD_DIM;
+                        let i_src_off = donor * clen * ds41::INDEX_HEAD_DIM;
+                        let i_dst_off = seq_slot * clen * ds41::INDEX_HEAD_DIM;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "pointer offsets and D2D copy are one stream operation"
+                            )]
+                            // SAFETY: disjoint per-slot ranges within UVM `compress_kv[src]`, bounded by `compress_max_lens[src]`.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_default(
+                                    self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off).cast(),
+                                    self.scratch.compress_kv[src].as_ptr().add(c_src_off).cast(),
+                                    c_elems * 2,
+                                    s,
+                                )
+                            },
+                            "prefix_restore_donor_compress_kv_d2d",
+                        )?;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "pointer offsets and D2D copy are one stream operation"
+                            )]
+                            // SAFETY: disjoint per-slot ranges within UVM `index_k[src]`, bounded by `compress_max_lens[src]`.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_default(
+                                    self.scratch.index_k[src].as_mut_ptr().add(i_dst_off).cast(),
+                                    self.scratch.index_k[src].as_ptr().add(i_src_off).cast(),
+                                    i_elems * 2,
+                                    s,
+                                )
+                            },
+                            "prefix_restore_donor_index_k_d2d",
+                        )?;
                     }
-                    let n = (host_src.len() - done).min(bounce_cap - bounce_used);
-                    // SAFETY: `[bounce_used..bounce_used+n]` is unused by any in-flight H2D on `s`.
-                    let dst_sl = unsafe {
-                        std::slice::from_raw_parts_mut(bounce_mut_ptr.add(bounce_used), n)
-                    };
-                    dst_sl.copy_from_slice(&host_src[done..done + n]);
-                    check_cuda(
-                        #[expect(
-                            clippy::multiple_unsafe_ops_per_block,
-                            reason = "pointer offsets and pinned H2D DMA are one stream operation"
-                        )]
-                        // SAFETY: pinned bounce slice stays untouched until `self.stream.sync()`.
-                        unsafe {
-                            ffi::ds_cuda_memcpy_h2d(
-                                dev_dst.add(done).cast(),
-                                bounce_mut_ptr.add(bounce_used).cast(),
-                                n * 2,
-                                s,
-                            )
-                        },
-                        tag,
-                    )?;
-                    bounce_used += n;
-                    done += n;
+                    KvDtype::Fp4 => {
+                        let fp4_copies: [(*mut u8, *const u8, usize, &str); 4] = [
+                            (
+                                self.scratch.compress_kv_fp4[src].as_mut_ptr(),
+                                self.scratch.compress_kv_fp4[src].as_ptr(),
+                                COMP_KV_FP4_BYTES_PER_POS,
+                                "prefix_restore_donor_compress_kv_fp4_d2d",
+                            ),
+                            (
+                                self.scratch.compress_kv_sf[src].as_mut_ptr(),
+                                self.scratch.compress_kv_sf[src].as_ptr(),
+                                COMP_KV_SF_BYTES_PER_POS,
+                                "prefix_restore_donor_compress_kv_sf_d2d",
+                            ),
+                            (
+                                self.scratch.index_k_fp4[src].as_mut_ptr(),
+                                self.scratch.index_k_fp4[src].as_ptr(),
+                                INDEX_K_FP4_BYTES_PER_POS,
+                                "prefix_restore_donor_index_k_fp4_d2d",
+                            ),
+                            (
+                                self.scratch.index_k_sf[src].as_mut_ptr(),
+                                self.scratch.index_k_sf[src].as_ptr(),
+                                INDEX_K_SF_BYTES_PER_POS,
+                                "prefix_restore_donor_index_k_sf_d2d",
+                            ),
+                        ];
+                        for (dst_base, src_base, bpp, tag) in fp4_copies {
+                            let dst_off = seq_slot * clen * bpp;
+                            let src_off = donor * clen * bpp;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "disjoint per-slot pointer offsets and D2D copy are one stream operation"
+                                )]
+                                // SAFETY: disjoint per-slot ranges within UVM FP4/SF buffers, bounded by `compress_max_lens[src]`.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_default(
+                                        dst_base.add(dst_off).cast(),
+                                        src_base.add(src_off).cast(),
+                                        comp_len * bpp,
+                                        s,
+                                    )
+                                },
+                                tag,
+                            )?;
+                        }
+                    }
                 }
             }
-        }
+        } else {
+            // Pinned-bounce GPU DMA H2D of compress_kv & index_k straight into GDDR7-resident UVM pages!
+            // Wait for preceding window_kv / comp_state H2D from `prefix_bounce_u16` before reusing it.
+            self.stream.sync()?;
+            let bounce_cap = self
+                .prefix_bounce_u16
+                .as_ref()
+                .expect("prefix_bounce_u16 allocated for full runner")
+                .len();
+            let bounce_mut_ptr = self
+                .prefix_bounce_u16
+                .as_mut()
+                .expect("prefix_bounce_u16 allocated for full runner")
+                .as_mut_ptr();
+            // Pack multiple small slices (e.g. all 6K compress_kv/index_k) into `prefix_bounce_u16`
+            // before syncing so 6K restore runs in 1-2 pinned PCIe Gen5 DMA bursts (~1 ms total!).
+            match (self.scratch.kv_dtype, &snap.compressed_kv) {
+                (
+                    KvDtype::Bf16,
+                    CompressedKvSnap::Bf16 {
+                        compress_kv,
+                        index_k,
+                    },
+                ) => {
+                    let mut bounce_used = 0usize;
+                    for src in 0..4 {
+                        let ratio = if src < 3 { 2 } else { 1 };
+                        let clen = self.scratch.compress_max_lens[src];
+                        let comp_len = (best_len / ratio).min(clen);
+                        if comp_len == 0 {
+                            continue;
+                        }
+                        let c_elems = comp_len * ds41::HEAD_DIM;
+                        let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+                        let c_dst_off = seq_slot * clen * ds41::HEAD_DIM;
+                        let i_dst_off = seq_slot * clen * ds41::INDEX_HEAD_DIM;
+
+                        let pairs: [(*mut u16, &[u16], &str); 2] = [
+                            (
+                                // SAFETY: `c_dst_off + c_elems` is bounded by `compress_max_lens[src]`.
+                                unsafe { self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off) },
+                                &compress_kv[src][..c_elems],
+                                "prefix_restore_compress_kv_h2d",
+                            ),
+                            (
+                                // SAFETY: `i_dst_off + i_elems` is bounded by `compress_max_lens[src]`.
+                                unsafe { self.scratch.index_k[src].as_mut_ptr().add(i_dst_off) },
+                                &index_k[src][..i_elems],
+                                "prefix_restore_index_k_h2d",
+                            ),
+                        ];
+                        for (dev_dst, host_src, tag) in pairs {
+                            let mut done = 0usize;
+                            while done < host_src.len() {
+                                if bounce_used == bounce_cap {
+                                    self.stream.sync()?;
+                                    bounce_used = 0;
+                                }
+                                let n = (host_src.len() - done).min(bounce_cap - bounce_used);
+                                // SAFETY: `bounce_used <= bounce_cap`, so `bounce_mut_ptr.add(bounce_used)` stays in bounds.
+                                let bounce_slot = unsafe { bounce_mut_ptr.add(bounce_used) };
+                                // SAFETY: `[bounce_used..bounce_used+n]` is unused by any in-flight H2D on `s`.
+                                let dst_sl = unsafe { std::slice::from_raw_parts_mut(bounce_slot, n) };
+                                dst_sl.copy_from_slice(&host_src[done..done + n]);
+                                check_cuda(
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "pointer offsets and pinned H2D DMA are one stream operation"
+                                    )]
+                                    // SAFETY: pinned bounce slice stays untouched until `self.stream.sync()`.
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_h2d(
+                                            dev_dst.add(done).cast(),
+                                            bounce_slot.cast(),
+                                            n * 2,
+                                            s,
+                                        )
+                                    },
+                                    tag,
+                                )?;
+                                bounce_used += n;
+                                done += n;
+                            }
+                        }
+                    }
+                }
+                (
+                    KvDtype::Fp4,
+                    CompressedKvSnap::Fp4 {
+                        compress_kv_fp4,
+                        compress_kv_sf,
+                        index_k_fp4,
+                        index_k_sf,
+                    },
+                ) => {
+                    let bounce_cap_bytes = bounce_cap * 2;
+                    let bounce_u8_ptr = bounce_mut_ptr.cast::<u8>();
+                    let mut bounce_used = 0usize;
+                    for src in 0..4 {
+                        let ratio = if src < 3 { 2 } else { 1 };
+                        let clen = self.scratch.compress_max_lens[src];
+                        let comp_len = (best_len / ratio).min(clen);
+                        if comp_len == 0 {
+                            continue;
+                        }
+                        let slot_pos = seq_slot * clen;
+                        let quads: [(*mut u8, &[u8], &str); 4] = [
+                            (
+                                // SAFETY: `slot_pos * 256 + comp_len * 256` is bounded by `compress_max_lens[src]`.
+                                unsafe {
+                                    self.scratch.compress_kv_fp4[src]
+                                        .as_mut_ptr()
+                                        .add(slot_pos * COMP_KV_FP4_BYTES_PER_POS)
+                                },
+                                &compress_kv_fp4[src][..comp_len * COMP_KV_FP4_BYTES_PER_POS],
+                                "prefix_restore_compress_kv_fp4_h2d",
+                            ),
+                            (
+                                // SAFETY: `slot_pos * 32 + comp_len * 32` is bounded by `compress_max_lens[src]`.
+                                unsafe {
+                                    self.scratch.compress_kv_sf[src]
+                                        .as_mut_ptr()
+                                        .add(slot_pos * COMP_KV_SF_BYTES_PER_POS)
+                                },
+                                &compress_kv_sf[src][..comp_len * COMP_KV_SF_BYTES_PER_POS],
+                                "prefix_restore_compress_kv_sf_h2d",
+                            ),
+                            (
+                                // SAFETY: `slot_pos * 64 + comp_len * 64` is bounded by `compress_max_lens[src]`.
+                                unsafe {
+                                    self.scratch.index_k_fp4[src]
+                                        .as_mut_ptr()
+                                        .add(slot_pos * INDEX_K_FP4_BYTES_PER_POS)
+                                },
+                                &index_k_fp4[src][..comp_len * INDEX_K_FP4_BYTES_PER_POS],
+                                "prefix_restore_index_k_fp4_h2d",
+                            ),
+                            (
+                                // SAFETY: `slot_pos * 4 + comp_len * 4` is bounded by `compress_max_lens[src]`.
+                                unsafe {
+                                    self.scratch.index_k_sf[src]
+                                        .as_mut_ptr()
+                                        .add(slot_pos * INDEX_K_SF_BYTES_PER_POS)
+                                },
+                                &index_k_sf[src][..comp_len * INDEX_K_SF_BYTES_PER_POS],
+                                "prefix_restore_index_k_sf_h2d",
+                            ),
+                        ];
+                        for (dev_dst, host_src, tag) in quads {
+                            let mut done = 0usize;
+                            while done < host_src.len() {
+                                // Align each bounce slice to 16 bytes for optimal PCIe Gen5 DMA alignment.
+                                bounce_used = bounce_used.next_multiple_of(16);
+                                if bounce_used >= bounce_cap_bytes {
+                                    self.stream.sync()?;
+                                    bounce_used = 0;
+                                }
+                                let n = (host_src.len() - done).min(bounce_cap_bytes - bounce_used);
+                                // SAFETY: `bounce_used < bounce_cap_bytes`, so `bounce_u8_ptr.add(bounce_used)` stays in bounds.
+                                let bounce_slot = unsafe { bounce_u8_ptr.add(bounce_used) };
+                                // SAFETY: `[bounce_used..bounce_used+n]` is unused by any in-flight H2D on `s`.
+                                let dst_sl = unsafe { std::slice::from_raw_parts_mut(bounce_slot, n) };
+                                dst_sl.copy_from_slice(&host_src[done..done + n]);
+                                check_cuda(
+                                    #[expect(
+                                        clippy::multiple_unsafe_ops_per_block,
+                                        reason = "pointer offset and pinned H2D DMA are one stream operation"
+                                    )]
+                                    // SAFETY: pinned bounce slice stays untouched until `self.stream.sync()`.
+                                    unsafe {
+                                        ffi::ds_cuda_memcpy_h2d(
+                                            dev_dst.add(done).cast(),
+                                            bounce_slot.cast(),
+                                            n,
+                                            s,
+                                        )
+                                    },
+                                    tag,
+                                )?;
+                                bounce_used += n;
+                                done += n;
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    bail!(
+                        "PrefixSnapshot compressed_kv dtype mismatch with runner kv_dtype ({:?})",
+                        self.scratch.kv_dtype
+                    );
+                }
+            }
         }
 
         // Inherit the restored snapshot's `Arc<WindowBlock>` prefix (zero copy!) and valid tail
@@ -1544,40 +1851,101 @@ impl Gb300ModelRunner {
             }
             for src in 0..4 {
                 let ratio = if src < 3 { 2 } else { 1 };
-                let comp_len = (best_len / ratio).min(self.scratch.compress_max_lens[src]);
+                let clen = self.scratch.compress_max_lens[src];
+                let comp_len = (best_len / ratio).min(clen);
                 if comp_len == 0 {
                     continue;
                 }
-                let c_elems = comp_len * ds41::HEAD_DIM;
-                let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
-                let c_src_off = src_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-                let c_dst_off = dst_slot * self.scratch.compress_max_lens[src] * ds41::HEAD_DIM;
-                let i_src_off = src_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                let i_dst_off = dst_slot * self.scratch.compress_max_lens[src] * ds41::INDEX_HEAD_DIM;
-                check_cuda(
-                    // SAFETY: disjoint per-slot ranges within UVM `compress_kv[src]`, bounded by `compress_max_lens[src]`.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_default(
-                            self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off).cast(),
-                            self.scratch.compress_kv[src].as_ptr().add(c_src_off).cast(),
-                            c_elems * 2,
-                            s,
-                        )
-                    },
-                    "prefix_clone_compress_kv_d2d",
-                )?;
-                check_cuda(
-                    // SAFETY: disjoint per-slot ranges within UVM `index_k[src]`, bounded by `compress_max_lens[src]`.
-                    unsafe {
-                        ffi::ds_cuda_memcpy_default(
-                            self.scratch.index_k[src].as_mut_ptr().add(i_dst_off).cast(),
-                            self.scratch.index_k[src].as_ptr().add(i_src_off).cast(),
-                            i_elems * 2,
-                            s,
-                        )
-                    },
-                    "prefix_clone_index_k_d2d",
-                )?;
+                match self.scratch.kv_dtype {
+                    KvDtype::Bf16 => {
+                        let c_elems = comp_len * ds41::HEAD_DIM;
+                        let i_elems = comp_len * ds41::INDEX_HEAD_DIM;
+                        let c_src_off = src_slot * clen * ds41::HEAD_DIM;
+                        let c_dst_off = dst_slot * clen * ds41::HEAD_DIM;
+                        let i_src_off = src_slot * clen * ds41::INDEX_HEAD_DIM;
+                        let i_dst_off = dst_slot * clen * ds41::INDEX_HEAD_DIM;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "disjoint per-slot pointer offsets and D2D copy are one stream operation"
+                            )]
+                            // SAFETY: disjoint per-slot ranges within UVM `compress_kv[src]`, bounded by `compress_max_lens[src]`.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_default(
+                                    self.scratch.compress_kv[src].as_mut_ptr().add(c_dst_off).cast(),
+                                    self.scratch.compress_kv[src].as_ptr().add(c_src_off).cast(),
+                                    c_elems * 2,
+                                    s,
+                                )
+                            },
+                            "prefix_clone_compress_kv_d2d",
+                        )?;
+                        check_cuda(
+                            #[expect(
+                                clippy::multiple_unsafe_ops_per_block,
+                                reason = "disjoint per-slot pointer offsets and D2D copy are one stream operation"
+                            )]
+                            // SAFETY: disjoint per-slot ranges within UVM `index_k[src]`, bounded by `compress_max_lens[src]`.
+                            unsafe {
+                                ffi::ds_cuda_memcpy_default(
+                                    self.scratch.index_k[src].as_mut_ptr().add(i_dst_off).cast(),
+                                    self.scratch.index_k[src].as_ptr().add(i_src_off).cast(),
+                                    i_elems * 2,
+                                    s,
+                                )
+                            },
+                            "prefix_clone_index_k_d2d",
+                        )?;
+                    }
+                    KvDtype::Fp4 => {
+                        let fp4_copies: [(*mut u8, *const u8, usize, &str); 4] = [
+                            (
+                                self.scratch.compress_kv_fp4[src].as_mut_ptr(),
+                                self.scratch.compress_kv_fp4[src].as_ptr(),
+                                COMP_KV_FP4_BYTES_PER_POS,
+                                "prefix_clone_compress_kv_fp4_d2d",
+                            ),
+                            (
+                                self.scratch.compress_kv_sf[src].as_mut_ptr(),
+                                self.scratch.compress_kv_sf[src].as_ptr(),
+                                COMP_KV_SF_BYTES_PER_POS,
+                                "prefix_clone_compress_kv_sf_d2d",
+                            ),
+                            (
+                                self.scratch.index_k_fp4[src].as_mut_ptr(),
+                                self.scratch.index_k_fp4[src].as_ptr(),
+                                INDEX_K_FP4_BYTES_PER_POS,
+                                "prefix_clone_index_k_fp4_d2d",
+                            ),
+                            (
+                                self.scratch.index_k_sf[src].as_mut_ptr(),
+                                self.scratch.index_k_sf[src].as_ptr(),
+                                INDEX_K_SF_BYTES_PER_POS,
+                                "prefix_clone_index_k_sf_d2d",
+                            ),
+                        ];
+                        for (dst_base, src_base, bpp, tag) in fp4_copies {
+                            let dst_off = dst_slot * clen * bpp;
+                            let src_off = src_slot * clen * bpp;
+                            check_cuda(
+                                #[expect(
+                                    clippy::multiple_unsafe_ops_per_block,
+                                    reason = "disjoint per-slot pointer offsets and D2D copy are one stream operation"
+                                )]
+                                // SAFETY: disjoint per-slot ranges within UVM FP4/SF buffers, bounded by `compress_max_lens[src]`.
+                                unsafe {
+                                    ffi::ds_cuda_memcpy_default(
+                                        dst_base.add(dst_off).cast(),
+                                        src_base.add(src_off).cast(),
+                                        comp_len * bpp,
+                                        s,
+                                    )
+                                },
+                                tag,
+                            )?;
+                        }
+                    }
+                }
             }
         }
         if did_copy {
@@ -2156,7 +2524,58 @@ impl Gb300ModelRunner {
             dsp.window_kv.zero_async(&self.stream)?;
         }
         self.scratch.window_kv.zero_async(&self.stream)?;
-        // Demand-paged ATS compress_kv / index_k are strictly write-before-read from pos=0.
+        // Demand-paged ATS BF16 compress_kv / index_k are strictly write-before-read from pos=0.
+        // In native FP4 mode, zero the 8K prefault window of all 4 FP4/SF buffers across active
+        // slots so stale quantized payloads/scales never linger across clean resets.
+        if !self.is_probe_mode && self.scratch.kv_dtype == KvDtype::Fp4 {
+            let n_slots = count_i32(self.max_active_slots.min(self.scratch.max_batch));
+            if n_slots > 0 {
+                for src in 0..4 {
+                    let ratio = if src < 3 { 2 } else { 1 };
+                    let clen = self.scratch.compress_max_lens[src];
+                    let pf_comp = (GPU_PREFAULT_TOKS / ratio).min(clen);
+                    let fp4_targets: [(*mut u8, usize, &str); 4] = [
+                        (
+                            self.scratch.compress_kv_fp4[src].as_mut_ptr(),
+                            COMP_KV_FP4_BYTES_PER_POS,
+                            "zero_kv_compress_kv_fp4",
+                        ),
+                        (
+                            self.scratch.compress_kv_sf[src].as_mut_ptr(),
+                            COMP_KV_SF_BYTES_PER_POS,
+                            "zero_kv_compress_kv_sf",
+                        ),
+                        (
+                            self.scratch.index_k_fp4[src].as_mut_ptr(),
+                            INDEX_K_FP4_BYTES_PER_POS,
+                            "zero_kv_index_k_fp4",
+                        ),
+                        (
+                            self.scratch.index_k_sf[src].as_mut_ptr(),
+                            INDEX_K_SF_BYTES_PER_POS,
+                            "zero_kv_index_k_sf",
+                        ),
+                    ];
+                    for (ptr, bpp, tag) in fp4_targets {
+                        check_cuda(
+                            // SAFETY: `ptr` points into a live `UvaAtsBuf<u8>` sized for
+                            // `max_batch * clen * bpp` bytes (`n_slots <= max_batch`,
+                            // `pf_comp <= clen`), queued in stream order on `self.stream`.
+                            unsafe {
+                                ffi::ds_zero_u8_strided(
+                                    ptr,
+                                    clen * bpp,
+                                    pf_comp * bpp,
+                                    n_slots,
+                                    self.stream.raw(),
+                                )
+                            },
+                            tag,
+                        )?;
+                    }
+                }
+            }
+        }
         for buf in &mut self.scratch.comp_kv_state { buf.zero_async(&self.stream)?; }
         for buf in &mut self.scratch.comp_sc_state { buf.zero_async(&self.stream)?; }
         self.stream.sync()?;

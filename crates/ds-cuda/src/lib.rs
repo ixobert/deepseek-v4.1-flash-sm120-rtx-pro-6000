@@ -283,6 +283,14 @@ pub mod ffi {
             n_slots: i32,
             stream: DsStream,
         ) -> i32;
+        /// Zeroes `fill_elems` bytes at the start of each of `n_rows` rows spaced `stride_elems` bytes apart.
+        pub fn ds_zero_u8_strided(
+            ptr: *mut u8,
+            stride_elems: usize,
+            fill_elems: usize,
+            n_rows: i32,
+            stream: DsStream,
+        ) -> i32;
         /// Creates a non-blocking stream whose launches do not implicitly serialize with the legacy default stream.
         pub fn ds_cuda_stream_create(out_stream: *mut DsStream) -> i32;
         /// Creates a stream with an explicit scheduling priority (higher `high_priority` wins HBM bandwidth contention).
@@ -599,6 +607,28 @@ pub mod ffi {
             eps: f32,
             stream: DsStream,
         ) -> i32;
+        /// Official native FP4 KV writer: norms + `RoPE`s `index_k` to `MXFP4` (`E2M1` + block-32 `UE8M0`)
+        /// and `RoPE`s `comp_latent` to `NVFP4` (`E2M1` + block-16 `E4M3FN`).
+        pub fn ds_indexer_append_k_and_rope_latent_fp4(
+            idx_k_raw_f32: *const f32,
+            idx_k_norm_w: *const u16,
+            comp_latent: *const u16,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            index_k_fp4: *mut u8,
+            index_k_sf: *mut u8,
+            compress_kv_fp4: *mut u8,
+            compress_kv_sf: *mut u8,
+            n_tokens: i32,
+            max_comp_len: i32,
+            compress_ratio: i32,
+            head_dim: i32,
+            index_head_dim: i32,
+            rope_dim: i32,
+            eps: f32,
+            stream: DsStream,
+        ) -> i32;
         /// Fills the per-token top-k index list with the sliding-window positions only.
         pub fn ds_build_window_topk_idxs(
             pos_ids: *const i32,
@@ -668,6 +698,60 @@ pub mod ffi {
             q_idx_bf16: *const u16,
             w_idx_f32: *const f32,
             index_k_cache: *const u16,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            max_cand_blocks: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Native `SM120` `mxf4` Tensor Core two-level indexer with explicit strides (`index_k` in `MXFP4` + on-the-fly `MXFP4` query quant).
+        pub fn ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_fp4: *const u8,
+            index_k_sf: *const u8,
+            pos_ids: *const i32,
+            seq_slots: *const i32,
+            score_scratch: *mut f32,
+            cand_block_scores: *mut f32,
+            cand_blocks: *mut i32,
+            topk_idxs: *mut i32,
+            n_tokens: i32,
+            window_size: i32,
+            ring_cap: i32,
+            index_topk: i32,
+            compress_ratio: i32,
+            max_comp_len: i32,
+            score_stride: i32,
+            max_cand_blocks: i32,
+            cand_block_stride: i32,
+            cand_topk_blocks: i32,
+            cand_block_size: i32,
+            cand_mode: i32,
+            index_n_heads: i32,
+            index_head_dim: i32,
+            stream: DsStream,
+        ) -> i32;
+        /// Native `SM120` `mxf4` Tensor Core two-level indexer for contiguous (unstrided) scratch.
+        pub fn ds_indexer_score_topk_candidates_ring_mxfp4(
+            q_idx_bf16: *const u16,
+            w_idx_f32: *const f32,
+            index_k_fp4: *const u8,
+            index_k_sf: *const u8,
             pos_ids: *const i32,
             seq_slots: *const i32,
             score_scratch: *mut f32,
@@ -872,6 +956,50 @@ pub mod ffi {
             q_bf16: *const u16,
             win_kv_base: *const u16,
             comp_kv_base: *const u16,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            o_groups: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Dual-source MLA attention with `BF16` window KV + `NVFP4` (`E2M1` + block-16 `E4M3FN`) compressed KV and `BF16` output.
+        pub fn ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
+            q_bf16: *const u16,
+            win_kv_base: *const u16,
+            comp_kv_fp4_base: *const u8,
+            comp_kv_sf_base: *const u8,
+            seq_slots: *const i32,
+            attn_sink: *const f32,
+            topk_idxs: *const i32,
+            cos_sin: *const f32,
+            pos_ids: *const i32,
+            o_bf16: *mut u16,
+            m: i32,
+            n_heads: i32,
+            head_dim: i32,
+            rope_dim: i32,
+            window_size: i32,
+            max_comp_len: i32,
+            topk: i32,
+            softmax_scale: f32,
+            stream: DsStream,
+        ) -> i32;
+        /// Dual-source MLA attention with `BF16` window KV + `NVFP4` (`E2M1` + block-16 `E4M3FN`) compressed KV and grouped `MXFP8` output.
+        pub fn ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
+            q_bf16: *const u16,
+            win_kv_base: *const u16,
+            comp_kv_fp4_base: *const u8,
+            comp_kv_sf_base: *const u8,
             seq_slots: *const i32,
             attn_sink: *const f32,
             topk_idxs: *const i32,
@@ -11345,5 +11473,1856 @@ mod tests {
             &spot_rows,
             92_162,
         );
+    }
+
+    // =========================================================================
+    // Phase 2: Official Native FP4 KV Cache (NVFP4 compress_kv + MXFP4 index_k/q)
+    // =========================================================================
+
+    const REF_FP4_E2M1_LUT: [f32; 16] = [
+        0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+    ];
+
+    fn ref_fp4_e2m1_nibble(val: f32) -> u8 {
+        let neg = val.is_sign_negative();
+        let mag = val.abs().min(6.0);
+        let code: u8 = if mag <= 0.25 {
+            0
+        } else if mag < 0.75 {
+            1
+        } else if mag <= 1.25 {
+            2
+        } else if mag < 1.75 {
+            3
+        } else if mag <= 2.5 {
+            4
+        } else if mag < 3.5 {
+            5
+        } else if mag <= 5.0 {
+            6
+        } else {
+            7
+        };
+        if neg { code | 8 } else { code }
+    }
+
+    fn ref_fp4_pack_pair(even_v: f32, odd_v: f32) -> u8 {
+        let lo = ref_fp4_e2m1_nibble(even_v);
+        let hi = ref_fp4_e2m1_nibble(odd_v);
+        lo | (hi << 4)
+    }
+
+    fn ref_fp4_unpack_pair(byte: u8) -> (f32, f32) {
+        (
+            REF_FP4_E2M1_LUT[usize::from(byte & 0x0F)],
+            REF_FP4_E2M1_LUT[usize::from((byte >> 4) & 0x0F)],
+        )
+    }
+
+    fn ref_fp8_e4m3fn_decode(byte: u8) -> f32 {
+        let sign = if (byte & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+        let exp = (byte >> 3) & 0x0F;
+        let mant = byte & 0x07;
+        if exp == 15 && mant == 7 {
+            return f32::NAN;
+        }
+        let mag = if exp == 0 {
+            f32::from(mant) * (1.0f32 / 512.0f32)
+        } else {
+            (1.0f32 + f32::from(mant) * 0.125f32) * 2.0f32.powi(i32::from(exp) - 7)
+        };
+        sign * mag
+    }
+
+    fn ref_f32_to_fp8_e4m3fn_pos(raw: f32) -> (u8, f32) {
+        let clamped = raw.clamp(0.0, 448.0);
+        let mut best_code = 0u8;
+        let mut best_val = 0.0f32;
+        let mut best_err = f32::INFINITY;
+        for code in 0u8..=0x7Eu8 {
+            let cand = ref_fp8_e4m3fn_decode(code);
+            let err = (clamped - cand).abs();
+            let ord = err.total_cmp(&best_err);
+            if ord.is_lt() || (ord.is_eq() && (code & 1) == 0) {
+                best_err = err;
+                best_code = code;
+                best_val = cand;
+            }
+        }
+        (best_code, best_val)
+    }
+
+    fn ref_ue8m0_to_f32(byte: u8) -> f32 {
+        if byte == 0xFF {
+            0.0
+        } else if byte == 0 {
+            f32::from_bits(1u32 << 23) * 0.5
+        } else {
+            f32::from_bits(u32::from(byte) << 23)
+        }
+    }
+
+    fn ref_fast_round_scale_ue8m0(amax: f32) -> (u8, f32) {
+        let floor_val = 6.0f64 * 2.0f64.powi(-126);
+        let clamped = f64::from(amax).max(floor_val);
+        let exp_u = (clamped / 6.0f64).log2().ceil();
+        let ue8m0_i = if exp_u.is_finite() {
+            let target = (exp_u + 127.0f64).clamp(1.0f64, 253.0f64);
+            (1u8..=253u8).find(|&b| f64::from(b) >= target).unwrap_or(253u8)
+        } else {
+            253u8
+        };
+        let inv_s = f32::from_bits((254u32 - u32::from(ue8m0_i)) << 23);
+        (ue8m0_i, inv_s)
+    }
+
+    /// Official `kernel.py:165-166` block-32 MXFP4 (`E2M1` + `UE8M0`) quantizer over BF16 row.
+    fn ref_quant_mxfp4_bf16_row(row_bf16: &[u16]) -> (Vec<u8>, Vec<u8>) {
+        let (blocks, rem) = row_bf16.as_chunks::<32>();
+        assert!(rem.is_empty(), "MXFP4 row length must be a multiple of 32");
+        let mut fp4 = Vec::with_capacity(row_bf16.len() / 2);
+        let mut scales = Vec::with_capacity(blocks.len());
+        for blk in blocks {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for (dst, &bits) in vals.iter_mut().zip(blk) {
+                let v = bf16::from_bits(bits).to_f32();
+                *dst = v;
+                amax = amax.max(v.abs());
+            }
+            let (ue8m0, inv_s) = ref_fast_round_scale_ue8m0(amax);
+            scales.push(ue8m0);
+            for &[x0, x1] in vals.as_chunks::<2>().0 {
+                fp4.push(ref_fp4_pack_pair(
+                    (x0 * inv_s).clamp(-6.0, 6.0),
+                    (x1 * inv_s).clamp(-6.0, 6.0),
+                ));
+            }
+        }
+        (fp4, scales)
+    }
+
+    /// Official `kernel.py:162-163` block-16 NVFP4 (`E2M1` + `E4M3FN`) quantizer over BF16 row.
+    fn ref_quant_nvfp4_bf16_row(row_bf16: &[u16]) -> (Vec<u8>, Vec<u8>) {
+        let (blocks, rem) = row_bf16.as_chunks::<16>();
+        assert!(rem.is_empty(), "NVFP4 row length must be a multiple of 16");
+        let mut fp4 = Vec::with_capacity(row_bf16.len() / 2);
+        let mut scales = Vec::with_capacity(blocks.len());
+        let floor_val = 6.0f32 * (1.0f32 / 512.0f32);
+        for blk in blocks {
+            let mut vals = [0.0f32; 16];
+            let mut amax = 0.0f32;
+            for (dst, &bits) in vals.iter_mut().zip(blk) {
+                let v = bf16::from_bits(bits).to_f32();
+                *dst = v;
+                amax = amax.max(v.abs());
+            }
+            let raw_s = (amax.max(floor_val) / 6.0f32).min(448.0f32);
+            let (sf_bits, s_actual) = ref_f32_to_fp8_e4m3fn_pos(raw_s);
+            scales.push(sf_bits);
+            for &[x0, x1] in vals.as_chunks::<2>().0 {
+                fp4.push(ref_fp4_pack_pair(
+                    (x0 / s_actual).clamp(-6.0, 6.0),
+                    (x1 / s_actual).clamp(-6.0, 6.0),
+                ));
+            }
+        }
+        (fp4, scales)
+    }
+
+    fn ref_dequant_mxfp4_row(fp4: &[u8], scales: &[u8]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(fp4.len() * 2);
+        for (blk_bytes, &sf_b) in fp4.as_chunks::<16>().0.iter().zip(scales) {
+            let s = ref_ue8m0_to_f32(sf_b);
+            for &packed in blk_bytes {
+                let (v0, v1) = ref_fp4_unpack_pair(packed);
+                out.push(v0 * s);
+                out.push(v1 * s);
+            }
+        }
+        out
+    }
+
+    fn ref_dequant_nvfp4_row_bf16(fp4: &[u8], scales: &[u8]) -> Vec<f32> {
+        let mut out = Vec::with_capacity(fp4.len() * 2);
+        for (blk_bytes, &sf_b) in fp4.as_chunks::<8>().0.iter().zip(scales) {
+            let s = ref_fp8_e4m3fn_decode(sf_b);
+            for &packed in blk_bytes {
+                let (v0, v1) = ref_fp4_unpack_pair(packed);
+                out.push(bf16::from_f32(v0 * s).to_f32());
+                out.push(bf16::from_f32(v1 * s).to_f32());
+            }
+        }
+        out
+    }
+
+    fn ref_mla_swizzle_sf_idx(row: usize, col_blk: usize, padded_cols: usize) -> usize {
+        let rb = row >> 7;
+        let r_in = row & 127;
+        let cb = col_blk >> 2;
+        let c_in = col_blk & 3;
+        let r32 = r_in & 31;
+        let r4 = r_in >> 5;
+        let tile_idx = rb * (padded_cols >> 2) + cb;
+        tile_idx * 512 + r32 * 16 + r4 * 4 + c_in
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "tests ds_zero_u8_strided and bit-exact official kernel.py parity for MXFP4 index_k and NVFP4 compress_kv across all edge regimes"
+    )]
+    fn test_kv_fp4_quant_matches_official_kernel_py() {
+        const HEAD_DIM: usize = 512;
+        const IDX_DIM: usize = 128;
+        const ROPE_DIM: usize = 64;
+        const MAX_BATCH: usize = 3;
+        const MAX_COMP_LEN: usize = 8;
+        const MAX_POS: usize = 64;
+        const EPS: f32 = 1e-6;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // 1. Verify `ds_zero_u8_strided` on both aligned and unaligned/odd strides & fill lengths.
+        for &(n_rows, stride, fill, offset) in &[
+            (4usize, 256usize, 128usize, 0usize),
+            (5usize, 37usize, 29usize, 3usize),
+            (3usize, 19usize, 7usize, 1usize),
+            (2usize, 8192usize, 5003usize, 5usize),
+        ] {
+            let total = offset + n_rows * stride + 16;
+            let host_init = vec![0xA5u8; total];
+            let mut dev_buf = DeviceBuf::from_slice(&host_init, &stream).expect("upload zero_u8");
+            // SAFETY: `offset <= total` stays inside the live allocation of `dev_buf`.
+            let row_base_ptr = unsafe { dev_buf.as_mut_ptr().add(offset) };
+            check_cuda(
+                // SAFETY: `offset + n_rows * stride <= total` so every written byte stays inside `dev_buf`.
+                unsafe {
+                    ffi::ds_zero_u8_strided(
+                        row_base_ptr,
+                        stride,
+                        fill,
+                        d32(n_rows),
+                        stream.raw(),
+                    )
+                },
+                "ds_zero_u8_strided",
+            )
+            .expect("launch ds_zero_u8_strided");
+            let mut got = vec![0u8; total];
+            dev_buf.copy_to_host(&mut got, &stream).expect("d2h zero_u8");
+            for (idx, &val) in got.iter().enumerate() {
+                let expected = if idx >= offset && idx < offset + n_rows * stride {
+                    let in_row = (idx - offset) % stride;
+                    if in_row < fill { 0u8 } else { 0xA5u8 }
+                } else {
+                    0xA5u8
+                };
+                assert_eq!(
+                    val, expected,
+                    "ds_zero_u8_strided mismatch at idx={idx} (n_rows={n_rows}, stride={stride}, fill={fill}, off={offset})"
+                );
+            }
+        }
+
+        // 2. Verify `ds_indexer_append_k_and_rope_latent_fp4` bit-exact against official `kernel.py`
+        //    for both `compress_ratio == 1` and `compress_ratio == 2`, across normal Gaussian,
+        //    outliers (>100), all-zero blocks, subnormal (<2^-9) blocks, negatives, skipped odd/even
+        //    positions, and out-of-bounds `comp_slot >= max_comp_len`.
+
+        let cos_sin = precompute_yarn_cos_sin(ROPE_DIM, MAX_POS, 0, 10_000.0, 1.0, 32.0, 1.0);
+        let dev_cos_sin = DeviceBuf::from_slice(&cos_sin, &stream).expect("upload cos_sin");
+
+        let mut rng = 0x517C_C1B7_2722_0A95u64;
+        let idx_norm_w: Vec<u16> = (0..IDX_DIM)
+            .map(|i| bf16::from_f32(0.75 + 0.5 * sh(i % 7) / 6.0).to_bits())
+            .collect();
+        let dev_norm_w = DeviceBuf::from_slice(&idx_norm_w, &stream).expect("upload idx_norm_w");
+
+        for &compress_ratio in &[1usize, 2usize] {
+            // 7 diverse tokens covering every regime + skipped + OOB
+            let pos_ids: Vec<i32> = if compress_ratio == 2 {
+                vec![1, 3, 5, 7, 9, 4, 17] // tok 5 (pos=4) skipped; tok 6 (comp_slot=8>=8) OOB
+            } else {
+                vec![0, 1, 2, 3, 4, 5, 8] // tok 6 (comp_slot=8>=8) OOB
+            };
+            let seq_slots: Vec<i32> = vec![0, 1, 2, 0, 1, 2, 0];
+            let n_tokens = pos_ids.len();
+
+            let mut idx_k_raw = vec![0.0f32; n_tokens * IDX_DIM];
+            let mut comp_latent = vec![0u16; n_tokens * HEAD_DIM];
+
+            for tok in 0..n_tokens {
+                let k_off = tok * IDX_DIM;
+                let c_off = tok * HEAD_DIM;
+                for dim in 0..IDX_DIM {
+                    let val = match tok {
+                        0 => vis_rng_gauss(&mut rng) * 1.5, // normal Gaussian
+                        1 => {
+                            // Large outliers (>100) mixed with regular values
+                            if dim % 19 == 0 {
+                                185.0 * if (dim & 1) == 0 { 1.0 } else { -1.0 }
+                            } else {
+                                vis_rng_gauss(&mut rng) * 3.0
+                            }
+                        }
+                        2 => 0.0, // all-zero -> floor scale ue8m0 == 1
+                        3 => {
+                            // Tiny subnormal-scale values (< 2^-9)
+                            vis_rng_gauss(&mut rng) * 1e-4
+                        }
+                        4 => {
+                            // Negative values + mixed zero block (blk 1 zero, blk 2 huge neg)
+                            if (32..64).contains(&dim) {
+                                0.0
+                            } else if (64..96).contains(&dim) {
+                                -12.0 - sh(dim - 64) * 3.5
+                            } else {
+                                -vis_rng_gauss(&mut rng).abs() * 2.25
+                            }
+                        }
+                        _ => vis_rng_gauss(&mut rng) * 2.0,
+                    };
+                    idx_k_raw[k_off + dim] = val;
+                }
+                for dim in 0..HEAD_DIM {
+                    let val = match tok {
+                        0 => vis_rng_gauss(&mut rng) * 1.75,
+                        1 => {
+                            if dim % 23 == 0 {
+                                240.0 * if (dim & 1) == 0 { 1.0 } else { -1.0 }
+                            } else {
+                                vis_rng_gauss(&mut rng) * 4.5
+                            }
+                        }
+                        2 => 0.0, // all-zero -> NVFP4 floor sf == 0x01 (2^-9)
+                        3 => {
+                            // Tiny values well below NVFP4 floor 6 * 2^-9 = 0.01171875
+                            vis_rng_gauss(&mut rng) * 5e-4
+                        }
+                        4 => {
+                            // Mixed blocks: zero block, exact E2M1 boundary values, negative outliers
+                            let blk = dim / 16;
+                            if blk == 1 {
+                                0.0
+                            } else if blk == 2 {
+                                let pts = [
+                                    -6.0, -4.0, -3.0, -2.0, -1.5, -1.0, -0.5, 0.0, 0.25, 0.75,
+                                    1.25, 1.75, 2.5, 3.5, 5.0, 6.0,
+                                ];
+                                pts[dim % 16]
+                            } else if blk == 3 {
+                                -128.0 - sh(dim % 16) * 5.0
+                            } else {
+                                -vis_rng_gauss(&mut rng).abs() * 3.0
+                            }
+                        }
+                        _ => vis_rng_gauss(&mut rng) * 1.25,
+                    };
+                    comp_latent[c_off + dim] = bf16::from_f32(val).to_bits();
+                }
+            }
+
+            let dev_k_raw = DeviceBuf::from_slice(&idx_k_raw, &stream).expect("upload idx_k_raw");
+            let dev_comp_lat =
+                DeviceBuf::from_slice(&comp_latent, &stream).expect("upload comp_latent");
+            let dev_pos = DeviceBuf::from_slice(&pos_ids, &stream).expect("upload pos_ids");
+            let dev_slots = DeviceBuf::from_slice(&seq_slots, &stream).expect("upload seq_slots");
+
+            // Reference BF16 writer produces the exact post-RMSNorm/post-RoPE BF16 latents.
+            let bf16_sentinel = 0x5A5Au16;
+            let idx_init = vec![bf16_sentinel; MAX_BATCH * MAX_COMP_LEN * IDX_DIM];
+            let comp_init = vec![bf16_sentinel; MAX_BATCH * MAX_COMP_LEN * HEAD_DIM];
+            let mut dev_idx_bf16 =
+                DeviceBuf::from_slice(&idx_init, &stream).expect("alloc idx_bf16");
+            let mut dev_comp_bf16 =
+                DeviceBuf::from_slice(&comp_init, &stream).expect("alloc comp_bf16");
+            check_cuda(
+                // SAFETY: all buffers match `n_tokens`, `MAX_BATCH`, `MAX_COMP_LEN` shapes.
+                unsafe {
+                    ffi::ds_indexer_append_k_and_rope_latent_bf16(
+                        dev_k_raw.as_ptr(),
+                        dev_norm_w.as_ptr(),
+                        dev_comp_lat.as_ptr(),
+                        dev_cos_sin.as_ptr(),
+                        dev_pos.as_ptr(),
+                        dev_slots.as_ptr(),
+                        dev_idx_bf16.as_mut_ptr(),
+                        dev_comp_bf16.as_mut_ptr(),
+                        d32(MAX_COMP_LEN),
+                        d32(n_tokens),
+                        d32(compress_ratio),
+                        d32(HEAD_DIM),
+                        d32(IDX_DIM),
+                        d32(ROPE_DIM),
+                        EPS,
+                        stream.raw(),
+                    )
+                },
+                "ds_indexer_append_k_and_rope_latent_bf16",
+            )
+            .expect("launch bf16 writer");
+
+            // FP4 writer initialized with sentinel `0xA5` so untouched slots are proven unmodified.
+            let fp4_sentinel = 0xA5u8;
+            let mut dev_idx_fp4 = DeviceBuf::from_slice(
+                &[fp4_sentinel; MAX_BATCH * MAX_COMP_LEN * (IDX_DIM / 2)],
+                &stream,
+            )
+            .expect("alloc idx_fp4");
+            let mut dev_idx_sf = DeviceBuf::from_slice(
+                &[fp4_sentinel; MAX_BATCH * MAX_COMP_LEN * (IDX_DIM / 32)],
+                &stream,
+            )
+            .expect("alloc idx_sf");
+            let mut dev_comp_fp4 = DeviceBuf::from_slice(
+                &[fp4_sentinel; MAX_BATCH * MAX_COMP_LEN * (HEAD_DIM / 2)],
+                &stream,
+            )
+            .expect("alloc comp_fp4");
+            let mut dev_comp_sf = DeviceBuf::from_slice(
+                &[fp4_sentinel; MAX_BATCH * MAX_COMP_LEN * (HEAD_DIM / 16)],
+                &stream,
+            )
+            .expect("alloc comp_sf");
+
+            check_cuda(
+                // SAFETY: all buffers match `n_tokens`, `MAX_BATCH`, `MAX_COMP_LEN` shapes.
+                unsafe {
+                    ffi::ds_indexer_append_k_and_rope_latent_fp4(
+                        dev_k_raw.as_ptr(),
+                        dev_norm_w.as_ptr(),
+                        dev_comp_lat.as_ptr(),
+                        dev_cos_sin.as_ptr(),
+                        dev_pos.as_ptr(),
+                        dev_slots.as_ptr(),
+                        dev_idx_fp4.as_mut_ptr(),
+                        dev_idx_sf.as_mut_ptr(),
+                        dev_comp_fp4.as_mut_ptr(),
+                        dev_comp_sf.as_mut_ptr(),
+                        d32(n_tokens),
+                        d32(MAX_COMP_LEN),
+                        d32(compress_ratio),
+                        d32(HEAD_DIM),
+                        d32(IDX_DIM),
+                        d32(ROPE_DIM),
+                        EPS,
+                        stream.raw(),
+                    )
+                },
+                "ds_indexer_append_k_and_rope_latent_fp4",
+            )
+            .expect("launch fp4 writer");
+
+            let mut host_idx_bf16 = vec![0u16; MAX_BATCH * MAX_COMP_LEN * IDX_DIM];
+            let mut host_comp_bf16 = vec![0u16; MAX_BATCH * MAX_COMP_LEN * HEAD_DIM];
+            let mut host_idx_fp4 = vec![0u8; MAX_BATCH * MAX_COMP_LEN * (IDX_DIM / 2)];
+            let mut host_idx_sf = vec![0u8; MAX_BATCH * MAX_COMP_LEN * (IDX_DIM / 32)];
+            let mut host_comp_fp4 = vec![0u8; MAX_BATCH * MAX_COMP_LEN * (HEAD_DIM / 2)];
+            let mut host_comp_sf = vec![0u8; MAX_BATCH * MAX_COMP_LEN * (HEAD_DIM / 16)];
+
+            dev_idx_bf16.copy_to_host(&mut host_idx_bf16, &stream).expect("d2h idx_bf16");
+            dev_comp_bf16.copy_to_host(&mut host_comp_bf16, &stream).expect("d2h comp_bf16");
+            dev_idx_fp4.copy_to_host(&mut host_idx_fp4, &stream).expect("d2h idx_fp4");
+            dev_idx_sf.copy_to_host(&mut host_idx_sf, &stream).expect("d2h idx_sf");
+            dev_comp_fp4.copy_to_host(&mut host_comp_fp4, &stream).expect("d2h comp_fp4");
+            dev_comp_sf.copy_to_host(&mut host_comp_sf, &stream).expect("d2h comp_sf");
+
+            let mut written_slots = [false; MAX_BATCH * MAX_COMP_LEN];
+            for tok in 0..n_tokens {
+                let pos = pos_ids[tok];
+                if pos < 0 || !(uz(pos) + 1).is_multiple_of(compress_ratio) {
+                    continue;
+                }
+                let comp_slot = uz(pos) / compress_ratio;
+                if comp_slot >= MAX_COMP_LEN {
+                    continue;
+                }
+                let flat_slot = uz(seq_slots[tok]) * MAX_COMP_LEN + comp_slot;
+                written_slots[flat_slot] = true;
+
+                // Bit-exact check on index_k (MXFP4 block-32 UE8M0)
+                let idx_bf_slice = &host_idx_bf16[flat_slot * IDX_DIM..(flat_slot + 1) * IDX_DIM];
+                let (exp_idx_fp4, exp_idx_sf) = ref_quant_mxfp4_bf16_row(idx_bf_slice);
+                let got_idx_fp4 =
+                    &host_idx_fp4[flat_slot * (IDX_DIM / 2)..(flat_slot + 1) * (IDX_DIM / 2)];
+                let got_idx_sf =
+                    &host_idx_sf[flat_slot * (IDX_DIM / 32)..(flat_slot + 1) * (IDX_DIM / 32)];
+                assert_eq!(
+                    got_idx_sf,
+                    exp_idx_sf.as_slice(),
+                    "ratio={compress_ratio} tok={tok} index_k_sf mismatch"
+                );
+                assert_eq!(
+                    got_idx_fp4,
+                    exp_idx_fp4.as_slice(),
+                    "ratio={compress_ratio} tok={tok} index_k_fp4 mismatch"
+                );
+
+                // Bit-exact check on compress_kv (NVFP4 block-16 FP8 E4M3FN)
+                let comp_bf_slice =
+                    &host_comp_bf16[flat_slot * HEAD_DIM..(flat_slot + 1) * HEAD_DIM];
+                let (exp_comp_fp4, exp_comp_sf) = ref_quant_nvfp4_bf16_row(comp_bf_slice);
+                let got_comp_fp4 =
+                    &host_comp_fp4[flat_slot * (HEAD_DIM / 2)..(flat_slot + 1) * (HEAD_DIM / 2)];
+                let got_comp_sf =
+                    &host_comp_sf[flat_slot * (HEAD_DIM / 16)..(flat_slot + 1) * (HEAD_DIM / 16)];
+                assert_eq!(
+                    got_comp_sf,
+                    exp_comp_sf.as_slice(),
+                    "ratio={compress_ratio} tok={tok} compress_kv_sf mismatch"
+                );
+                assert_eq!(
+                    got_comp_fp4,
+                    exp_comp_fp4.as_slice(),
+                    "ratio={compress_ratio} tok={tok} compress_kv_fp4 mismatch"
+                );
+
+                // Extra floor-scale invariant checks on all-zero (tok=2) and tiny (tok=3) inputs
+                if tok == 2 {
+                    assert!(
+                        got_idx_sf.iter().all(|&b| b == 1),
+                        "all-zero index_k must hit MXFP4 floor ue8m0 == 1"
+                    );
+                    assert!(
+                        got_comp_sf.iter().all(|&b| b == 1),
+                        "all-zero compress_kv must hit NVFP4 floor E4M3FN 0x01 (2^-9)"
+                    );
+                }
+                if tok == 3 {
+                    assert!(
+                        got_comp_sf.iter().all(|&b| b == 1),
+                        "sub-floor (<2^-9) compress_kv must clamp to NVFP4 floor 0x01"
+                    );
+                }
+            }
+
+            // Verify every skipped / unwritten slot stayed at the sentinel value.
+            for (flat_slot, &was_written) in written_slots.iter().enumerate() {
+                if !was_written {
+                    assert!(
+                        host_idx_fp4[flat_slot * (IDX_DIM / 2)..(flat_slot + 1) * (IDX_DIM / 2)]
+                            .iter()
+                            .all(|&b| b == fp4_sentinel),
+                        "ratio={compress_ratio} unwritten slot {flat_slot} index_k_fp4 modified"
+                    );
+                    assert!(
+                        host_idx_sf[flat_slot * (IDX_DIM / 32)..(flat_slot + 1) * (IDX_DIM / 32)]
+                            .iter()
+                            .all(|&b| b == fp4_sentinel),
+                        "ratio={compress_ratio} unwritten slot {flat_slot} index_k_sf modified"
+                    );
+                    assert!(
+                        host_comp_fp4[flat_slot * (HEAD_DIM / 2)..(flat_slot + 1) * (HEAD_DIM / 2)]
+                            .iter()
+                            .all(|&b| b == fp4_sentinel),
+                        "ratio={compress_ratio} unwritten slot {flat_slot} compress_kv_fp4 modified"
+                    );
+                    assert!(
+                        host_comp_sf[flat_slot * (HEAD_DIM / 16)..(flat_slot + 1) * (HEAD_DIM / 16)]
+                            .iter()
+                            .all(|&b| b == fp4_sentinel),
+                        "ratio={compress_ratio} unwritten slot {flat_slot} compress_kv_sf modified"
+                    );
+                }
+            }
+        }
+    }
+
+    struct IdxMxfp4GpuCtx<'a> {
+        stream: &'a CudaStream,
+        dev_k_fp4: &'a DeviceBuf<u8>,
+        dev_k_sf: &'a DeviceBuf<u8>,
+        host_k_deq: &'a [f32],
+    }
+
+    fn idx_mxfp4_cpu_scores(
+        tok_queries_bf16: &[u16],
+        tok_weights: &[f32],
+        host_k_deq: &[f32],
+        slot: usize,
+        clen: usize,
+    ) -> Vec<f32> {
+        // Quantize Q on-the-fly with exact official MXFP4 block-32 UE8M0, then dequantize to FP32.
+        let mut q_deq = vec![0.0f32; IDX_MIX_HEADS * IDX_MIX_DIM];
+        for head in 0..IDX_MIX_HEADS {
+            let base = head * IDX_MIX_DIM;
+            let (q_fp4, q_sf) =
+                ref_quant_mxfp4_bf16_row(&tok_queries_bf16[base..base + IDX_MIX_DIM]);
+            let deq = ref_dequant_mxfp4_row(&q_fp4, &q_sf);
+            q_deq[base..base + IDX_MIX_DIM].copy_from_slice(&deq);
+        }
+        let scale = 1.0f32 / 64.0f32;
+        let slot_base = slot * IDX_MIX_MAX_COMP * IDX_MIX_DIM;
+        let mut scores = vec![0.0f32; clen];
+        for (key_idx, out_score) in scores.iter_mut().enumerate() {
+            let k_base = slot_base + key_idx * IDX_MIX_DIM;
+            let k_row = &host_k_deq[k_base..k_base + IDX_MIX_DIM];
+            let mut total = 0.0f32;
+            for (q_head_row, &head_weight) in
+                q_deq.as_chunks::<IDX_MIX_DIM>().0.iter().zip(tok_weights)
+            {
+                let mut dot = 0.0f32;
+                for (&qv, &kv) in q_head_row.iter().zip(k_row) {
+                    dot += qv * kv;
+                }
+                if dot > 0.0 {
+                    total += dot * (head_weight * scale);
+                }
+            }
+            *out_score = total;
+        }
+        scores
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "exercises cand_mode 0, 1, 2 (full + compact stride) and ring wrapper for native SM120 mxf4 indexer"
+    )]
+    fn verify_indexer_mxfp4_case(ctx: &IdxMxfp4GpuCtx<'_>, label: &str, pairs: &[(i32, i32)]) {
+        let n_tokens = pairs.len();
+        let host_slots: Vec<i32> = pairs.iter().map(|&(slot, _)| slot).collect();
+        let host_pos: Vec<i32> = pairs.iter().map(|&(_, pos)| pos).collect();
+
+        let make_qw = |seed: usize| -> (Vec<u16>, Vec<f32>) {
+            let mut query_arr = vec![0u16; n_tokens * IDX_MIX_HEADS * IDX_MIX_DIM];
+            let mut weight_arr = vec![0.0f32; n_tokens * IDX_MIX_HEADS];
+            // Distinct scale factors per 32-dim block verify {0,0} and {2,0} byte_id mapping.
+            let blk_scales = [0.25f32, 2.0f32, 8.0f32, 0.5f32];
+            for tok in 0..n_tokens {
+                for head in 0..IDX_MIX_HEADS {
+                    weight_arr[tok * IDX_MIX_HEADS + head] = idx_mix_weight_f32(seed, tok, head);
+                    let row_base = (tok * IDX_MIX_HEADS + head) * IDX_MIX_DIM;
+                    for dim in 0..IDX_MIX_DIM {
+                        let base_v =
+                            bf16::from_bits(idx_mix_query_bf16(seed, tok, head, dim)).to_f32();
+                        let scaled_v = base_v * blk_scales[dim / 32];
+                        query_arr[row_base + dim] = bf16::from_f32(scaled_v).to_bits();
+                    }
+                }
+            }
+            (query_arr, weight_arr)
+        };
+
+        let (src_queries, src_weights) = make_qw(11);
+        let (cons_queries, cons_weights) = make_qw(23);
+
+        let dev_src_q = DeviceBuf::from_slice(&src_queries, ctx.stream).expect("upload src_q");
+        let dev_src_w = DeviceBuf::from_slice(&src_weights, ctx.stream).expect("upload src_w");
+        let dev_cons_q = DeviceBuf::from_slice(&cons_queries, ctx.stream).expect("upload cons_q");
+        let dev_cons_w = DeviceBuf::from_slice(&cons_weights, ctx.stream).expect("upload cons_w");
+        let dev_pos = DeviceBuf::from_slice(&host_pos, ctx.stream).expect("upload pos");
+        let dev_slots = DeviceBuf::from_slice(&host_slots, ctx.stream).expect("upload slots");
+
+        let nan_scores_full = vec![f32::NAN; n_tokens * IDX_MIX_MAX_COMP];
+        let mut dev_scores_full =
+            DeviceBuf::from_slice(&nan_scores_full, ctx.stream).expect("alloc scores_full");
+        let compact_stride = IDX_MIX_CAND_TOPK * IDX_MIX_CAND_BLK;
+        let nan_scores_compact = vec![f32::NAN; n_tokens * compact_stride];
+        let mut dev_scores_compact =
+            DeviceBuf::from_slice(&nan_scores_compact, ctx.stream).expect("alloc scores_compact");
+        let mut dev_blk_scores =
+            DeviceBuf::<f32>::alloc(n_tokens * IDX_MIX_MAX_CAND_BLKS).expect("alloc blk_scores");
+        let mut dev_cand_blocks =
+            DeviceBuf::<i32>::alloc(n_tokens * IDX_MIX_CAND_TOPK).expect("alloc cand_blocks");
+        let mut dev_topk =
+            DeviceBuf::<i32>::alloc(n_tokens * (IDX_MIX_WINDOW + IDX_MIX_TOPK)).expect("alloc topk");
+
+        let mut expected_src_scores: Vec<Vec<f32>> = Vec::with_capacity(n_tokens);
+        let mut expected_cons_scores: Vec<Vec<f32>> = Vec::with_capacity(n_tokens);
+        let mut expected_cands: Vec<Option<Vec<i32>>> = Vec::with_capacity(n_tokens);
+        for tok in 0..n_tokens {
+            let clen = idx_mix_comp_len(host_pos[tok]);
+            let q_range =
+                tok * IDX_MIX_HEADS * IDX_MIX_DIM..(tok + 1) * IDX_MIX_HEADS * IDX_MIX_DIM;
+            let w_range = tok * IDX_MIX_HEADS..(tok + 1) * IDX_MIX_HEADS;
+            let src_sc = idx_mxfp4_cpu_scores(
+                &src_queries[q_range.clone()],
+                &src_weights[w_range.clone()],
+                ctx.host_k_deq,
+                uz(host_slots[tok]),
+                clen,
+            );
+            let cons_sc = idx_mxfp4_cpu_scores(
+                &cons_queries[q_range],
+                &cons_weights[w_range],
+                ctx.host_k_deq,
+                uz(host_slots[tok]),
+                clen,
+            );
+            let cands = if clen > compact_stride {
+                Some(idx_mix_cpu_select_cands(&src_sc))
+            } else {
+                None
+            };
+            expected_src_scores.push(src_sc);
+            expected_cons_scores.push(cons_sc);
+            expected_cands.push(cands);
+        }
+
+        let row_elems = IDX_MIX_WINDOW + IDX_MIX_TOPK;
+        let mut got_scores = vec![0.0f32; n_tokens * IDX_MIX_MAX_COMP];
+        let mut got_topk = vec![0i32; n_tokens * row_elems];
+        let mut got_cands = vec![0i32; n_tokens * IDX_MIX_CAND_TOPK];
+
+        // 1. cand_mode == 0 via unstrided wrapper `ds_indexer_score_topk_candidates_ring_mxfp4`
+        dev_scores_full
+            .copy_from_host(&nan_scores_full, ctx.stream)
+            .expect("poison mxfp4 mode 0");
+        check_cuda(
+            // SAFETY: all device buffers are sized for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
+                    dev_src_q.as_ptr(),
+                    dev_src_w.as_ptr(),
+                    ctx.dev_k_fp4.as_ptr(),
+                    ctx.dev_k_sf.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_full.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    0,
+                    0,
+                    0,
+                    0,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mxfp4_mode0",
+        )
+        .expect("launch mxfp4 cand_mode=0");
+
+        dev_scores_full
+            .copy_to_host(&mut got_scores, ctx.stream)
+            .expect("d2h mxfp4 scores mode 0");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h mxfp4 topk mode 0");
+
+        let mut max_abs_err = 0.0f32;
+        for tok in 0..n_tokens {
+            let clen = expected_src_scores[tok].len();
+            if clen > IDX_MIX_TOPK {
+                let row = &got_scores[tok * IDX_MIX_MAX_COMP..tok * IDX_MIX_MAX_COMP + clen];
+                for (key_idx, (&got_v, &exp_v)) in
+                    row.iter().zip(&expected_src_scores[tok]).enumerate()
+                {
+                    let err = (got_v - exp_v).abs();
+                    max_abs_err = max_abs_err.max(err);
+                    assert!(
+                        err < 1e-3,
+                        "{label} mxfp4 mode=0 tok={tok} key={key_idx} err={err:.6} (got={got_v}, exp={exp_v})"
+                    );
+                }
+            }
+            let exp_topk = idx_mix_cpu_topk_row(host_pos[tok], &expected_src_scores[tok], None);
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mxfp4 mode=0 tok={tok} topk mismatch"
+            );
+        }
+
+        // 2. cand_mode == 1 (Layer 20 full scan + candidate block selection)
+        dev_scores_full
+            .copy_from_host(&nan_scores_full, ctx.stream)
+            .expect("poison mxfp4 mode 1");
+        check_cuda(
+            // SAFETY: all device buffers are sized for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+                    dev_src_q.as_ptr(),
+                    dev_src_w.as_ptr(),
+                    ctx.dev_k_fp4.as_ptr(),
+                    ctx.dev_k_sf.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_full.as_mut_ptr(),
+                    dev_blk_scores.as_mut_ptr(),
+                    dev_cand_blocks.as_mut_ptr(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_CAND_TOPK),
+                    d32(IDX_MIX_CAND_BLK),
+                    1,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mxfp4_mode1",
+        )
+        .expect("launch mxfp4 cand_mode=1");
+
+        dev_cand_blocks
+            .copy_to_host(&mut got_cands, ctx.stream)
+            .expect("d2h mxfp4 cand_blocks mode 1");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h mxfp4 topk mode 1");
+
+        for tok in 0..n_tokens {
+            if let Some(ref exp_cands) = expected_cands[tok] {
+                assert_eq!(
+                    &got_cands[tok * IDX_MIX_CAND_TOPK..(tok + 1) * IDX_MIX_CAND_TOPK],
+                    exp_cands.as_slice(),
+                    "{label} mxfp4 mode=1 tok={tok} cand_blocks mismatch"
+                );
+            }
+            let exp_topk = idx_mix_cpu_topk_row(host_pos[tok], &expected_src_scores[tok], None);
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mxfp4 mode=1 tok={tok} topk mismatch"
+            );
+        }
+
+        // 3a. cand_mode == 2 with FULL score_stride == max_comp_len
+        dev_scores_full
+            .copy_from_host(&nan_scores_full, ctx.stream)
+            .expect("poison mxfp4 mode 2 full");
+        check_cuda(
+            // SAFETY: all device buffers are sized for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+                    dev_cons_q.as_ptr(),
+                    dev_cons_w.as_ptr(),
+                    ctx.dev_k_fp4.as_ptr(),
+                    ctx.dev_k_sf.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_full.as_mut_ptr(),
+                    dev_blk_scores.as_mut_ptr(),
+                    dev_cand_blocks.as_mut_ptr(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_CAND_TOPK),
+                    d32(IDX_MIX_CAND_BLK),
+                    2,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mxfp4_mode2_full",
+        )
+        .expect("launch mxfp4 cand_mode=2 full");
+
+        dev_scores_full
+            .copy_to_host(&mut got_scores, ctx.stream)
+            .expect("d2h mxfp4 scores mode 2 full");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h mxfp4 topk mode 2 full");
+
+        for tok in 0..n_tokens {
+            let clen = expected_cons_scores[tok].len();
+            let exp_topk = idx_mix_cpu_topk_row(
+                host_pos[tok],
+                &expected_cons_scores[tok],
+                expected_cands[tok].as_deref(),
+            );
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mxfp4 mode=2 (full stride) tok={tok} topk mismatch"
+            );
+            if clen > IDX_MIX_TOPK && n_tokens >= 2 {
+                let row = &got_scores[tok * IDX_MIX_MAX_COMP..(tok + 1) * IDX_MIX_MAX_COMP];
+                if let Some(ref cands) = expected_cands[tok] {
+                    for &blk in cands {
+                        for sub in 0..IDX_MIX_CAND_BLK {
+                            let orig_t = uz(blk) * IDX_MIX_CAND_BLK + sub;
+                            if orig_t < clen {
+                                let err = (row[orig_t] - expected_cons_scores[tok][orig_t]).abs();
+                                assert!(
+                                    err < 1e-3,
+                                    "{label} mxfp4 mode=2 full tok={tok} orig_t={orig_t} err={err:.6}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3b. cand_mode == 2 with COMPACT score_stride == cand_topk_blocks * 8
+        dev_scores_compact
+            .copy_from_host(&nan_scores_compact, ctx.stream)
+            .expect("poison mxfp4 mode 2 compact");
+        check_cuda(
+            // SAFETY: all device buffers are sized for `n_tokens` and synced via D2H below.
+            unsafe {
+                ffi::ds_indexer_score_topk_candidates_ring_strided_mxfp4(
+                    dev_cons_q.as_ptr(),
+                    dev_cons_w.as_ptr(),
+                    ctx.dev_k_fp4.as_ptr(),
+                    ctx.dev_k_sf.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_scores_compact.as_mut_ptr(),
+                    dev_blk_scores.as_mut_ptr(),
+                    dev_cand_blocks.as_mut_ptr(),
+                    dev_topk.as_mut_ptr(),
+                    d32(n_tokens),
+                    d32(IDX_MIX_WINDOW),
+                    d32(IDX_MIX_RING),
+                    d32(IDX_MIX_TOPK),
+                    d32(IDX_MIX_RATIO),
+                    d32(IDX_MIX_MAX_COMP),
+                    d32(compact_stride),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_MAX_CAND_BLKS),
+                    d32(IDX_MIX_CAND_TOPK),
+                    d32(IDX_MIX_CAND_BLK),
+                    2,
+                    d32(IDX_MIX_HEADS),
+                    d32(IDX_MIX_DIM),
+                    ctx.stream.raw(),
+                )
+            },
+            "indexer_mxfp4_mode2_compact",
+        )
+        .expect("launch mxfp4 cand_mode=2 compact");
+
+        let mut got_compact = vec![0.0f32; n_tokens * compact_stride];
+        dev_scores_compact
+            .copy_to_host(&mut got_compact, ctx.stream)
+            .expect("d2h mxfp4 scores mode 2 compact");
+        dev_topk
+            .copy_to_host(&mut got_topk, ctx.stream)
+            .expect("d2h mxfp4 topk mode 2 compact");
+
+        for tok in 0..n_tokens {
+            let clen = expected_cons_scores[tok].len();
+            let exp_topk = idx_mix_cpu_topk_row(
+                host_pos[tok],
+                &expected_cons_scores[tok],
+                expected_cands[tok].as_deref(),
+            );
+            assert_eq!(
+                &got_topk[tok * row_elems..(tok + 1) * row_elems],
+                exp_topk.as_slice(),
+                "{label} mxfp4 mode=2 (compact stride) tok={tok} topk mismatch"
+            );
+            if clen > IDX_MIX_TOPK {
+                let row = &got_compact[tok * compact_stride..(tok + 1) * compact_stride];
+                if let Some(ref cands) = expected_cands[tok] {
+                    for (blk_ord, &blk) in cands.iter().enumerate() {
+                        for sub in 0..IDX_MIX_CAND_BLK {
+                            let comp_idx = blk_ord * IDX_MIX_CAND_BLK + sub;
+                            let orig_t = uz(blk) * IDX_MIX_CAND_BLK + sub;
+                            if orig_t < clen {
+                                let err = (row[comp_idx] - expected_cons_scores[tok][orig_t]).abs();
+                                assert!(
+                                    err < 1e-3,
+                                    "{label} mxfp4 mode=2 compact tok={tok} comp_idx={comp_idx} err={err:.6}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    row[comp_idx].to_bits(),
+                                    f32::NEG_INFINITY.to_bits(),
+                                    "{label} mxfp4 mode=2 compact tok={tok} comp_idx={comp_idx} must be -inf"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            max_abs_err < 1e-3,
+            "{label} mxfp4 max_abs_err={max_abs_err:.6} exceeded 1e-3"
+        );
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "runs targeted MMA lane/byte_id scale probes plus full mixed-slot B=1..30 cand_mode 0/1/2 parity"
+    )]
+    fn test_indexer_mxfp4_parity_and_mixed_slots() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // 1. Targeted SM120 `mxf4` MMA lane / nibble / `{0,0}` & `{2,0}` scale-byte verification:
+        //    For each K-block (0..4) and distinct head quadrant (0, 7, 8, 15, 16, 23, 24, 31) and
+        //    each key column (0..8), set a single isolated (head, key, block, dim_in_blk) with
+        //    distinct powers-of-two UE8M0 scales and assert bit-exact score parity!
+        {
+            const PROBE_COMP: usize = 64;
+            const PROBE_TOPK: usize = 16;
+            let mut probe_k_fp4 = vec![0u8; PROBE_COMP * (IDX_MIX_DIM / 2)];
+            let mut probe_k_sf = vec![127u8; PROBE_COMP * (IDX_MIX_DIM / 32)];
+            // Give each key k in 0..8 distinct scale bytes across all 4 blocks:
+            // blk 0: 2^-2 (125), blk 1: 2^+1 (128), blk 2: 2^+3 (130), blk 3: 2^-1 (126),
+            // and unique FP4 nibbles at dim_in_blk = k*4 + blk!
+            for key_idx in 0..PROBE_COMP {
+                let sf_base = key_idx * 4;
+                let k_mod = u8::try_from(key_idx & 7).expect("key_idx & 7 fits u8");
+                probe_k_sf[sf_base] = 125u8 + (k_mod & 1);
+                probe_k_sf[sf_base + 1] = 128u8 + ((k_mod >> 1) & 1);
+                probe_k_sf[sf_base + 2] = 130u8 + ((k_mod >> 2) & 1);
+                probe_k_sf[sf_base + 3] = 126u8 + (k_mod & 3);
+                for blk in 0..4usize {
+                    let dim_in_blk = ((key_idx * 3 + blk * 5) % 32) & !1;
+                    let byte_idx = key_idx * 64 + blk * 16 + (dim_in_blk / 2);
+                    // Low nibble = 1.5 (code 3), high nibble = 2.0 (code 4)
+                    probe_k_fp4[byte_idx] = 0x43u8;
+                }
+            }
+            let dev_pk_fp4 = DeviceBuf::from_slice(&probe_k_fp4, &stream).expect("upload pk_fp4");
+            let dev_pk_sf = DeviceBuf::from_slice(&probe_k_sf, &stream).expect("upload pk_sf");
+
+            let probe_heads = [0usize, 7, 8, 15, 16, 23, 24, 31];
+            let mut probe_q = vec![0u16; IDX_MIX_HEADS * IDX_MIX_DIM];
+            let mut probe_w = vec![0.0f32; IDX_MIX_HEADS];
+            for (ord, &head) in probe_heads.iter().enumerate() {
+                probe_w[head] = sh(ord + 1) * 0.5;
+                let row_base = head * IDX_MIX_DIM;
+                for blk in 0..4usize {
+                    let blk_scale = 2.0f32.powi(d32(blk) - 1); // 0.5, 1.0, 2.0, 4.0
+                    for d_in in 0..32usize {
+                        let v = if (d_in & 1) == 0 { 1.0f32 } else { 3.0f32 } * blk_scale;
+                        probe_q[row_base + blk * 32 + d_in] = bf16::from_f32(v).to_bits();
+                    }
+                }
+            }
+            let dev_probe_q = DeviceBuf::from_slice(&probe_q, &stream).expect("upload probe_q");
+            let dev_probe_w = DeviceBuf::from_slice(&probe_w, &stream).expect("upload probe_w");
+            let dev_ppos = DeviceBuf::from_slice(&[d32(PROBE_COMP - 1)], &stream).expect("ppos");
+            let dev_pslot = DeviceBuf::from_slice(&[0i32], &stream).expect("pslot");
+            let mut dev_psc = DeviceBuf::<f32>::alloc(PROBE_COMP).expect("psc");
+            let mut dev_ptopk = DeviceBuf::<i32>::alloc(16 + PROBE_TOPK).expect("ptopk");
+
+            check_cuda(
+                // SAFETY: all probe device buffers match `n_tokens=1, PROBE_COMP=64`.
+                unsafe {
+                    ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
+                        dev_probe_q.as_ptr(),
+                        dev_probe_w.as_ptr(),
+                        dev_pk_fp4.as_ptr(),
+                        dev_pk_sf.as_ptr(),
+                        dev_ppos.as_ptr(),
+                        dev_pslot.as_ptr(),
+                        dev_psc.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        dev_ptopk.as_mut_ptr(),
+                        1,
+                        16,
+                        16,
+                        d32(PROBE_TOPK),
+                        1,
+                        d32(PROBE_COMP),
+                        0,
+                        0,
+                        0,
+                        0,
+                        d32(IDX_MIX_HEADS),
+                        d32(IDX_MIX_DIM),
+                        stream.raw(),
+                    )
+                },
+                "mxfp4_lane_probe",
+            )
+            .expect("launch mxfp4 lane probe");
+
+            let mut got_psc = vec![0.0f32; PROBE_COMP];
+            dev_psc.copy_to_host(&mut got_psc, &stream).expect("d2h psc");
+
+            let mut probe_k_deq = vec![0.0f32; PROBE_COMP * IDX_MIX_DIM];
+            for key_idx in 0..PROBE_COMP {
+                let deq = ref_dequant_mxfp4_row(
+                    &probe_k_fp4[key_idx * 64..(key_idx + 1) * 64],
+                    &probe_k_sf[key_idx * 4..(key_idx + 1) * 4],
+                );
+                probe_k_deq[key_idx * IDX_MIX_DIM..(key_idx + 1) * IDX_MIX_DIM]
+                    .copy_from_slice(&deq);
+            }
+            // Compute exact CPU reference for probe
+            let scale = 1.0f32 / 64.0f32;
+            for (key_idx, &got_v) in got_psc.iter().enumerate() {
+                let k_row = &probe_k_deq[key_idx * IDX_MIX_DIM..(key_idx + 1) * IDX_MIX_DIM];
+                let mut exp_v = 0.0f32;
+                for head in 0..IDX_MIX_HEADS {
+                    if probe_w[head] == 0.0 {
+                        continue;
+                    }
+                    let (q_fp4, q_sf) = ref_quant_mxfp4_bf16_row(
+                        &probe_q[head * IDX_MIX_DIM..(head + 1) * IDX_MIX_DIM],
+                    );
+                    let q_deq = ref_dequant_mxfp4_row(&q_fp4, &q_sf);
+                    let dot: f32 = q_deq.iter().zip(k_row).map(|(&a, &b)| a * b).sum();
+                    if dot > 0.0 {
+                        exp_v += dot * (probe_w[head] * scale);
+                    }
+                }
+                assert!(
+                    (got_v - exp_v).abs() < 1e-5,
+                    "mxfp4 MMA lane/scale probe failed at key={key_idx}: got={got_v}, exp={exp_v}"
+                );
+            }
+        }
+
+        // 2. Full mixed-slot multi-CTA sweep across B in {1, 2, 6, 12, 16, 18, 30} and cand_mode in {0, 1, 2}.
+        let total_keys = IDX_MIX_SLOTS * IDX_MIX_MAX_COMP;
+        let mut host_k_fp4 = vec![0u8; total_keys * (IDX_MIX_DIM / 2)];
+        let mut host_k_sf = vec![0u8; total_keys * (IDX_MIX_DIM / 32)];
+        let mut host_k_deq = vec![0.0f32; total_keys * IDX_MIX_DIM];
+        let k_blk_scales = [1.0f32, 0.5f32, 4.0f32, 0.25f32];
+        let mut tmp_bf16 = [0u16; IDX_MIX_DIM];
+
+        for slot in 0..IDX_MIX_SLOTS {
+            for key_pos in 0..IDX_MIX_MAX_COMP {
+                let flat_k = slot * IDX_MIX_MAX_COMP + key_pos;
+                for (dim, dst) in tmp_bf16.iter_mut().enumerate() {
+                    let v = bf16::from_bits(idx_mix_key_bf16(slot, key_pos, dim)).to_f32()
+                        * k_blk_scales[dim / 32];
+                    *dst = bf16::from_f32(v).to_bits();
+                }
+                let (fp4, sf) = ref_quant_mxfp4_bf16_row(&tmp_bf16);
+                let deq = ref_dequant_mxfp4_row(&fp4, &sf);
+                host_k_fp4[flat_k * 64..(flat_k + 1) * 64].copy_from_slice(&fp4);
+                host_k_sf[flat_k * 4..(flat_k + 1) * 4].copy_from_slice(&sf);
+                host_k_deq[flat_k * IDX_MIX_DIM..(flat_k + 1) * IDX_MIX_DIM].copy_from_slice(&deq);
+            }
+        }
+
+        let dev_k_fp4 = DeviceBuf::from_slice(&host_k_fp4, &stream).expect("upload index_k_fp4");
+        let dev_k_sf = DeviceBuf::from_slice(&host_k_sf, &stream).expect("upload index_k_sf");
+        stream.sync().expect("sync mxfp4 k_cache upload");
+
+        let ctx = IdxMxfp4GpuCtx {
+            stream: &stream,
+            dev_k_fp4: &dev_k_fp4,
+            dev_k_sf: &dev_k_sf,
+            host_k_deq: &host_k_deq,
+        };
+        for (label, pairs) in idx_mix_build_batch_cases() {
+            verify_indexer_mxfp4_case(&ctx, label, &pairs);
+        }
+    }
+
+    struct MlaDualNvfp4Ref<'a> {
+        q_bf16: &'a [u16],
+        win_kv_bf16: &'a [u16],
+        comp_kv_deq: &'a [f32],
+        seq_slots: &'a [i32],
+        attn_sink: &'a [f32],
+        topk_idxs: &'a [i32],
+        cos_sin: &'a [f32],
+        pos_ids: &'a [i32],
+        n_heads: usize,
+        window_size: usize,
+        max_comp_len: usize,
+        topk: usize,
+        softmax_scale: f32,
+    }
+
+    fn mla_dual_nvfp4_cpu_ref_row(
+        r: &MlaDualNvfp4Ref<'_>,
+        tok: usize,
+        head: usize,
+    ) -> [f32; 512] {
+        const HEAD_DIM: usize = 512;
+        const ROPE_DIM: usize = 64;
+        const ROPE_START: usize = HEAD_DIM - ROPE_DIM;
+
+        let pos = uz(r.pos_ids[tok]);
+        let cs = &r.cos_sin[pos * ROPE_DIM..(pos + 1) * ROPE_DIM];
+        let q_base = (tok * r.n_heads + head) * HEAD_DIM;
+        let mut q_rot = [0.0f32; HEAD_DIM];
+        for (dim, dst) in q_rot.iter_mut().enumerate() {
+            *dst = bf16::from_bits(r.q_bf16[q_base + dim]).to_f32();
+        }
+        for pair in 0..(ROPE_DIM / 2) {
+            let i0 = ROPE_START + pair * 2;
+            let x0 = q_rot[i0];
+            let x1 = q_rot[i0 + 1];
+            let c = cs[pair * 2];
+            let s = cs[pair * 2 + 1];
+            q_rot[i0] = bf16::from_f32(x0 * c - x1 * s).to_f32();
+            q_rot[i0 + 1] = bf16::from_f32(x0 * s + x1 * c).to_f32();
+        }
+
+        let seq_slot = uz(r.seq_slots[tok]);
+        let win_seq = seq_slot * r.window_size * HEAD_DIM;
+        let comp_seq = seq_slot * r.max_comp_len * HEAD_DIM;
+        let idxs = &r.topk_idxs[tok * r.topk..(tok + 1) * r.topk];
+
+        let mut scores = vec![f32::NEG_INFINITY; r.topk];
+        let mut max_s = f32::NEG_INFINITY;
+        for (slot_i, &kv_i) in idxs.iter().enumerate() {
+            if kv_i < 0 {
+                continue;
+            }
+            let kv_u = uz(kv_i);
+            let mut dot = 0.0f64;
+            if kv_u < r.window_size {
+                let row_off = win_seq + kv_u * HEAD_DIM;
+                for (&qv, &kb) in q_rot.iter().zip(&r.win_kv_bf16[row_off..row_off + HEAD_DIM]) {
+                    dot += f64::from(qv) * f64::from(bf16::from_bits(kb).to_f32());
+                }
+            } else {
+                let row_off = comp_seq + (kv_u - r.window_size) * HEAD_DIM;
+                for (&qv, &kv) in q_rot.iter().zip(&r.comp_kv_deq[row_off..row_off + HEAD_DIM]) {
+                    dot += f64::from(qv) * f64::from(kv);
+                }
+            }
+            let sc = nar32(dot) * r.softmax_scale;
+            scores[slot_i] = sc;
+            if sc > max_s {
+                max_s = sc;
+            }
+        }
+
+        let mut acc = [0.0f64; HEAD_DIM];
+        let mut sum_exp = 0.0f64;
+        if max_s.is_finite() {
+            for (slot_i, &kv_i) in idxs.iter().enumerate() {
+                if kv_i < 0 {
+                    continue;
+                }
+                let p_f32 = (scores[slot_i] - max_s).exp();
+                sum_exp += f64::from(p_f32);
+                // Official kernel.py:310-389 & SM120 TC FlashMLA cast P to BF16 before P @ V.
+                let p_bf16 = f64::from(bf16::from_f32(p_f32).to_f32());
+                let kv_u = uz(kv_i);
+                if kv_u < r.window_size {
+                    let row_off = win_seq + kv_u * HEAD_DIM;
+                    for (dst, &kb) in acc
+                        .iter_mut()
+                        .zip(&r.win_kv_bf16[row_off..row_off + HEAD_DIM])
+                    {
+                        *dst += p_bf16 * f64::from(bf16::from_bits(kb).to_f32());
+                    }
+                } else {
+                    let row_off = comp_seq + (kv_u - r.window_size) * HEAD_DIM;
+                    for (dst, &kv) in acc
+                        .iter_mut()
+                        .zip(&r.comp_kv_deq[row_off..row_off + HEAD_DIM])
+                    {
+                        *dst += p_bf16 * f64::from(kv);
+                    }
+                }
+            }
+        }
+        let denom = sum_exp + f64::from((r.attn_sink[head] - max_s).exp());
+        let inv_denom = if sum_exp > 0.0 && denom > 0.0 {
+            1.0 / denom
+        } else {
+            0.0
+        };
+        let mut out = [0.0f32; HEAD_DIM];
+        for (dst, &v) in out.iter_mut().zip(&acc) {
+            *dst = nar32(v * inv_denom);
+        }
+        // Inverse RoPE on output dims 448..511
+        for pair in 0..(ROPE_DIM / 2) {
+            let i0 = ROPE_START + pair * 2;
+            let x0 = out[i0];
+            let x1 = out[i0 + 1];
+            let c = cs[pair * 2];
+            let s = cs[pair * 2 + 1];
+            out[i0] = x0 * c + x1 * s;
+            out[i0 + 1] = -x0 * s + x1 * c;
+        }
+        out
+    }
+
+    fn verify_mla_row_metrics(got: &[f32], exp: &[f32]) -> (f64, f32) {
+        let mut dot = 0.0f64;
+        let mut g_sq = 0.0f64;
+        let mut e_sq = 0.0f64;
+        let mut max_err = 0.0f32;
+        for (&gv, &ev) in got.iter().zip(exp) {
+            let err = (gv - ev).abs();
+            if err > max_err {
+                max_err = err;
+            }
+            let gf = f64::from(gv);
+            let ef = f64::from(ev);
+            dot += gf * ef;
+            g_sq += gf * gf;
+            e_sq += ef * ef;
+        }
+        let cos = if g_sq > 0.0 && e_sq > 0.0 {
+            dot / (g_sq.sqrt() * e_sq.sqrt())
+        } else {
+            1.0
+        };
+        (cos, max_err)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies both BF16 and grouped MXFP8 dual-KV NVFP4 MLA kernels across splitkv, splitkv_64h, fused WG=1/2, and warp_split/1warp paths"
+    )]
+    fn verify_mla_dual_nvfp4_case(
+        stream: &CudaStream,
+        m: usize,
+        n_heads: usize,
+        topk: usize,
+        seed: u64,
+    ) {
+        const HEAD_DIM: usize = 512;
+        const ROPE_DIM: usize = 64;
+        const MAX_BATCH: usize = 3;
+        const WINDOW_SIZE: usize = 32;
+        const MAX_COMP_LEN: usize = 128;
+        const MAX_POS: usize = 128;
+
+        let o_groups = n_heads / 8;
+        let softmax_scale = 1.0f32 / sh(HEAD_DIM).sqrt();
+        let mut rng = seed ^ 0xA5A5_5A5A_1357_9BDF;
+
+        let cos_sin = precompute_yarn_cos_sin(ROPE_DIM, MAX_POS, 0, 10_000.0, 1.0, 32.0, 1.0);
+        let q_bf16: Vec<u16> = (0..m * n_heads * HEAD_DIM)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.45).to_bits())
+            .collect();
+        let win_kv_bf16: Vec<u16> = (0..MAX_BATCH * WINDOW_SIZE * HEAD_DIM)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.40).to_bits())
+            .collect();
+
+        // Build NVFP4 compressed KV with varied per-block magnitudes (normal, outliers, zeros).
+        let total_comp_rows = MAX_BATCH * MAX_COMP_LEN;
+        let mut comp_fp4 = vec![0u8; total_comp_rows * (HEAD_DIM / 2)];
+        let mut comp_sf = vec![0u8; total_comp_rows * (HEAD_DIM / 16)];
+        let mut comp_deq = vec![0.0f32; total_comp_rows * HEAD_DIM];
+        let mut comp_deq_bf16 = vec![0u16; total_comp_rows * HEAD_DIM];
+        let mut tmp_row = [0u16; HEAD_DIM];
+        for row in 0..total_comp_rows {
+            for (dim, dst) in tmp_row.iter_mut().enumerate() {
+                let blk_gain = match (row + dim / 16) % 5 {
+                    0 => 0.25f32,
+                    1 => 0.75f32,
+                    2 => 1.50f32,
+                    3 => 0.0f32,
+                    _ => 0.40f32,
+                };
+                *dst = bf16::from_f32(vis_rng_gauss(&mut rng) * blk_gain).to_bits();
+            }
+            let (fp4, sf) = ref_quant_nvfp4_bf16_row(&tmp_row);
+            let deq = ref_dequant_nvfp4_row_bf16(&fp4, &sf);
+            comp_fp4[row * 256..(row + 1) * 256].copy_from_slice(&fp4);
+            comp_sf[row * 32..(row + 1) * 32].copy_from_slice(&sf);
+            comp_deq[row * HEAD_DIM..(row + 1) * HEAD_DIM].copy_from_slice(&deq);
+            for (dst, &v) in comp_deq_bf16[row * HEAD_DIM..(row + 1) * HEAD_DIM]
+                .iter_mut()
+                .zip(&deq)
+            {
+                *dst = bf16::from_f32(v).to_bits();
+            }
+        }
+
+        let attn_sink: Vec<f32> = (0..n_heads)
+            .map(|h| -1.5 + 0.1 * sh(h % 11))
+            .collect();
+        let seq_slots: Vec<i32> = (0..m).map(|t| d32(t % MAX_BATCH)).collect();
+        let pos_ids: Vec<i32> = (0..m).map(|t| d32((t * 3 + 5) % MAX_POS)).collect();
+
+        // Construct topk_idxs exercising window-only, mixed window+NVFP4, NVFP4-only, and -1 masked tiles!
+        let mut topk_idxs = vec![-1i32; m * topk];
+        for tok in 0..m {
+            let row = &mut topk_idxs[tok * topk..(tok + 1) * topk];
+            for (k_i, slot) in row.iter_mut().enumerate() {
+                if topk <= 16 {
+                    // Mixed short window + compressed NVFP4 + masked entries
+                    *slot = if k_i == 15 {
+                        -1
+                    } else if k_i < 6 {
+                        d32((tok + k_i) % WINDOW_SIZE)
+                    } else {
+                        d32(WINDOW_SIZE + ((tok * 5 + k_i) % MAX_COMP_LEN))
+                    };
+                } else {
+                    let tile = k_i / 16;
+                    let sub = k_i % 16;
+                    *slot = match tile {
+                        // Tile 0: window-only (+ 2 masked slots)
+                        0 => {
+                            if sub >= 14 {
+                                -1
+                            } else {
+                                d32((tok + sub) % WINDOW_SIZE)
+                            }
+                        }
+                        // Tile 1: mixed window + NVFP4 compressed (+ masked slot)
+                        1 => {
+                            if sub == 15 {
+                                -1
+                            } else if (sub & 1) == 0 {
+                                d32((tok + sub) % WINDOW_SIZE)
+                            } else {
+                                d32(WINDOW_SIZE + ((tok * 7 + sub) % MAX_COMP_LEN))
+                            }
+                        }
+                        // Tile 2: compressed NVFP4-only
+                        2 => d32(WINDOW_SIZE + ((tok * 11 + sub + 16) % MAX_COMP_LEN)),
+                        // Tile 3+: mixed NVFP4 + window + trailing masks
+                        _ => {
+                            if sub == 13 || sub == 14 {
+                                -1
+                            } else if sub % 3 == 0 {
+                                d32((tok + sub * 2) % WINDOW_SIZE)
+                            } else {
+                                d32(WINDOW_SIZE + ((tok * 13 + tile * 16 + sub) % MAX_COMP_LEN))
+                            }
+                        }
+                    };
+                }
+            }
+        }
+
+        let dev_q = DeviceBuf::from_slice(&q_bf16, stream).expect("upload mla q");
+        let dev_win = DeviceBuf::from_slice(&win_kv_bf16, stream).expect("upload win_kv");
+        let dev_comp_fp4 = DeviceBuf::from_slice(&comp_fp4, stream).expect("upload comp_fp4");
+        let dev_comp_sf = DeviceBuf::from_slice(&comp_sf, stream).expect("upload comp_sf");
+        let dev_comp_deq_bf16 =
+            DeviceBuf::from_slice(&comp_deq_bf16, stream).expect("upload comp_deq_bf16");
+        let dev_slots = DeviceBuf::from_slice(&seq_slots, stream).expect("upload mla slots");
+        let dev_sink = DeviceBuf::from_slice(&attn_sink, stream).expect("upload mla sink");
+        let dev_topk = DeviceBuf::from_slice(&topk_idxs, stream).expect("upload mla topk");
+        let dev_cs = DeviceBuf::from_slice(&cos_sin, stream).expect("upload mla cs");
+        let dev_pos = DeviceBuf::from_slice(&pos_ids, stream).expect("upload mla pos");
+        let mut dev_o_bf16 = DeviceBuf::<u16>::alloc(m * n_heads * HEAD_DIM).expect("alloc o_bf16");
+        let mut dev_ref_o_bf16 =
+            DeviceBuf::<u16>::alloc(m * n_heads * HEAD_DIM).expect("alloc ref o_bf16");
+
+        // 1. Run `ds_sparse_mla_attn_rope_dual_nvfp4_bf16`
+        check_cuda(
+            // SAFETY: all device buffers match `[m, n_heads, 512]` and NVFP4 KV shapes.
+            unsafe {
+                ffi::ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
+                    dev_q.as_ptr(),
+                    dev_win.as_ptr(),
+                    dev_comp_fp4.as_ptr(),
+                    dev_comp_sf.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_sink.as_ptr(),
+                    dev_topk.as_ptr(),
+                    dev_cs.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_o_bf16.as_mut_ptr(),
+                    d32(m),
+                    d32(n_heads),
+                    d32(HEAD_DIM),
+                    d32(ROPE_DIM),
+                    d32(WINDOW_SIZE),
+                    d32(MAX_COMP_LEN),
+                    d32(topk),
+                    softmax_scale,
+                    stream.raw(),
+                )
+            },
+            "ds_sparse_mla_attn_rope_dual_nvfp4_bf16",
+        )
+        .expect("launch dual_nvfp4_bf16");
+
+        let mut host_o_bf16 = vec![0u16; m * n_heads * HEAD_DIM];
+        dev_o_bf16
+            .copy_to_host(&mut host_o_bf16, stream)
+            .expect("d2h o_bf16");
+
+        // 1b. Run existing BF16 dual-KV kernel with exact NVFP4-dequantized BF16 `comp_kv`
+        // to prove bit-exact SMEM unpack equivalence on GPU!
+        check_cuda(
+            // SAFETY: all device buffers match `[m, n_heads, 512]` and BF16 dual-KV shapes.
+            unsafe {
+                ffi::ds_sparse_mla_attn_rope_dual_bf16(
+                    dev_q.as_ptr(),
+                    dev_win.as_ptr(),
+                    dev_comp_deq_bf16.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_sink.as_ptr(),
+                    dev_topk.as_ptr(),
+                    dev_cs.as_ptr(),
+                    dev_pos.as_ptr(),
+                    dev_ref_o_bf16.as_mut_ptr(),
+                    d32(m),
+                    d32(n_heads),
+                    d32(HEAD_DIM),
+                    d32(ROPE_DIM),
+                    d32(WINDOW_SIZE),
+                    d32(MAX_COMP_LEN),
+                    d32(topk),
+                    softmax_scale,
+                    stream.raw(),
+                )
+            },
+            "ds_sparse_mla_attn_rope_dual_bf16_ref",
+        )
+        .expect("launch dual_bf16_ref");
+        let mut host_ref_o_bf16 = vec![0u16; m * n_heads * HEAD_DIM];
+        dev_ref_o_bf16
+            .copy_to_host(&mut host_ref_o_bf16, stream)
+            .expect("d2h ref_o_bf16");
+
+        // 2. Run `ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8` and read back grouped MXFP8 output
+        let heads_per_g = n_heads / o_groups;
+        let group_in_dim = heads_per_g * HEAD_DIM;
+        let k_blks = group_in_dim / 32;
+        let pad_k = k_blks.div_ceil(4) * 4;
+        let pad_m = m.div_ceil(128) * 128;
+        let group_fp8_bytes = m * group_in_dim;
+        let group_scale_bytes = pad_m * pad_k;
+        let total_fp8_bytes = o_groups * group_fp8_bytes;
+        let total_sf_bytes = o_groups * group_scale_bytes;
+
+        let mut fp8_ptr = std::ptr::null_mut();
+        let mut sf_ptr = std::ptr::null_mut();
+        // SAFETY: out pointers are stack locals; initializes cuBLASLt persistent act_fp8/act_sf buffers.
+        unsafe { ds_cublaslt_get_main_act_ptrs(&raw mut fp8_ptr, &raw mut sf_ptr) };
+        check_cuda(
+            // SAFETY: `total_fp8_bytes <= 256 MiB` persistent `act_fp8` buffer.
+            unsafe { ffi::ds_cuda_memset_async(fp8_ptr.cast(), 0, total_fp8_bytes, stream.raw()) },
+            "zero_mla_fp8",
+        )
+        .expect("zero mla fp8");
+        check_cuda(
+            // SAFETY: `total_sf_bytes <= 16 MiB` persistent `act_sf` buffer.
+            unsafe { ffi::ds_cuda_memset_async(sf_ptr.cast(), 0, total_sf_bytes, stream.raw()) },
+            "zero_mla_sf",
+        )
+        .expect("zero mla sf");
+
+        check_cuda(
+            // SAFETY: all device buffers match `[m, n_heads, 512]` and NVFP4 KV shapes.
+            unsafe {
+                ffi::ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
+                    dev_q.as_ptr(),
+                    dev_win.as_ptr(),
+                    dev_comp_fp4.as_ptr(),
+                    dev_comp_sf.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_sink.as_ptr(),
+                    dev_topk.as_ptr(),
+                    dev_cs.as_ptr(),
+                    dev_pos.as_ptr(),
+                    d32(m),
+                    d32(n_heads),
+                    d32(HEAD_DIM),
+                    d32(ROPE_DIM),
+                    d32(o_groups),
+                    d32(WINDOW_SIZE),
+                    d32(MAX_COMP_LEN),
+                    d32(topk),
+                    softmax_scale,
+                    stream.raw(),
+                )
+            },
+            "ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8",
+        )
+        .expect("launch dual_nvfp4_mxfp8");
+
+        let mut host_fp8 = vec![0u8; total_fp8_bytes];
+        let mut host_sf = vec![0u8; total_sf_bytes];
+        check_cuda(
+            // SAFETY: `host_fp8` and `fp8_ptr` are valid for `total_fp8_bytes`.
+            unsafe {
+                ffi::ds_cuda_memcpy_d2h(
+                    host_fp8.as_mut_ptr().cast(),
+                    fp8_ptr.cast(),
+                    total_fp8_bytes,
+                    stream.raw(),
+                )
+            },
+            "d2h_mla_fp8",
+        )
+        .expect("d2h mla fp8");
+        check_cuda(
+            // SAFETY: `host_sf` and `sf_ptr` are valid for `total_sf_bytes`.
+            unsafe {
+                ffi::ds_cuda_memcpy_d2h(
+                    host_sf.as_mut_ptr().cast(),
+                    sf_ptr.cast(),
+                    total_sf_bytes,
+                    stream.raw(),
+                )
+            },
+            "d2h_mla_sf",
+        )
+        .expect("d2h mla sf");
+
+        // 2b. Run existing BF16 dual-KV MXFP8 kernel with dequantized NVFP4 BF16 `comp_kv`
+        // to prove bit-exact GPU MXFP8 output + scale equivalence!
+        check_cuda(
+            // SAFETY: `total_fp8_bytes <= 256 MiB` persistent `act_fp8` buffer.
+            unsafe { ffi::ds_cuda_memset_async(fp8_ptr.cast(), 0, total_fp8_bytes, stream.raw()) },
+            "zero_mla_ref_fp8",
+        )
+        .expect("zero mla ref fp8");
+        check_cuda(
+            // SAFETY: `total_sf_bytes <= 16 MiB` persistent `act_sf` buffer.
+            unsafe { ffi::ds_cuda_memset_async(sf_ptr.cast(), 0, total_sf_bytes, stream.raw()) },
+            "zero_mla_ref_sf",
+        )
+        .expect("zero mla ref sf");
+        check_cuda(
+            // SAFETY: all device buffers match `[m, n_heads, 512]` and BF16 dual-KV shapes.
+            unsafe {
+                ffi::ds_sparse_mla_attn_rope_dual_mxfp8(
+                    dev_q.as_ptr(),
+                    dev_win.as_ptr(),
+                    dev_comp_deq_bf16.as_ptr(),
+                    dev_slots.as_ptr(),
+                    dev_sink.as_ptr(),
+                    dev_topk.as_ptr(),
+                    dev_cs.as_ptr(),
+                    dev_pos.as_ptr(),
+                    d32(m),
+                    d32(n_heads),
+                    d32(HEAD_DIM),
+                    d32(ROPE_DIM),
+                    d32(o_groups),
+                    d32(WINDOW_SIZE),
+                    d32(MAX_COMP_LEN),
+                    d32(topk),
+                    softmax_scale,
+                    stream.raw(),
+                )
+            },
+            "ds_sparse_mla_attn_rope_dual_mxfp8_ref",
+        )
+        .expect("launch dual_mxfp8_ref");
+        let mut host_ref_fp8 = vec![0u8; total_fp8_bytes];
+        let mut host_ref_sf = vec![0u8; total_sf_bytes];
+        check_cuda(
+            // SAFETY: `host_ref_fp8` and `fp8_ptr` are valid for `total_fp8_bytes`.
+            unsafe {
+                ffi::ds_cuda_memcpy_d2h(
+                    host_ref_fp8.as_mut_ptr().cast(),
+                    fp8_ptr.cast(),
+                    total_fp8_bytes,
+                    stream.raw(),
+                )
+            },
+            "d2h_mla_ref_fp8",
+        )
+        .expect("d2h mla ref fp8");
+        check_cuda(
+            // SAFETY: `host_ref_sf` and `sf_ptr` are valid for `total_sf_bytes`.
+            unsafe {
+                ffi::ds_cuda_memcpy_d2h(
+                    host_ref_sf.as_mut_ptr().cast(),
+                    sf_ptr.cast(),
+                    total_sf_bytes,
+                    stream.raw(),
+                )
+            },
+            "d2h_mla_ref_sf",
+        )
+        .expect("d2h mla ref sf");
+        stream.sync().expect("sync mla dual nvfp4");
+
+        // Bit-exact GPU-to-GPU equivalence against BF16 dual-KV kernels fed dequantized NVFP4!
+        assert_eq!(
+            host_o_bf16, host_ref_o_bf16,
+            "dual_nvfp4_bf16 diverged from dual_bf16(dequant_nvfp4) (m={m}, H={n_heads}, topk={topk})"
+        );
+        assert_eq!(
+            host_fp8, host_ref_fp8,
+            "dual_nvfp4_mxfp8 fp8 payload diverged from dual_mxfp8(dequant_nvfp4) (m={m}, H={n_heads}, topk={topk})"
+        );
+        assert_eq!(
+            host_sf, host_ref_sf,
+            "dual_nvfp4_mxfp8 sf payload diverged from dual_mxfp8(dequant_nvfp4) (m={m}, H={n_heads}, topk={topk})"
+        );
+
+        let mla_ref = MlaDualNvfp4Ref {
+            q_bf16: &q_bf16,
+            win_kv_bf16: &win_kv_bf16,
+            comp_kv_deq: &comp_deq,
+            seq_slots: &seq_slots,
+            attn_sink: &attn_sink,
+            topk_idxs: &topk_idxs,
+            cos_sin: &cos_sin,
+            pos_ids: &pos_ids,
+            n_heads,
+            window_size: WINDOW_SIZE,
+            max_comp_len: MAX_COMP_LEN,
+            topk,
+            softmax_scale,
+        };
+
+        // Check representative tokens (all tokens when m <= 16, strided + boundaries for m=32, 64)
+        let toks_to_check: Vec<usize> = if m <= 16 {
+            (0..m).collect()
+        } else {
+            vec![0, 1, 5, 15, 16, m / 2, m - 2, m - 1]
+        };
+
+        let mut min_cos_bf16 = f64::INFINITY;
+        let mut max_err_bf16 = 0.0f32;
+        let mut min_cos_fp8_vs_fp32 = f64::INFINITY;
+        let mut max_err_fp8_vs_fp32 = 0.0f32;
+        let mut min_cos_fp8_vs_mxfp8 = f64::INFINITY;
+        let mut max_err_fp8_vs_mxfp8 = 0.0f32;
+
+        for &tok in &toks_to_check {
+            for head in 0..n_heads {
+                let ref_row = mla_dual_nvfp4_cpu_ref_row(&mla_ref, tok, head);
+
+                // BF16 output check
+                let bf_off = (tok * n_heads + head) * HEAD_DIM;
+                let mut got_bf_row = [0.0f32; HEAD_DIM];
+                for (dst, &bits) in got_bf_row
+                    .iter_mut()
+                    .zip(&host_o_bf16[bf_off..bf_off + HEAD_DIM])
+                {
+                    let v = bf16::from_bits(bits).to_f32();
+                    assert!(
+                        v.is_finite(),
+                        "dual_nvfp4_bf16 non-finite (m={m}, H={n_heads}, topk={topk}, tok={tok}, h={head})"
+                    );
+                    *dst = v;
+                }
+                let (cos_b, err_b) = verify_mla_row_metrics(&got_bf_row, &ref_row);
+                min_cos_bf16 = min_cos_bf16.min(cos_b);
+                max_err_bf16 = max_err_bf16.max(err_b);
+
+                // Grouped MXFP8 output check (dequantized back to FP32)
+                let grp = head / heads_per_g;
+                let h_in_g = head % heads_per_g;
+                let mut got_fp8_row = [0.0f32; HEAD_DIM];
+                for (dim, dst) in got_fp8_row.iter_mut().enumerate() {
+                    let col = h_in_g * HEAD_DIM + dim;
+                    let fp8_b = host_fp8[grp * group_fp8_bytes + tok * group_in_dim + col];
+                    let sf_idx = ref_mla_swizzle_sf_idx(tok, col / 32, pad_k);
+                    let sf_b = host_sf[grp * group_scale_bytes + sf_idx];
+                    let v = ref_fp8_e4m3fn_decode(fp8_b) * ref_ue8m0_to_f32(sf_b);
+                    assert!(
+                        v.is_finite(),
+                        "dual_nvfp4_mxfp8 non-finite (m={m}, H={n_heads}, topk={topk}, tok={tok}, h={head})"
+                    );
+                    *dst = v;
+                }
+                let (cos_f32, err_f32) = verify_mla_row_metrics(&got_fp8_row, &ref_row);
+                min_cos_fp8_vs_fp32 = min_cos_fp8_vs_fp32.min(cos_f32);
+                max_err_fp8_vs_fp32 = max_err_fp8_vs_fp32.max(err_f32);
+
+                // Also compare against MXFP8-quantized CPU FP32 reference.
+                let mut ref_mxfp8_row = [0.0f32; HEAD_DIM];
+                for (blk_idx, blk_vals) in ref_row.as_chunks::<32>().0.iter().enumerate() {
+                    let amax = blk_vals
+                        .iter()
+                        .copied()
+                        .map(f32::abs)
+                        .fold(0.0f32, f32::max)
+                        .max(1e-4f32);
+                    let scaled = amax * (1.0f32 / 448.0f32);
+                    let bits = scaled.to_bits();
+                    let raw_exponent =
+                        i32::try_from((bits >> 23) & 0xFF).expect("8-bit exp fits i32");
+                    let unbiased_exp = raw_exponent - 127 + i32::from((bits & 0x7F_FFFF) != 0);
+                    let ue8m0 = u8::try_from((unbiased_exp + 127).clamp(1, 254))
+                        .expect("clamped ue8m0 fits u8");
+                    let inv_s = f32::from_bits((254u32 - u32::from(ue8m0)) << 23);
+                    let s_f32 = ref_ue8m0_to_f32(ue8m0);
+                    for (j, &v) in blk_vals.iter().enumerate() {
+                        let q_in = (v * inv_s).clamp(-448.0, 448.0);
+                        let (mag_code, _) = ref_f32_to_fp8_e4m3fn_pos(q_in.abs());
+                        let fp8_code = if q_in.is_sign_negative() {
+                            mag_code | 0x80
+                        } else {
+                            mag_code
+                        };
+                        ref_mxfp8_row[blk_idx * 32 + j] = ref_fp8_e4m3fn_decode(fp8_code) * s_f32;
+                    }
+                }
+                let (cos_mxfp8, err_mxfp8) = verify_mla_row_metrics(&got_fp8_row, &ref_mxfp8_row);
+                min_cos_fp8_vs_mxfp8 = min_cos_fp8_vs_mxfp8.min(cos_mxfp8);
+                max_err_fp8_vs_mxfp8 = max_err_fp8_vs_mxfp8.max(err_mxfp8);
+            }
+        }
+
+        assert!(
+            min_cos_bf16 >= 0.9999,
+            "dual_nvfp4_bf16 cosine too low (m={m}, H={n_heads}, topk={topk}): min_cos={min_cos_bf16:.6}, max_err={max_err_bf16:.5}"
+        );
+        assert!(
+            max_err_bf16 <= 2e-2,
+            "dual_nvfp4_bf16 max_abs_err too high (m={m}, H={n_heads}, topk={topk}): max_err={max_err_bf16:.5}, min_cos={min_cos_bf16:.6}"
+        );
+        // `host_fp8`/`host_sf` are already verified BIT-EXACT against `dual_mxfp8(dequant_nvfp4)` above.
+        // Against unquantized CPU FP32 ref, 3-mantissa-bit FP8 E4M3FN quantization noise (up to 6.25%
+        // = 0.5 ULP, e.g. 0.03125 on |v| ~ 0.5 from blk_gain=1.5) bounds `cos >= 0.999` and
+        // `max_err <= 4e-2`; against MXFP8-quantized CPU FP64 ref, occasional 1-ULP midpoint flips
+        // bound `cos >= 0.9995` and `max_err <= 6.5e-2`.
+        assert!(
+            min_cos_fp8_vs_fp32 >= 0.999,
+            "dual_nvfp4_mxfp8 vs CPU FP32 cosine too low (m={m}, H={n_heads}, topk={topk}): min_cos={min_cos_fp8_vs_fp32:.6}, max_err={max_err_fp8_vs_fp32:.5}"
+        );
+        assert!(
+            max_err_fp8_vs_fp32 <= 4e-2,
+            "dual_nvfp4_mxfp8 vs CPU FP32 max_abs_err too high (m={m}, H={n_heads}, topk={topk}): max_err={max_err_fp8_vs_fp32:.5}, min_cos={min_cos_fp8_vs_fp32:.6}"
+        );
+        assert!(
+            min_cos_fp8_vs_mxfp8 >= 0.9995,
+            "dual_nvfp4_mxfp8 vs CPU MXFP8 cosine too low (m={m}, H={n_heads}, topk={topk}): min_cos={min_cos_fp8_vs_mxfp8:.6}, max_err={max_err_fp8_vs_mxfp8:.5}"
+        );
+        assert!(
+            max_err_fp8_vs_mxfp8 <= 6.5e-2,
+            "dual_nvfp4_mxfp8 vs CPU MXFP8 max_abs_err too high (m={m}, H={n_heads}, topk={topk}): max_err={max_err_fp8_vs_mxfp8:.5}, min_cos={min_cos_fp8_vs_mxfp8:.6}"
+        );
+    }
+
+    #[test]
+    fn test_mla_dual_nvfp4_parity_and_mixed_window() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // Cover every active SM120 dispatch path:
+        // - topk=128, m=1,6, H=64 -> splitkv_64h_stage1 (mxfp8) + splitkv_stage1 (bf16)
+        // - topk=64, m=1,6,16, H=16,64 -> splitkv_stage1
+        // - topk=64, m=32, H=16,64 -> fused WG=1
+        // - topk=64, m=64, H=64 -> fused WG=2
+        // - topk=16, m=1,16, H=16 -> warp_split & 1warp fallback kernels
+        let cases: &[(usize, usize, usize)] = &[
+            (1, 16, 64),
+            (1, 64, 128),
+            (6, 16, 64),
+            (6, 64, 128),
+            (16, 16, 64),
+            (16, 64, 64),
+            (32, 16, 64),
+            (32, 64, 64),
+            (64, 16, 64),
+            (64, 64, 64),
+            (1, 16, 16),
+            (16, 16, 16),
+        ];
+        for (idx, &(m, n_heads, topk)) in cases.iter().enumerate() {
+            let seed = u64::try_from(idx + 1).expect("case index fits u64") * 7_919;
+            verify_mla_dual_nvfp4_case(&stream, m, n_heads, topk, seed);
+        }
     }
 }
