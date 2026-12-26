@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -663,12 +664,12 @@ struct LtDiskCache {
         std::string dir = std::string(home) + "/.cache/deepseek-scratch";
         mkdir((std::string(home) + "/.cache").c_str(), 0755);
         mkdir(dir.c_str(), 0755);
-        path = dir + "/cublaslt-sm120-v1.bin";
+        path = dir + "/cublaslt-sm120-v2.bin";
         FILE* f = fopen(path.c_str(), "rb");
         if (!f) return;
         char magic[8];
         uint32_t ver = 0, cnt = 0;
-        if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "DSLTALG2", 8) == 0
+        if (fread(magic, 1, 8, f) == 8 && memcmp(magic, "DSLTALG3", 8) == 0
             && fread(&ver, sizeof(ver), 1, f) == 1
             && ver == static_cast<uint32_t>(cublasLtGetVersion())
             && fread(&cnt, sizeof(cnt), 1, f) == 1
@@ -684,10 +685,13 @@ struct LtDiskCache {
 
     void save() const {
         if (path.empty() || map.empty()) return;
-        std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()));
+        static std::atomic<uint64_t> g_save_seq{0};
+        uint64_t seq = g_save_seq.fetch_add(1, std::memory_order_relaxed);
+        std::string tmp = path + ".tmp." + std::to_string(static_cast<long>(getpid()))
+            + "." + std::to_string(static_cast<unsigned long long>(seq));
         FILE* f = fopen(tmp.c_str(), "wb");
         if (!f) return;
-        const char magic[8] = {'D','S','L','T','A','L','G','2'};
+        const char magic[8] = {'D','S','L','T','A','L','G','3'};
         uint32_t ver = static_cast<uint32_t>(cublasLtGetVersion());
         uint32_t cnt = static_cast<uint32_t>(map.size());
         bool ok = fwrite(magic, 1, 8, f) == 8
@@ -793,9 +797,24 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
             have_cached = true;
         }
     }
+    auto get_algo_red = [](const cublasLtMatmulAlgo_t& algo) -> uint32_t {
+        uint32_t red = CUBLASLT_REDUCTION_SCHEME_NONE;
+        size_t red_sz = sizeof(red);
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red), &red_sz);
+        return red;
+    };
+    auto get_algo_sk = [](const cublasLtMatmulAlgo_t& algo) -> int32_t {
+        int32_t sk = 1;
+        size_t sk_sz = sizeof(sk);
+        cublasLtMatmulAlgoConfigGetAttribute(
+            &algo, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk), &sk_sz);
+        return sk;
+    };
     if (have_cached) {
         cublasLtMatmulHeuristicResult_t chk{};
-        if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cached_algo, &chk) == CUBLAS_STATUS_SUCCESS
+        if (get_algo_red(cached_algo) != CUBLASLT_REDUCTION_SCHEME_INPLACE
+            && cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cached_algo, &chk) == CUBLAS_STATUS_SUCCESS
             && chk.workspaceSize <= ws_bytes) {
             if (cap_pre != cudaStreamCaptureStatusNone) {
                 *ok = true;
@@ -817,7 +836,7 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
     cublasLtMatmulPreferenceCreate(&pref);
     cublasLtMatmulPreferenceSetAttribute(
         pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-    constexpr int MAX_CANDS = 32;
+    constexpr int MAX_CANDS = 64;
     cublasLtMatmulHeuristicResult_t heurs[MAX_CANDS];
     int ret = 0;
     auto hst = cublasLtMatmulAlgoGetHeuristic(
@@ -829,30 +848,55 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
         return empty;
     }
     *ok = true;
-    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-    cudaStreamIsCapturing(st, &cap);
-    if (ret == 1 || cap != cudaStreamCaptureStatusNone) {
-        return heurs[0].algo;
-    }
 
-    // Low-noise deterministic SM103 micro-autotune (6 warmup, 32 timed iters for B<=16;
-    // fast top-8 heuristic scan with 2 warmup + 6 timed iters for large prefill M>16!).
-    cudaEvent_t ev0, ev1;
-    cudaEventCreate(&ev0);
-    cudaEventCreate(&ev1);
     uint64_t c_cols = 0;
     size_t c_cols_sz = sizeof(c_cols);
     cublasLtMatrixLayoutGetAttribute(lC, CUBLASLT_MATRIX_LAYOUT_COLS, &c_cols, c_cols_sz, &c_cols_sz);
-    const bool large_m = (c_cols > 16);
+    const bool large_m = (c_cols > 32);
     const bool is_pow2 = (c_cols > 0) && ((c_cols & (c_cols - 1)) == 0);
-    if (large_m && !is_pow2) {
-        // Arbitrary non-pow2 prefill tail strip (e.g. M=725 or M=885): pick the top valid SM103
-        // heuristic directly with zero micro-autotune latency and zero disk-cache bloat.
-        cudaEventDestroy(ev0);
-        cudaEventDestroy(ev1);
+    const bool is_decode_bucket = (c_cols <= 8) || (c_cols == 12) || (c_cols == 16)
+        || (c_cols == 18) || (c_cols == 24) || (c_cols == 30) || (c_cols == 32);
+    const bool skip_autotune = large_m ? !is_pow2 : !is_decode_bucket;
+
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(st, &cap);
+    if (cap != cudaStreamCaptureStatusNone || (ret == 1 && large_m)) {
+        for (int i = 0; i < ret; ++i) {
+            if (heurs[i].state != CUBLAS_STATUS_SUCCESS || heurs[i].workspaceSize > ws_bytes) continue;
+            if (get_algo_red(heurs[i].algo) != CUBLASLT_REDUCTION_SCHEME_INPLACE) {
+                return heurs[i].algo;
+            }
+        }
+        // Host-only deterministic rewrite fallback (100% CUDA-Graph capture safe):
+        // try sk=1 (NONE) or sk=2 (COMPUTE_TYPE) instead of ever leaking INPLACE or invalid workspace.
+        static const int cap_fallback_sk[] = {1, 2};
+        for (int i = 0; i < ret; ++i) {
+            if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            for (int sk : cap_fallback_sk) {
+                cublasLtMatmulAlgo_t cand = heurs[i].algo;
+                cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+                uint32_t red = (sk > 1) ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE : CUBLASLT_REDUCTION_SCHEME_NONE;
+                cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cand, &chk) == CUBLAS_STATUS_SUCCESS
+                    && chk.workspaceSize <= ws_bytes
+                    && get_algo_red(cand) != CUBLASLT_REDUCTION_SCHEME_INPLACE) {
+                    return cand;
+                }
+            }
+        }
+        *ok = false;
+        cublasLtMatmulAlgo_t empty{};
+        return empty;
+    }
+
+    if (skip_autotune) {
+        // Arbitrary non-bucket prompt/tail strip (e.g. M=17, 23, 51, 725): pick the top valid SM120
+        // deterministic heuristic directly with zero micro-autotune latency and zero disk-cache bloat.
         float a1 = 1.0f, b0 = 0.0f;
         for (int i = 0; i < ret; ++i) {
             if (heurs[i].state != CUBLAS_STATUS_SUCCESS || heurs[i].workspaceSize > ws_bytes) continue;
+            if (get_algo_red(heurs[i].algo) == CUBLASLT_REDUCTION_SCHEME_INPLACE) continue;
             if (cublasLtMatmul(
                     handle, desc, &a1, A, lA, B, lB, &b0, C, lC, C, lC,
                     &heurs[i].algo, ws, ws_bytes, st) == CUBLAS_STATUS_SUCCESS) {
@@ -860,13 +904,45 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
             }
             cudaGetLastError();
         }
+        static const int strip_fallback_sk[] = {1, 2};
+        for (int i = 0; i < ret; ++i) {
+            if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            for (int sk : strip_fallback_sk) {
+                cublasLtMatmulAlgo_t cand = heurs[i].algo;
+                cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+                uint32_t red = (sk > 1) ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE : CUBLASLT_REDUCTION_SCHEME_NONE;
+                cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cand, &chk) == CUBLAS_STATUS_SUCCESS
+                    && chk.workspaceSize <= ws_bytes
+                    && get_algo_red(cand) != CUBLASLT_REDUCTION_SCHEME_INPLACE) {
+                    if (cublasLtMatmul(
+                            handle, desc, &a1, A, lA, B, lB, &b0, C, lC, C, lC,
+                            &cand, ws, ws_bytes, st) == CUBLAS_STATUS_SUCCESS) {
+                        return cand;
+                    }
+                    cudaGetLastError();
+                }
+            }
+        }
         *ok = false;
-        return heurs[0].algo;
+        cublasLtMatmulAlgo_t empty{};
+        return empty;
     }
-    const float hyst = (c_cols <= 6) ? 0.95f : 0.985f;
-    const int n_warmup = large_m ? 2 : 5;
-    const int n_iters = large_m ? 6 : 32;
-    const int max_heur_eval = large_m ? min(ret, 8) : ret;
+
+    // Low-noise deterministic SM120 micro-autotune:
+    // - Decode (c_cols <= 64): 6 warmup + 40 timed iters, hyst = 0.992f, top-24 heuristics +
+    //   top-8 splitK sweep {1, 2, 3, 4, 6, 8} (explicitly racing sk=1 NONE vs splitK COMPUTE_TYPE,
+    //   NEVER INPLACE) + up to 16 extra tail non-splitK heuristics from MAX_CANDS=64.
+    // - Pow2 prefill (c_cols > 64): fast top-8 heuristic scan with 2 warmup + 6 timed iters.
+    cudaEvent_t ev0, ev1;
+    cudaEventCreate(&ev0);
+    cudaEventCreate(&ev1);
+    const float hyst = large_m ? 0.985f : 0.992f;
+    const int n_warmup = large_m ? 2 : 6;
+    const int n_iters = large_m ? 6 : 40;
+    const int max_heur_eval = large_m ? min(ret, 8) : min(ret, 24);
+    const int max_tail_nosk_eval = 16;
     float best_ms = 1e30f;
     bool found_valid = false;
     cublasLtMatmulAlgo_t best_algo = heurs[0].algo;
@@ -875,11 +951,15 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
         auto st0 = cublasLtMatmul(
             handle, desc, &alpha, A, lA, B, lB, &beta, C, lC, C, lC,
             &cand, ws, ws_bytes, st);
-        if (st0 != CUBLAS_STATUS_SUCCESS) return;
+        if (st0 != CUBLAS_STATUS_SUCCESS) {
+            cudaGetLastError();
+            return;
+        }
         for (int w = 0; w < n_warmup; ++w) {
             if (cublasLtMatmul(
                     handle, desc, &alpha, A, lA, B, lB, &beta, C, lC, C, lC,
                     &cand, ws, ws_bytes, st) != CUBLAS_STATUS_SUCCESS) {
+                cudaGetLastError();
                 return;
             }
         }
@@ -888,13 +968,20 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
             if (cublasLtMatmul(
                     handle, desc, &alpha, A, lA, B, lB, &beta, C, lC, C, lC,
                     &cand, ws, ws_bytes, st) != CUBLAS_STATUS_SUCCESS) {
+                cudaGetLastError();
                 return;
             }
         }
         cudaEventRecord(ev1, st);
-        if (cudaEventSynchronize(ev1) != cudaSuccess) return;
+        if (cudaEventSynchronize(ev1) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
         float ms = 1e30f;
-        if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) return;
+        if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) {
+            cudaGetLastError();
+            return;
+        }
         if (!found_valid || ms < best_ms * hyst) {
             best_ms = ms;
             best_algo = cand;
@@ -902,20 +989,59 @@ static cublasLtMatmulAlgo_t select_best_lt_algo(
         }
     };
     static const int splitk_vals[] = {1, 2, 3, 4, 6, 8};
+    int heur_valid_idx = 0;
+    int tail_nosk_evals = 0;
     for (int i = 0; i < ret; ++i) {
-        if (i >= max_heur_eval && found_valid) break;
         if (heurs[i].state != CUBLAS_STATUS_SUCCESS || heurs[i].workspaceSize > ws_bytes) continue;
-        eval_algo(heurs[i].algo);
-        if (!large_m && i < 4) {
+        const uint32_t h_red = get_algo_red(heurs[i].algo);
+        const int32_t h_sk = get_algo_sk(heurs[i].algo);
+
+        if (heur_valid_idx >= max_heur_eval && found_valid) {
+            if (large_m || tail_nosk_evals >= max_tail_nosk_eval) break;
+            if (h_sk > 1 || h_red == CUBLASLT_REDUCTION_SCHEME_INPLACE) continue;
+            ++tail_nosk_evals;
+            eval_algo(heurs[i].algo);
+            continue;
+        }
+
+        const int cur_valid_idx = heur_valid_idx++;
+        if (h_red != CUBLASLT_REDUCTION_SCHEME_INPLACE) {
+            eval_algo(heurs[i].algo);
+        }
+        if (!large_m && cur_valid_idx < 8) {
             for (int sk : splitk_vals) {
+                uint32_t red = (sk > 1)
+                    ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                    : CUBLASLT_REDUCTION_SCHEME_NONE;
+                if (sk == h_sk && red == h_red) continue;
                 cublasLtMatmulAlgo_t cand = heurs[i].algo;
                 cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
-                uint32_t red = (sk > 1) ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE : CUBLASLT_REDUCTION_SCHEME_NONE;
                 cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
                 cublasLtMatmulHeuristicResult_t chk{};
                 if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cand, &chk) == CUBLAS_STATUS_SUCCESS
                     && chk.workspaceSize <= ws_bytes) {
                     eval_algo(cand);
+                }
+            }
+        }
+    }
+    if (!found_valid) {
+        // Defensive fallback if every returned heuristic had INPLACE reduction: force deterministic sk=1/2.
+        static const int fallback_sk[] = {1, 2};
+        for (int i = 0; i < ret && !found_valid; ++i) {
+            if (heurs[i].state != CUBLAS_STATUS_SUCCESS) continue;
+            for (int sk : fallback_sk) {
+                cublasLtMatmulAlgo_t cand = heurs[i].algo;
+                uint32_t red = (sk > 1)
+                    ? CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE
+                    : CUBLASLT_REDUCTION_SCHEME_NONE;
+                cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &sk, sizeof(sk));
+                cublasLtMatmulAlgoConfigSetAttribute(&cand, CUBLASLT_ALGO_CONFIG_REDUCTION_SCHEME, &red, sizeof(red));
+                cublasLtMatmulHeuristicResult_t chk{};
+                if (cublasLtMatmulAlgoCheck(handle, desc, lA, lB, lC, lC, &cand, &chk) == CUBLAS_STATUS_SUCCESS
+                    && chk.workspaceSize <= ws_bytes) {
+                    eval_algo(cand);
+                    if (found_valid) break;
                 }
             }
         }
@@ -1381,6 +1507,10 @@ int ds_cublaslt_bf16_gemm_f32(
     int k,
     ds_stream_t stream) {
     if (m <= 0 || n <= 0) return 0;
+    if (((m <= 32 && n <= 128) || (m <= 16 && n <= 512)) && k >= 256 && (k & 7) == 0
+        && (((reinterpret_cast<uintptr_t>(a_bf16) | reinterpret_cast<uintptr_t>(b_bf16)) & 15u) == 0)) {
+        return ds_bf16_small_n_gemm_f32(a_bf16, b_bf16, c_f32, m, n, k, stream);
+    }
     lt_ctx().ensure_init();
     auto st = static_cast<cudaStream_t>(stream);
     size_t ws_sz = (m <= 16) ? lt_ctx().ws_bytes : lt_ctx().ws_bytes_large_bf16;

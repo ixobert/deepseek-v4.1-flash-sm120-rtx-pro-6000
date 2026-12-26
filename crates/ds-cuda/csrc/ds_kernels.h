@@ -627,6 +627,15 @@ int ds_bf16_gemm_f32(
     int k,
     ds_stream_t stream);
 
+int ds_bf16_small_n_gemm_f32(
+    const uint16_t* a_bf16, // [M, K] BF16 (16-byte aligned, M <= 32, K >= 256, K % 8 == 0)
+    const uint16_t* b_bf16, // [N, K] BF16 (16-byte aligned, N <= 512)
+    float* c_f32,           // [M, N] F32
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream);
+
 int ds_grouped_wo_a_fp8_bf16(
     const uint16_t* o_bf16,    // [M, o_groups, group_in_dim] (M, 8, 4096)
     const uint8_t* wo_a_fp8,   // [o_groups * o_lora_rank, group_in_dim] (8192, 4096)

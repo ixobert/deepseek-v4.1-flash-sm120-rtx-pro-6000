@@ -5331,6 +5331,288 @@ __global__ void bf16_gemm_f32_hfma2_kernel(
 }
 
 // =============================================================================
+// 5b. Native SM120 Zero-Spill BF16 x BF16 -> F32 Small-M/Small-N GEMM (M<=32, N<=512)
+// Eliminates Ampere cutlass_80_wmma fallbacks (indexer_weights_proj N=32 K=5120,
+// indexer_wk N=128 K=512) and cuBLASLt splitKreduce overhead (comp_wkv/wgate N=512 K=5120,
+// moe_gate_proj N=384 K=5120, dspark_batch_gate N=128 K=5120).
+// 100% deterministic (fixed reduction trees, zero atomics, zero workspace), CUDA-Graph safe,
+// exact IEEE-754 FP32 accumulation via native SM120 mul.rn.f32x2 / fma.rn.f32x2.
+// =============================================================================
+__device__ __forceinline__ float2 bf162_u32_to_float2(uint32_t u) {
+    return __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u));
+}
+
+// K < 1024 (e.g. indexer_wk N=128, K=512 -> k8=64 -> 1 single uint4 load per thread!)
+template <int M_TILE, bool EXACT_M>
+__global__ void __launch_bounds__(64, 8) bf16_small_n_64t_f32_kernel(
+    const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ b,
+    float* __restrict__ c,
+    int m,
+    int n,
+    int k) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int m_base = EXACT_M ? 0 : (static_cast<int>(blockIdx.y) * M_TILE);
+    if (row >= n) return;
+    if constexpr (!EXACT_M) {
+        if (m_base >= m) return;
+    }
+    const int rows_here = EXACT_M ? M_TILE : min(M_TILE, m - m_base);
+    const int tid = static_cast<int>(threadIdx.x); // 0..63 (2 warps)
+    const int warp = tid >> 5;                     // 0..1
+    const int lane = tid & 31;                     // 0..31
+    const int k8 = k >> 3;
+
+    const uint4* br = reinterpret_cast<const uint4*>(b + static_cast<size_t>(row) * k);
+    const uint4* a4_base = reinterpret_cast<const uint4*>(a + static_cast<size_t>(m_base) * k);
+
+    float acc[M_TILE];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) acc[mi] = 0.0f;
+
+    for (int i = tid; i < k8; i += 64) {
+        const uint4 bv = ld128_na(br + i);
+        const float2 bf0 = bf162_u32_to_float2(bv.x);
+        const float2 bf1 = bf162_u32_to_float2(bv.y);
+        const float2 bf2 = bf162_u32_to_float2(bv.z);
+        const float2 bf3 = bf162_u32_to_float2(bv.w);
+#pragma unroll
+        for (int mi = 0; mi < M_TILE; ++mi) {
+            if (EXACT_M || mi < rows_here) {
+                const uint4 av = __ldg(a4_base + static_cast<size_t>(mi) * k8 + i);
+                float2 p = nr_mul_f32x2(bf162_u32_to_float2(av.x), bf0);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.y), bf1, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.z), bf2, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.w), bf3, p);
+                acc[mi] += p.x + p.y;
+            }
+        }
+    }
+
+    __shared__ float s_w[M_TILE][2];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        if (EXACT_M || mi < rows_here) {
+            const float v = warp_reduce_sum(acc[mi]);
+            if (lane == 0) s_w[mi][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (warp == 0 && lane < rows_here) {
+        c[static_cast<size_t>(m_base + lane) * n + row] = s_w[lane][0] + s_w[lane][1];
+    }
+}
+
+// K == 5120, small grid (n * ceil(m/8) <= 256; e.g. indexer_weights_proj N=32 K=5120,
+// dspark_batch_gate N=128 K=5120 for M<=16): 640t = 20 warps/CTA -> 1 single uint4 load/thread!
+template <int M_TILE, bool EXACT_M>
+__global__ void __launch_bounds__(640, 1) bf16_small_n_640t_5120_f32_kernel(
+    const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ b,
+    float* __restrict__ c,
+    int m,
+    int n) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int m_base = EXACT_M ? 0 : (static_cast<int>(blockIdx.y) * M_TILE);
+    if (row >= n) return;
+    if constexpr (!EXACT_M) {
+        if (m_base >= m) return;
+    }
+    const int rows_here = EXACT_M ? M_TILE : min(M_TILE, m - m_base);
+    const int tid = static_cast<int>(threadIdx.x); // 0..639 (20 warps = exact k8 for K=5120)
+    const int warp = tid >> 5;                     // 0..19
+    const int lane = tid & 31;                     // 0..31
+
+    const uint4* br = reinterpret_cast<const uint4*>(b + static_cast<size_t>(row) * 5120);
+    const uint4* a4_base = reinterpret_cast<const uint4*>(a + static_cast<size_t>(m_base) * 5120);
+
+    const uint4 bv = ld128_na(br + tid);
+    const float2 bf0 = bf162_u32_to_float2(bv.x);
+    const float2 bf1 = bf162_u32_to_float2(bv.y);
+    const float2 bf2 = bf162_u32_to_float2(bv.z);
+    const float2 bf3 = bf162_u32_to_float2(bv.w);
+
+    float acc[M_TILE];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        if (EXACT_M || mi < rows_here) {
+            const uint4 av = __ldg(a4_base + static_cast<size_t>(mi) * 640 + tid);
+            float2 p = nr_mul_f32x2(bf162_u32_to_float2(av.x), bf0);
+            p = nr_fma_f32x2(bf162_u32_to_float2(av.y), bf1, p);
+            p = nr_fma_f32x2(bf162_u32_to_float2(av.z), bf2, p);
+            p = nr_fma_f32x2(bf162_u32_to_float2(av.w), bf3, p);
+            acc[mi] = p.x + p.y;
+        } else {
+            acc[mi] = 0.0f;
+        }
+    }
+
+    __shared__ float s_w[M_TILE][20];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        if (EXACT_M || mi < rows_here) {
+            const float v = warp_reduce_sum(acc[mi]);
+            if (lane == 0) s_w[mi][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (warp < rows_here) {
+        float v = (lane < 20) ? s_w[warp][lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) {
+            c[static_cast<size_t>(m_base + warp) * n + row] = v;
+        }
+    }
+}
+
+// K == 5120, wider grid (e.g. comp_wkv/comp_wgate N=512 K=5120, moe_gate N=384 K=5120):
+// 320t = 10 warps/CTA -> exact 2-pass unrolled (100% lane util), both weight loads issued upfront!
+template <int M_TILE, bool EXACT_M>
+__global__ void __launch_bounds__(320, 2) bf16_small_n_320t_5120_f32_kernel(
+    const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ b,
+    float* __restrict__ c,
+    int m,
+    int n) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int m_base = EXACT_M ? 0 : (static_cast<int>(blockIdx.y) * M_TILE);
+    if (row >= n) return;
+    if constexpr (!EXACT_M) {
+        if (m_base >= m) return;
+    }
+    const int rows_here = EXACT_M ? M_TILE : min(M_TILE, m - m_base);
+    const int tid = static_cast<int>(threadIdx.x); // 0..319 (10 warps)
+    const int warp = tid >> 5;                     // 0..9
+    const int lane = tid & 31;                     // 0..31
+
+    const uint4* br = reinterpret_cast<const uint4*>(b + static_cast<size_t>(row) * 5120);
+    const uint4* a4_base = reinterpret_cast<const uint4*>(a + static_cast<size_t>(m_base) * 5120);
+
+    const uint4 bv0 = ld128_na(br + tid);
+    const uint4 bv1 = ld128_na(br + tid + 320);
+
+    float acc[M_TILE];
+    {
+        const float2 bf0 = bf162_u32_to_float2(bv0.x);
+        const float2 bf1 = bf162_u32_to_float2(bv0.y);
+        const float2 bf2 = bf162_u32_to_float2(bv0.z);
+        const float2 bf3 = bf162_u32_to_float2(bv0.w);
+#pragma unroll
+        for (int mi = 0; mi < M_TILE; ++mi) {
+            if (EXACT_M || mi < rows_here) {
+                const uint4 av = __ldg(a4_base + static_cast<size_t>(mi) * 640 + tid);
+                float2 p = nr_mul_f32x2(bf162_u32_to_float2(av.x), bf0);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.y), bf1, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.z), bf2, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.w), bf3, p);
+                acc[mi] = p.x + p.y;
+            } else {
+                acc[mi] = 0.0f;
+            }
+        }
+    }
+    {
+        const float2 bf0 = bf162_u32_to_float2(bv1.x);
+        const float2 bf1 = bf162_u32_to_float2(bv1.y);
+        const float2 bf2 = bf162_u32_to_float2(bv1.z);
+        const float2 bf3 = bf162_u32_to_float2(bv1.w);
+#pragma unroll
+        for (int mi = 0; mi < M_TILE; ++mi) {
+            if (EXACT_M || mi < rows_here) {
+                const uint4 av = __ldg(a4_base + static_cast<size_t>(mi) * 640 + (tid + 320));
+                float2 p = nr_mul_f32x2(bf162_u32_to_float2(av.x), bf0);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.y), bf1, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.z), bf2, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.w), bf3, p);
+                acc[mi] += p.x + p.y;
+            }
+        }
+    }
+
+    __shared__ float s_w[M_TILE][10];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        if (EXACT_M || mi < rows_here) {
+            const float v = warp_reduce_sum(acc[mi]);
+            if (lane == 0) s_w[mi][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (warp < rows_here) {
+        float v = (lane < 10) ? s_w[warp][lane] : 0.0f;
+        v = warp_reduce_sum(v);
+        if (lane == 0) {
+            c[static_cast<size_t>(m_base + warp) * n + row] = v;
+        }
+    }
+}
+
+// General K >= 1024 (K != 5120, K % 8 == 0): 256t = 8 warps/CTA
+template <int M_TILE, bool EXACT_M>
+__global__ void __launch_bounds__(256, 4) bf16_small_n_256t_f32_kernel(
+    const uint16_t* __restrict__ a,
+    const uint16_t* __restrict__ b,
+    float* __restrict__ c,
+    int m,
+    int n,
+    int k) {
+    const int row = static_cast<int>(blockIdx.x);
+    const int m_base = EXACT_M ? 0 : (static_cast<int>(blockIdx.y) * M_TILE);
+    if (row >= n) return;
+    if constexpr (!EXACT_M) {
+        if (m_base >= m) return;
+    }
+    const int rows_here = EXACT_M ? M_TILE : min(M_TILE, m - m_base);
+    const int tid = static_cast<int>(threadIdx.x); // 0..255 (8 warps)
+    const int warp = tid >> 5;                     // 0..7
+    const int lane = tid & 31;                     // 0..31
+    const int k8 = k >> 3;
+
+    const uint4* br = reinterpret_cast<const uint4*>(b + static_cast<size_t>(row) * k);
+    const uint4* a4_base = reinterpret_cast<const uint4*>(a + static_cast<size_t>(m_base) * k);
+
+    float acc[M_TILE];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) acc[mi] = 0.0f;
+
+    for (int i = tid; i < k8; i += 256) {
+        const uint4 bv = ld128_na(br + i);
+        const float2 bf0 = bf162_u32_to_float2(bv.x);
+        const float2 bf1 = bf162_u32_to_float2(bv.y);
+        const float2 bf2 = bf162_u32_to_float2(bv.z);
+        const float2 bf3 = bf162_u32_to_float2(bv.w);
+#pragma unroll
+        for (int mi = 0; mi < M_TILE; ++mi) {
+            if (EXACT_M || mi < rows_here) {
+                const uint4 av = __ldg(a4_base + static_cast<size_t>(mi) * k8 + i);
+                float2 p = nr_mul_f32x2(bf162_u32_to_float2(av.x), bf0);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.y), bf1, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.z), bf2, p);
+                p = nr_fma_f32x2(bf162_u32_to_float2(av.w), bf3, p);
+                acc[mi] += p.x + p.y;
+            }
+        }
+    }
+
+    __shared__ float s_w[M_TILE][8];
+#pragma unroll
+    for (int mi = 0; mi < M_TILE; ++mi) {
+        if (EXACT_M || mi < rows_here) {
+            const float v = warp_reduce_sum(acc[mi]);
+            if (lane == 0) s_w[mi][warp] = v;
+        }
+    }
+    __syncthreads();
+    if (warp < rows_here) {
+        float v = (lane < 8) ? s_w[warp][lane] : 0.0f;
+        v = subwarp_reduce_sum<8>(v);
+        if (lane == 0) {
+            c[static_cast<size_t>(m_base + warp) * n + row] = v;
+        }
+    }
+}
+
+// =============================================================================
 // 6. Bank-Free 100%-Coalesced SM103 __hfma2 Multi-M Grouped wo_a FP8
 // =============================================================================
 template <int M_TILE>
@@ -6431,6 +6713,52 @@ int ds_bf16_gemm_f32(
         bf16_gemm_f32_hfma2_kernel<8><<<dim3(gx, gy), WARPS_PER_BLOCK * 32, 0, st>>>(
             a_bf16, b_bf16, c_f32, m, n, k);
     }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int ds_bf16_small_n_gemm_f32(
+    const uint16_t* a_bf16,
+    const uint16_t* b_bf16,
+    float* c_f32,
+    int m,
+    int n,
+    int k,
+    ds_stream_t stream) {
+    if (m <= 0 || n <= 0) return 0;
+    const uintptr_t addr_or = reinterpret_cast<uintptr_t>(a_bf16) | reinterpret_cast<uintptr_t>(b_bf16);
+    if (m > 32 || n > 512 || k < 256 || (k & 7) != 0 || (addr_or & 15u) != 0) {
+        return ds_bf16_gemm_f32(a_bf16, b_bf16, c_f32, m, n, k, stream);
+    }
+    auto st = static_cast<cudaStream_t>(stream);
+    const unsigned int un = static_cast<unsigned int>(n);
+    const unsigned int gy = static_cast<unsigned int>((m + 7) >> 3);
+
+#define DS_LAUNCH_BF16_SMALL_N_M(KERNEL, THREADS, ...)                                         \
+    do {                                                                                       \
+        switch (m) {                                                                           \
+            case 1: KERNEL<1, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 2: KERNEL<2, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 3: KERNEL<3, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 4: KERNEL<4, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 5: KERNEL<5, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 6: KERNEL<6, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 7: KERNEL<7, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            case 8: KERNEL<8, true><<<dim3(un, 1u), (THREADS), 0, st>>>(__VA_ARGS__); break;   \
+            default: KERNEL<8, false><<<dim3(un, gy), (THREADS), 0, st>>>(__VA_ARGS__); break; \
+        }                                                                                      \
+    } while (0)
+
+    if (k < 1024) {
+        DS_LAUNCH_BF16_SMALL_N_M(bf16_small_n_64t_f32_kernel, 64, a_bf16, b_bf16, c_f32, m, n, k);
+    } else if (k == 5120 && static_cast<unsigned int>(n) * gy <= 256u) {
+        DS_LAUNCH_BF16_SMALL_N_M(bf16_small_n_640t_5120_f32_kernel, 640, a_bf16, b_bf16, c_f32, m, n);
+    } else if (k == 5120) {
+        DS_LAUNCH_BF16_SMALL_N_M(bf16_small_n_320t_5120_f32_kernel, 320, a_bf16, b_bf16, c_f32, m, n);
+    } else {
+        DS_LAUNCH_BF16_SMALL_N_M(bf16_small_n_256t_f32_kernel, 256, a_bf16, b_bf16, c_f32, m, n, k);
+    }
+
+#undef DS_LAUNCH_BF16_SMALL_N_M
     return static_cast<int>(cudaGetLastError());
 }
 
