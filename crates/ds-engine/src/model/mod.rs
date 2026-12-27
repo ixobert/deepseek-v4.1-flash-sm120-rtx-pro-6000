@@ -1313,6 +1313,10 @@ pub struct PrefillInputBank {
 }
 
 impl PrefillInputBank {
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "single toggle controls optional UVA Engram staging allocation"
+    )]
     fn alloc(max_m: usize, alloc_engram_uva: bool) -> Result<Self> {
         let eng_elems = max_m * ds41::ENGRAM_HASH_COLS * ds41::ENGRAM_HEAD_DIM;
         let engram_emb_uva = if alloc_engram_uva {

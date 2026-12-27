@@ -294,32 +294,33 @@ impl Gb300ModelRunner {
                 "dspark_embed_expand",
             )?;
         }
-        check_cuda(
+        let topk_rc = if nb == 1 {
+            // SAFETY: builds `[block, 128 + block]` top-k indices (`window_kv[slot]` + own `block` `self_kv` rows).
+            unsafe {
+                ffi::ds_build_dspark_topk_idxs(
+                    dsp.d_start_pos_dev.as_ptr(),
+                    dsp.d_topk_idxs.as_ptr().cast_mut(),
+                    count_i32(ds41::SLIDING_WINDOW),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(block),
+                    s,
+                )
+            }
+        } else {
             // SAFETY: builds per-stream `[nb * block, 128 + block]` top-k indices (`window_kv[slot]` + own `block` `self_kv` rows).
             unsafe {
-                if nb == 1 {
-                    ffi::ds_build_dspark_topk_idxs(
-                        dsp.d_start_pos_dev.as_ptr(),
-                        dsp.d_topk_idxs.as_ptr().cast_mut(),
-                        count_i32(ds41::SLIDING_WINDOW),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(block),
-                        s,
-                    )
-                } else {
-                    ffi::ds_build_dspark_topk_idxs_batch(
-                        dsp.d_start_pos_dev.as_ptr(),
-                        dsp.d_topk_idxs.as_ptr().cast_mut(),
-                        count_i32(ds41::SLIDING_WINDOW),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(block),
-                        count_i32(nb),
-                        s,
-                    )
-                }
-            },
-            "dspark_topk_idxs",
-        )?;
+                ffi::ds_build_dspark_topk_idxs_batch(
+                    dsp.d_start_pos_dev.as_ptr(),
+                    dsp.d_topk_idxs.as_ptr().cast_mut(),
+                    count_i32(ds41::SLIDING_WINDOW),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(block),
+                    count_i32(nb),
+                    s,
+                )
+            }
+        };
+        check_cuda(topk_rc, "dspark_topk_idxs")?;
 
         // Initial hc_pre + attn_norm + MXFP8 quant for mtp.0 (layers 1 & 2 are cross-layer fused!)
         check_cuda(

@@ -5470,6 +5470,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "linear 40-layer packed prefill sequence matching forward_real_prefill_large_impl"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "single greedy-mode toggle matching forward_real_prefill_large_impl"
+    )]
     pub(super) fn forward_real_prefill_packed_batch_impl(
         &mut self,
         flat_tokens: &[u32],
@@ -5740,6 +5744,10 @@ impl Gb300ModelRunner {
             while so < k {
                 let sub_m = (k - so).min(strip_m);
                 let sm = count_i32(sub_m);
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "grouped strip pointer offsets share the same so < k bounds invariant"
+                )]
                 // SAFETY: strip slices stay strictly within `[0..k)`.
                 let (h_a_s, h_b_strip, h_norm_s, pm_a_s, pm_b_strip, post_s, comb_s, pos_strip, slot_s, topk_s, cand_s) = unsafe {
                     (
