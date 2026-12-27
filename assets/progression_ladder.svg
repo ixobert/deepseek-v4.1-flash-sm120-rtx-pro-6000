@@ -18,7 +18,7 @@
   </defs>
   <rect class="bg" width="1160" height="392" rx="10" />
   <text class="title" x="24" y="30">Vanilla vLLM vs. SM120 Optimization Ladder (4× RTX PRO 6000)</text>
-  <text class="sub" x="24" y="49">DeepSeek-V4.1-Flash-1214 · Greedy throughput (tok/s) &amp; 4K prefill (÷10) · Wave 3 hits 471 C=1 (2.75×) &amp; 1,402 C=8 (1.96× vs. vLLM)</text>
+  <text class="sub" x="24" y="49">DeepSeek-V4.1-Flash-1214 · Greedy throughput (tok/s) &amp; 4K prefill (÷10) · Wave 4 hits 470 C=1 (2.75×) &amp; 1,409 C=8 (1.97× vs. vLLM)</text>
   <rect x="24" y="62" width="11" height="11" rx="2" fill="#58a6ff" />
   <text class="sub" x="40" y="72">C=1 Decode</text>
   <rect x="136" y="62" width="11" height="11" rx="2" fill="#3fb950" />
@@ -102,14 +102,14 @@
   <text class="lbl" x="890" y="332" text-anchor="middle">v20261226</text>
   <text class="mono" x="890" y="349" text-anchor="middle">FP4 KV · 7.07M</text>
   <rect x="990" y="248" width="23" height="60" rx="3" fill="#58a6ff" />
-  <text class="val" x="1001.5" y="242" text-anchor="middle">471</text>
-  <rect x="1020" y="189" width="23" height="119" rx="3" fill="#3fb950" />
-  <text class="val" x="1031.5" y="183" text-anchor="middle">928</text>
-  <rect x="1050" y="129" width="23" height="179" rx="3" fill="#d29922" />
-  <text class="val" x="1061.5" y="123" text-anchor="middle">1402</text>
+  <text class="val" x="1001.5" y="242" text-anchor="middle">470</text>
+  <rect x="1020" y="190" width="23" height="118" rx="3" fill="#3fb950" />
+  <text class="val" x="1031.5" y="184" text-anchor="middle">925</text>
+  <rect x="1050" y="128" width="23" height="180" rx="3" fill="#d29922" />
+  <text class="val" x="1061.5" y="122" text-anchor="middle">1409</text>
   <rect x="1080" y="143" width="23" height="165" rx="3" fill="#bc8cff" />
   <text class="val" x="1091.5" y="137" text-anchor="middle">12.9k</text>
-  <text class="lbls" x="1046" y="332" text-anchor="middle">Wave 3 ★</text>
-  <text class="badge" x="1046" y="349" text-anchor="middle">SM120 TC · FP4</text>
-  <text class="badge" x="1046" y="365" text-anchor="middle">2.75× C=1 · 1.96× C=8</text>
+  <text class="lbls" x="1046" y="332" text-anchor="middle">Wave 4 ★</text>
+  <text class="badge" x="1046" y="349" text-anchor="middle">SM120 B≤64 · FP4</text>
+  <text class="badge" x="1046" y="365" text-anchor="middle">2.75× C=1 · 1.97× C=8</text>
 </svg>
