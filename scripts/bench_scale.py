@@ -347,14 +347,16 @@ async def run_concurrency_suite(
 
 async def main_async(args: argparse.Namespace) -> None:
     suites = [s.strip() for s in args.suites.split(",") if s.strip()]
-    temp = 0.0 if args.greedy else 0.6
-    top_p = 1.0 if args.greedy else 0.95
+    temp = 0.0 if args.greedy else (args.temperature if args.temperature is not None else 0.6)
+    top_p = 1.0 if args.greedy else (args.top_p if args.top_p is not None else 0.95)
     limits = httpx.Limits(max_connections=128, max_keepalive_connections=128)
     timeout = httpx.Timeout(connect=30.0, read=600.0, write=120.0, pool=60.0)
 
     out: dict[str, Any] = {
         "url": args.url,
         "greedy": args.greedy,
+        "temperature": temp,
+        "top_p": top_p,
         "suites": {},
     }
 
@@ -426,7 +428,7 @@ async def main_async(args: argparse.Namespace) -> None:
             }
 
         # 6k concurrency sweep
-        for sname, conc, trials in [
+        for sname, conc, default_trials in [
             ("c1_6k", 1, 2),
             ("c8_6k", 8, 1),
             ("c16_6k", 16, 1),
@@ -434,6 +436,7 @@ async def main_async(args: argparse.Namespace) -> None:
             ("c64_6k", 64, 1),
         ]:
             if sname in suites:
+                trials = args.trials if args.trials is not None else default_trials
                 res = await run_concurrency_suite(
                     client, args.url, sname, SHARED_PREFIX_6K, conc,
                     max_tokens=args.max_tokens, trials=trials, temperature=temp, top_p=top_p,
@@ -462,7 +465,7 @@ async def main_async(args: argparse.Namespace) -> None:
                 )
                 res = await run_concurrency_suite(
                     client, args.url, sname, hay, conc,
-                    max_tokens=args.max_tokens, trials=1, temperature=temp, top_p=top_p,
+                    max_tokens=args.max_tokens, trials=(args.trials if args.trials is not None else 1), temperature=temp, top_p=top_p,
                     measure_cold_prefill=False,
                 )
                 res["needle"] = nd
@@ -488,6 +491,9 @@ def main() -> None:
     )
     ap.add_argument("--max-tokens", type=int, default=256)
     ap.add_argument("--greedy", action="store_true")
+    ap.add_argument("--temperature", type=float, default=None)
+    ap.add_argument("--top-p", type=float, default=None)
+    ap.add_argument("--trials", type=int, default=None)
     ap.add_argument("--out", default="")
     args = ap.parse_args()
     asyncio.run(main_async(args))
