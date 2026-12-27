@@ -46,6 +46,11 @@ impl Gb300ModelRunner {
         let pm_b = self.scratch.next_pre_mix.as_ptr().cast_mut();
 
         if lid == 0 {
+            if real_kv {
+                self.scratch.stage_real_step_meta_to_dev(b, stream)?;
+            } else {
+                self.scratch.stage_step_meta_to_dev(b, stream)?;
+            }
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
@@ -63,7 +68,7 @@ impl Gb300ModelRunner {
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_embed_expand_hc_bf16(
-                            self.scratch.d_token_ids.as_ptr(),
+                            self.scratch.d_token_ids_dev.as_ptr(),
                             embed.as_ptr(),
                             h_a,
                             count_i32(b),
@@ -143,7 +148,7 @@ impl Gb300ModelRunner {
                                 self.scratch.engram_kv_proj.as_ptr(),
                                 eng.q_weight.as_ptr(),
                                 eng.k_weight.as_ptr(),
-                                self.scratch.d_token_ids.as_ptr(),
+                                self.scratch.d_token_ids_dev.as_ptr(),
                                 ds41::IMAGE_TOKEN_ID,
                                 count_i32(b),
                                 d,
@@ -163,7 +168,7 @@ impl Gb300ModelRunner {
                                 self.scratch.engram_kv_proj.as_ptr(),
                                 eng.q_weight.as_ptr(),
                                 eng.k_weight.as_ptr(),
-                                self.scratch.d_token_ids.as_ptr(),
+                                self.scratch.d_token_ids_dev.as_ptr(),
                                 ds41::IMAGE_TOKEN_ID,
                                 count_i32(b),
                                 d,
@@ -295,8 +300,8 @@ impl Gb300ModelRunner {
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
-                        self.scratch.d_pos_ids.as_ptr(),
-                        self.scratch.d_seq_slots.as_ptr(),
+                        self.scratch.d_pos_ids_dev.as_ptr(),
+                        self.scratch.d_seq_slots_dev.as_ptr(),
                         self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
                         count_i32(WINDOW_RING_CAP),
                         count_i32(b),
@@ -360,8 +365,8 @@ impl Gb300ModelRunner {
                                 comp.norm.as_ptr(),
                                 kv_st_ptr,
                                 sc_st_ptr,
-                                self.scratch.d_pos_ids.as_ptr(),
-                                self.scratch.d_seq_slots.as_ptr(),
+                                self.scratch.d_pos_ids_dev.as_ptr(),
+                                self.scratch.d_seq_slots_dev.as_ptr(),
                                 self.scratch.comp_latent.as_ptr().cast_mut(),
                                 count_i32(b),
                                 count_i32(ds41::HEAD_DIM),
@@ -399,8 +404,8 @@ impl Gb300ModelRunner {
                                         kn.as_ptr(),
                                         self.scratch.comp_latent.as_ptr(),
                                         rope_ptr,
-                                        self.scratch.d_pos_ids.as_ptr(),
-                                        self.scratch.d_seq_slots.as_ptr(),
+                                        self.scratch.d_pos_ids_dev.as_ptr(),
+                                        self.scratch.d_seq_slots_dev.as_ptr(),
                                         self.scratch.index_k[comp.kv_src_idx].as_ptr().cast_mut(),
                                         self.scratch.compress_kv[comp.kv_src_idx].as_ptr().cast_mut(),
                                         count_i32(self.scratch.compress_max_lens[comp.kv_src_idx]),
@@ -423,8 +428,8 @@ impl Gb300ModelRunner {
                                         kn.as_ptr(),
                                         self.scratch.comp_latent.as_ptr(),
                                         rope_ptr,
-                                        self.scratch.d_pos_ids.as_ptr(),
-                                        self.scratch.d_seq_slots.as_ptr(),
+                                        self.scratch.d_pos_ids_dev.as_ptr(),
+                                        self.scratch.d_seq_slots_dev.as_ptr(),
                                         self.scratch.index_k_fp4[comp.kv_src_idx].as_ptr().cast_mut(),
                                         self.scratch.index_k_sf[comp.kv_src_idx].as_ptr().cast_mut(),
                                         self.scratch.compress_kv_fp4[comp.kv_src_idx]
@@ -477,7 +482,7 @@ impl Gb300ModelRunner {
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
-                        self.scratch.d_pos_ids.as_ptr(),
+                        self.scratch.d_pos_ids_dev.as_ptr(),
                         self.scratch.kv_cur.as_ptr().cast_mut(),
                         self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
                         count_i32(b),
@@ -582,7 +587,7 @@ impl Gb300ModelRunner {
                     ffi::ds_rope_bf16(
                         self.scratch.idx_q_bf16.as_ptr().cast_mut(),
                         rope_ptr,
-                        self.scratch.d_pos_ids.as_ptr(),
+                        self.scratch.d_pos_ids_dev.as_ptr(),
                         count_i32(b),
                         count_i32(ds41::INDEX_N_HEADS),
                         count_i32(ds41::INDEX_HEAD_DIM),
@@ -612,8 +617,8 @@ impl Gb300ModelRunner {
                                 self.scratch.idx_q_bf16.as_ptr(),
                                 self.scratch.idx_w_f32.as_ptr(),
                                 self.scratch.index_k[idx.kv_src_idx].as_ptr(),
-                                self.scratch.d_pos_ids.as_ptr(),
-                                self.scratch.d_seq_slots.as_ptr(),
+                                self.scratch.d_pos_ids_dev.as_ptr(),
+                                self.scratch.d_seq_slots_dev.as_ptr(),
                                 self.scratch.idx_score_scratch.as_ptr().cast_mut(),
                                 self.scratch.cand_block_scores.as_ptr().cast_mut(),
                                 self.scratch.cand_blocks.as_ptr().cast_mut(),
@@ -643,8 +648,8 @@ impl Gb300ModelRunner {
                                 self.scratch.idx_w_f32.as_ptr(),
                                 self.scratch.index_k_fp4[idx.kv_src_idx].as_ptr(),
                                 self.scratch.index_k_sf[idx.kv_src_idx].as_ptr(),
-                                self.scratch.d_pos_ids.as_ptr(),
-                                self.scratch.d_seq_slots.as_ptr(),
+                                self.scratch.d_pos_ids_dev.as_ptr(),
+                                self.scratch.d_seq_slots_dev.as_ptr(),
                                 self.scratch.idx_score_scratch.as_ptr().cast_mut(),
                                 self.scratch.cand_block_scores.as_ptr().cast_mut(),
                                 self.scratch.cand_blocks.as_ptr().cast_mut(),
@@ -713,7 +718,7 @@ impl Gb300ModelRunner {
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_build_window_topk_idxs_ring(
-                            self.scratch.d_pos_ids.as_ptr(),
+                            self.scratch.d_pos_ids_dev.as_ptr(),
                             self.scratch.d_active_topk_idxs.as_ptr().cast_mut(),
                             count_i32(b),
                             count_i32(ds41::SLIDING_WINDOW),
@@ -756,11 +761,11 @@ impl Gb300ModelRunner {
                                     self.scratch.q.as_ptr(),
                                     self.scratch.window_kv.as_ptr().add(win_layer_off),
                                     comp_ptr,
-                                    self.scratch.d_seq_slots.as_ptr(),
+                                    self.scratch.d_seq_slots_dev.as_ptr(),
                                     layer.attn_sink.as_ptr(),
                                     self.scratch.d_active_topk_idxs.as_ptr(),
                                     rope_ptr,
-                                    self.scratch.d_pos_ids.as_ptr(),
+                                    self.scratch.d_pos_ids_dev.as_ptr(),
                                     self.scratch.attn_out.as_ptr().cast_mut(),
                                     count_i32(b),
                                     count_i32(local_heads),
@@ -777,11 +782,11 @@ impl Gb300ModelRunner {
                                     self.scratch.q.as_ptr(),
                                     self.scratch.window_kv.as_ptr().add(win_layer_off),
                                     comp_ptr,
-                                    self.scratch.d_seq_slots.as_ptr(),
+                                    self.scratch.d_seq_slots_dev.as_ptr(),
                                     layer.attn_sink.as_ptr(),
                                     self.scratch.d_active_topk_idxs.as_ptr(),
                                     rope_ptr,
-                                    self.scratch.d_pos_ids.as_ptr(),
+                                    self.scratch.d_pos_ids_dev.as_ptr(),
                                     count_i32(b),
                                     count_i32(local_heads),
                                     count_i32(ds41::HEAD_DIM),
@@ -829,11 +834,11 @@ impl Gb300ModelRunner {
                                     self.scratch.window_kv.as_ptr().add(win_layer_off),
                                     comp_fp4_ptr,
                                     comp_sf_ptr,
-                                    self.scratch.d_seq_slots.as_ptr(),
+                                    self.scratch.d_seq_slots_dev.as_ptr(),
                                     layer.attn_sink.as_ptr(),
                                     self.scratch.d_active_topk_idxs.as_ptr(),
                                     rope_ptr,
-                                    self.scratch.d_pos_ids.as_ptr(),
+                                    self.scratch.d_pos_ids_dev.as_ptr(),
                                     self.scratch.attn_out.as_ptr().cast_mut(),
                                     count_i32(b),
                                     count_i32(local_heads),
@@ -851,11 +856,11 @@ impl Gb300ModelRunner {
                                     self.scratch.window_kv.as_ptr().add(win_layer_off),
                                     comp_fp4_ptr,
                                     comp_sf_ptr,
-                                    self.scratch.d_seq_slots.as_ptr(),
+                                    self.scratch.d_seq_slots_dev.as_ptr(),
                                     layer.attn_sink.as_ptr(),
                                     self.scratch.d_active_topk_idxs.as_ptr(),
                                     rope_ptr,
-                                    self.scratch.d_pos_ids.as_ptr(),
+                                    self.scratch.d_pos_ids_dev.as_ptr(),
                                     count_i32(b),
                                     count_i32(local_heads),
                                     count_i32(ds41::HEAD_DIM),
@@ -887,7 +892,7 @@ impl Gb300ModelRunner {
                         layer.attn_sink.as_ptr(),
                         self.scratch.d_win_idxs.as_ptr(),
                         rope_ptr,
-                        self.scratch.d_pos_ids.as_ptr(),
+                        self.scratch.d_pos_ids_dev.as_ptr(),
                         count_i32(b),
                         count_i32(local_heads),
                         count_i32(ds41::HEAD_DIM),
@@ -1182,8 +1187,17 @@ impl Gb300ModelRunner {
                 )]
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
-                    let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
-                    let used_ptr = self.scratch.d_layer_used_mask.as_ptr().cast_mut().add(lid * 6);
+                    let track_uva = !self.tp_sharded_moe && self.loaded_uva_experts > 0;
+                    let miss_ptr = if track_uva {
+                        self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8)
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    let used_ptr = if track_uva {
+                        self.scratch.d_layer_used_mask.as_ptr().cast_mut().add(lid * 6)
+                    } else {
+                        std::ptr::null_mut()
+                    };
                     ffi::ds_ffn_router_hc_megakernel(
                         self.scratch.h_norm.as_ptr(),
                         layer.gate_weight.as_ptr(),
@@ -1382,7 +1396,11 @@ impl Gb300ModelRunner {
                     )]
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
-                        let miss_ptr = self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8);
+                        let miss_ptr = if !self.tp_sharded_moe && self.loaded_uva_experts > 0 {
+                            self.scratch.d_layer_uva_miss.as_ptr().cast_mut().add(lid * 8)
+                        } else {
+                            std::ptr::null_mut()
+                        };
                         ffi::ds_moe_gate_topk_and_group(
                             self.scratch.gate_logits.as_ptr(),
                             layer.gate_bias.as_ptr(),
@@ -1853,8 +1871,8 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::HEAD_DIM),
                                 dlayer.kv_norm.as_ptr(),
                                 self.rope_cos_sin_sw.as_ptr(),
-                                self.scratch.d_pos_ids.as_ptr(),
-                                self.scratch.d_seq_slots.as_ptr(),
+                                self.scratch.d_pos_ids_dev.as_ptr(),
+                                self.scratch.d_seq_slots_dev.as_ptr(),
                                 dsp.window_kv.as_ptr().cast_mut().add(win_off),
                                 count_i32(WINDOW_RING_CAP),
                                 count_i32(b),
@@ -2043,6 +2061,7 @@ impl Gb300ModelRunner {
         let pm_a = self.scratch.pre_mix.as_ptr().cast_mut();
 
         if lid == 0 {
+            self.scratch.stage_real_step_meta_to_dev(b, stream)?;
             check_cuda(
                 // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                 unsafe {
@@ -2060,7 +2079,7 @@ impl Gb300ModelRunner {
                     // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                     unsafe {
                         ffi::ds_embed_expand_hc_bf16(
-                            self.scratch.d_token_ids.as_ptr(),
+                            self.scratch.d_token_ids_dev.as_ptr(),
                             embed.as_ptr(),
                             h_a,
                             count_i32(b),
@@ -2138,7 +2157,7 @@ impl Gb300ModelRunner {
                             self.scratch.engram_kv_proj.as_ptr(),
                             eng.q_weight.as_ptr(),
                             eng.k_weight.as_ptr(),
-                            self.scratch.d_token_ids.as_ptr(),
+                            self.scratch.d_token_ids_dev.as_ptr(),
                             ds41::IMAGE_TOKEN_ID,
                             count_i32(b),
                             d,
@@ -2158,7 +2177,7 @@ impl Gb300ModelRunner {
                             self.scratch.engram_kv_proj.as_ptr(),
                             eng.q_weight.as_ptr(),
                             eng.k_weight.as_ptr(),
-                            self.scratch.d_token_ids.as_ptr(),
+                            self.scratch.d_token_ids_dev.as_ptr(),
                             ds41::IMAGE_TOKEN_ID,
                             count_i32(b),
                             d,
@@ -2282,8 +2301,8 @@ impl Gb300ModelRunner {
                     qr_kv_stride,
                     layer.kv_norm.as_ptr(),
                     rope_ptr,
-                    self.scratch.d_pos_ids.as_ptr(),
-                    self.scratch.d_seq_slots.as_ptr(),
+                    self.scratch.d_pos_ids_dev.as_ptr(),
+                    self.scratch.d_seq_slots_dev.as_ptr(),
                     self.scratch.window_kv.as_ptr().cast_mut().add(win_layer_off),
                     count_i32(WINDOW_RING_CAP),
                     count_i32(b),

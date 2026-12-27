@@ -1,23 +1,67 @@
 #include "ds_common.cuh"
 #include "ds_kernels.h"
+#include <atomic>
 #include <cuda_fp8.h>
+#include <mutex>
 #include <type_traits>
 
 extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
 
 static constexpr int MLA_MAX_TOTAL_SPLITS = 128;
-static float* g_mla_split_o_arr[DS_MAX_DEVS] = {};    // [MLA_MAX_TOTAL_SPLITS, 64, 512]
-static float2* g_mla_split_ml_arr[DS_MAX_DEVS] = {};  // [MLA_MAX_TOTAL_SPLITS, 64]
 
-static inline float* cur_mla_split_o() { return g_mla_split_o_arr[ds_cur_dev()]; }
-static inline float2* cur_mla_split_ml() { return g_mla_split_ml_arr[ds_cur_dev()]; }
+struct MlaSplitWs {
+    float* o;    // [MLA_MAX_TOTAL_SPLITS, 64, 512]
+    float2* ml;  // [MLA_MAX_TOTAL_SPLITS, 64]
+};
+static std::atomic<MlaSplitWs*> g_mla_split_ws[DS_MAX_DEVS] = {};
+static std::mutex g_mla_split_mu[DS_MAX_DEVS];
+static MlaSplitWs g_mla_split_storage[DS_MAX_DEVS] = {};
 
-static inline void ensure_mla_split_ws() {
+// Thread-safe, OOM-safe, CUDA-Graph-capture-safe lazy allocator for the per-device SplitKV scratch
+// buffers. Single-stream-per-GPU serialized (callers must not run concurrent SplitKV MLA kernels on
+// distinct streams of the same device). Returns false during cold capture or OOM so callers fall
+// back cleanly to `launch_mla_fused_dispatch` without dereferencing null.
+static inline bool try_get_mla_split_ws(cudaStream_t st, float** out_o, float2** out_ml) {
     int d = ds_cur_dev();
-    if (!g_mla_split_o_arr[d]) {
-        cudaMalloc(&g_mla_split_o_arr[d], static_cast<size_t>(MLA_MAX_TOTAL_SPLITS) * 64 * 512 * sizeof(float));
-        cudaMalloc(&g_mla_split_ml_arr[d], static_cast<size_t>(MLA_MAX_TOTAL_SPLITS) * 64 * sizeof(float2));
+    if (d < 0 || d >= DS_MAX_DEVS) return false;
+    MlaSplitWs* ws = g_mla_split_ws[d].load(std::memory_order_acquire);
+    if (ws != nullptr) {
+        *out_o = ws->o;
+        *out_ml = ws->ml;
+        return true;
     }
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(g_mla_split_mu[d]);
+    ws = g_mla_split_ws[d].load(std::memory_order_relaxed);
+    if (ws != nullptr) {
+        *out_o = ws->o;
+        *out_ml = ws->ml;
+        return true;
+    }
+    float* o_ptr = nullptr;
+    float2* ml_ptr = nullptr;
+    cudaError_t err = cudaMalloc(
+        &o_ptr, static_cast<size_t>(MLA_MAX_TOTAL_SPLITS) * 64 * 512 * sizeof(float));
+    if (err != cudaSuccess || !o_ptr) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    err = cudaMalloc(
+        &ml_ptr, static_cast<size_t>(MLA_MAX_TOTAL_SPLITS) * 64 * sizeof(float2));
+    if (err != cudaSuccess || !ml_ptr) {
+        cudaFree(o_ptr);
+        (void)cudaGetLastError();
+        return false;
+    }
+    g_mla_split_storage[d].o = o_ptr;
+    g_mla_split_storage[d].ml = ml_ptr;
+    g_mla_split_ws[d].store(&g_mla_split_storage[d], std::memory_order_release);
+    *out_o = o_ptr;
+    *out_ml = ml_ptr;
+    return true;
 }
 
 static inline void ensure_mla_smem_attr(const void* kernel_ptr, int max_bytes) {
@@ -2867,7 +2911,8 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
     }
 }
 
-// Single-Pass Fused Multi-Head-Group SM103 Tensor Core FlashMLA (for m >= 32, arbitrary M up to 1M!).
+// Single-Pass Fused Multi-Head-Group SM103 Tensor Core FlashMLA (for m > 32, or m == 32 && n_heads > 16,
+// or cold-capture fallback; arbitrary M up to 1M!).
 // Eliminates split_o HBM traffic, Stage-2 merge kernel launch, and the MLA_MAX_TOTAL_SPLITS cap while
 // sharing each KV tile across WG_PER_CTA * 16 heads (16 / 32 / 64 heads per CTA) with 2- or 4-stage
 // cp.async prefetching (4-stage hides Grace-C2C compress_kv latency at 0 occupancy loss on WG=4!).
@@ -4471,20 +4516,25 @@ int ds_sparse_mla_attn_bf16(
     if (m <= 0 || n_heads <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (head_dim == 512 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        if (m >= 32) {
+        // On TP=4 (n_heads == 16), m == 32 fits cleanly in MLA_MAX_TOTAL_SPLITS = 128 at sp = 4
+        // (128 CTAs = 1 wave vs 32 CTAs in fused, plus ~2.6us GDDR7-backed Stage-2 merge -> -1.2ms!).
+        float* split_o = nullptr;
+        float2* split_ml = nullptr;
+        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<false, false, false>(
                 q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, nullptr, nullptr,
                 o_bf16, nullptr, nullptr, m, n_heads, 0, 1, 0, 0, topk, softmax_scale, st);
         }
-        ensure_mla_split_ws();
         int sp = choose_mla_splits(m, n_heads, topk);
         dim3 g1(sp, n_heads >> 4, m);
         sparse_mla_tc_splitkv_stage1_kernel<false, false><<<g1, 128, 0, st>>>(
             q_bf16, kv_bf16, nullptr, nullptr, topk_idxs, nullptr, nullptr,
-            cur_mla_split_o(), cur_mla_split_ml(), n_heads, 0, 0, 0, topk, sp, softmax_scale);
+            split_o, split_ml, n_heads, 0, 0, 0, topk, sp, softmax_scale);
+        cudaError_t err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
         dim3 g2(m, n_heads, 2);
         sparse_mla_tc_splitkv_merge_kernel<false, false><<<g2, 64, 0, st>>>(
-            cur_mla_split_o(), cur_mla_split_ml(), attn_sink, nullptr, nullptr, o_bf16,
+            split_o, split_ml, attn_sink, nullptr, nullptr, o_bf16,
             nullptr, nullptr, m, 0, n_heads, 0, 1, sp);
         return static_cast<int>(cudaGetLastError());
     }
@@ -4593,12 +4643,13 @@ int ds_sparse_mla_attn_rope_dual_bf16(
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (m >= 32) {
+        float* split_o = nullptr;
+        float2* split_ml = nullptr;
+        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, false, true>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st);
         }
-        ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int sp = choose_mla_splits(sub_m, n_heads, topk);
@@ -4608,10 +4659,12 @@ int ds_sparse_mla_attn_rope_dual_bf16(
                 win_kv_base, comp_kv_base, seq_slots + m0,
                 topk_idxs + static_cast<size_t>(m0) * topk,
                 cos_sin, pos_ids + m0,
-                cur_mla_split_o(), cur_mla_split_ml(), n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                split_o, split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
-                cur_mla_split_o(), cur_mla_split_ml(), attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                split_o, split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
                 nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
         }
         return static_cast<int>(cudaGetLastError());
@@ -4643,6 +4696,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
     float softmax_scale,
     ds_stream_t stream) {
     if (m <= 0 || n_heads <= 0) return 0;
+    if (o_groups <= 0 || (n_heads % o_groups) != 0) return static_cast<int>(cudaErrorInvalidValue);
     auto st = static_cast<cudaStream_t>(stream);
     uint8_t *dst_fp8 = nullptr, *dst_sf = nullptr;
     ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
@@ -4668,12 +4722,13 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (m >= 32) {
+        float* split_o = nullptr;
+        float2* split_ml = nullptr;
+        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, true, true>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
         }
-        ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int n_tiles = (topk + 15) >> 4;
@@ -4693,7 +4748,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    cur_mla_split_o(), cur_mla_split_ml(), n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale, nullptr);
+                    split_o, split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale, nullptr);
             } else {
                 sp = choose_mla_splits(sub_m, n_heads, topk);
                 dim3 g1(sp, n_heads >> 4, sub_m);
@@ -4702,11 +4757,13 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                     win_kv_base, comp_kv_base, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    cur_mla_split_o(), cur_mla_split_ml(), n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
+                    split_o, split_ml, n_heads, rope_dim, window_size, max_comp_len, topk, sp, softmax_scale);
             }
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
-                cur_mla_split_o(), cur_mla_split_ml(), attn_sink, cos_sin, pos_ids + m0, nullptr,
+                split_o, split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
                 dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
         }
         return static_cast<int>(cudaGetLastError());
@@ -4760,13 +4817,14 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
     auto st = static_cast<cudaStream_t>(stream);
     const uint16_t* comp_as_u16 = reinterpret_cast<const uint16_t*>(comp_kv_fp4_base);
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        if (m >= 32) {
+        float* split_o = nullptr;
+        float2* split_ml = nullptr;
+        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, false, true, true>(
                 q_bf16, win_kv_base, comp_as_u16, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len,
                 topk, softmax_scale, st, comp_kv_sf_base);
         }
-        ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int sp = choose_mla_splits(sub_m, n_heads, topk);
@@ -4776,11 +4834,13 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
                 win_kv_base, comp_as_u16, seq_slots + m0,
                 topk_idxs + static_cast<size_t>(m0) * topk,
                 cos_sin, pos_ids + m0,
-                cur_mla_split_o(), cur_mla_split_ml(), n_heads, rope_dim, window_size, max_comp_len,
+                split_o, split_ml, n_heads, rope_dim, window_size, max_comp_len,
                 topk, sp, softmax_scale, comp_kv_sf_base);
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, false><<<g2, 64, 0, st>>>(
-                cur_mla_split_o(), cur_mla_split_ml(), attn_sink, cos_sin, pos_ids + m0, o_bf16,
+                split_o, split_ml, attn_sink, cos_sin, pos_ids + m0, o_bf16,
                 nullptr, nullptr, m, m0, n_heads, rope_dim, 1, sp);
         }
         return static_cast<int>(cudaGetLastError());
@@ -4814,6 +4874,7 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
     float softmax_scale,
     ds_stream_t stream) {
     if (m <= 0 || n_heads <= 0) return 0;
+    if (o_groups <= 0 || (n_heads % o_groups) != 0) return static_cast<int>(cudaErrorInvalidValue);
     if (comp_kv_fp4_base == nullptr) {
         return ds_sparse_mla_attn_rope_dual_mxfp8(
             q_bf16, win_kv_base, nullptr, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
@@ -4825,13 +4886,14 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
     ds_cublaslt_get_main_act_ptrs(&dst_fp8, &dst_sf);
     const uint16_t* comp_as_u16 = reinterpret_cast<const uint16_t*>(comp_kv_fp4_base);
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        if (m >= 32) {
+        float* split_o = nullptr;
+        float2* split_ml = nullptr;
+        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, true, true, true>(
                 q_bf16, win_kv_base, comp_as_u16, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len,
                 topk, softmax_scale, st, comp_kv_sf_base);
         }
-        ensure_mla_split_ws();
         for (int m0 = 0; m0 < m; m0 += MLA_MAX_TOTAL_SPLITS) {
             int sub_m = min(MLA_MAX_TOTAL_SPLITS, m - m0);
             int n_tiles = (topk + 15) >> 4;
@@ -4850,7 +4912,7 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
                     win_kv_base, comp_as_u16, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    cur_mla_split_o(), cur_mla_split_ml(), n_heads, rope_dim, window_size, max_comp_len,
+                    split_o, split_ml, n_heads, rope_dim, window_size, max_comp_len,
                     topk, sp, softmax_scale, comp_kv_sf_base);
             } else {
                 sp = choose_mla_splits(sub_m, n_heads, topk);
@@ -4860,12 +4922,14 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
                     win_kv_base, comp_as_u16, seq_slots + m0,
                     topk_idxs + static_cast<size_t>(m0) * topk,
                     cos_sin, pos_ids + m0,
-                    cur_mla_split_o(), cur_mla_split_ml(), n_heads, rope_dim, window_size, max_comp_len,
+                    split_o, split_ml, n_heads, rope_dim, window_size, max_comp_len,
                     topk, sp, softmax_scale, comp_kv_sf_base);
             }
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
             dim3 g2(sub_m, n_heads, 2);
             sparse_mla_tc_splitkv_merge_kernel<true, true><<<g2, 64, 0, st>>>(
-                cur_mla_split_o(), cur_mla_split_ml(), attn_sink, cos_sin, pos_ids + m0, nullptr,
+                split_o, split_ml, attn_sink, cos_sin, pos_ids + m0, nullptr,
                 dst_fp8, dst_sf, m, m0, n_heads, rope_dim, o_groups, sp);
         }
         return static_cast<int>(cudaGetLastError());

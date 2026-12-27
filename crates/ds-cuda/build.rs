@@ -97,6 +97,7 @@ fn main() {
         "csrc/ds_attention.cu",
         "csrc/ds_moe.cu",
         "csrc/ds_cublaslt.cu",
+        "csrc/ds_fp8_decode.cu",
         "csrc/ds_megakernel.cu",
         "csrc/ds_vision.cu",
         "csrc/ds_p2p.cu",

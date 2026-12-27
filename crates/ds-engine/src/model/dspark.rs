@@ -21,6 +21,48 @@ impl DsparkDraftMath {
 }
 
 impl DsparkState {
+    /// Stages `[d_seed_pos, d_seed_slots]` for `n_tokens` from pinned host staging into GDDR7 mirrors.
+    ///
+    /// # Errors
+    /// Propagates any CUDA async H2D memcpy error or bounds mismatch.
+    pub(super) fn stage_seed_meta_to_dev(&self, n_tokens: usize, stream: &CudaStream) -> Result<()> {
+        ensure!(
+            n_tokens <= self.d_seed_pos.len() && n_tokens <= self.d_seed_slots.len(),
+            "stage_seed_meta_to_dev n_tokens={n_tokens} exceeds seed capacity {}",
+            self.d_seed_pos.len()
+        );
+        let bytes = n_tokens * 4;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let s = stream.raw();
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 mirror are both live and sized `>= n_tokens`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_seed_pos_dev.as_ptr().cast_mut().cast(),
+                    self.d_seed_pos.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "dspark_stage_seed_pos_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 mirror are both live and sized `>= n_tokens`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_seed_slots_dev.as_ptr().cast_mut().cast(),
+                    self.d_seed_slots.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "dspark_stage_seed_slots_h2d",
+        )?;
+        Ok(())
+    }
+
     /// Borrows the recorded greedy draft graph.
     ///
     /// The caller only reaches this after checking `draft_graph.is_some()`.
@@ -167,6 +209,58 @@ impl Gb300ModelRunner {
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = self.rope_cos_sin_sw.as_ptr();
 
+        // Stage draft metadata once from pinned host staging into GDDR7 mirrors (CUDA Graph safe).
+        let b_bytes = b * 4;
+        let nb_bytes = nb * 4;
+        check_cuda(
+            // SAFETY: pinned staging and GDDR7 mirrors are both live and sized `>= b`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    dsp.d_draft_tids_dev.as_ptr().cast_mut().cast(),
+                    dsp.d_draft_tids.as_ptr().cast(),
+                    b_bytes,
+                    s,
+                )
+            },
+            "dspark_stage_draft_tids_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned staging and GDDR7 mirrors are both live and sized `>= b`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    dsp.d_draft_pos_dev.as_ptr().cast_mut().cast(),
+                    dsp.d_draft_pos.as_ptr().cast(),
+                    b_bytes,
+                    s,
+                )
+            },
+            "dspark_stage_draft_pos_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned staging and GDDR7 mirrors are both live and sized `>= b`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    dsp.d_draft_slots_dev.as_ptr().cast_mut().cast(),
+                    dsp.d_draft_slots.as_ptr().cast(),
+                    b_bytes,
+                    s,
+                )
+            },
+            "dspark_stage_draft_slots_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned staging and GDDR7 mirror are both live and sized `>= nb`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    dsp.d_start_pos_dev.as_ptr().cast_mut().cast(),
+                    dsp.d_start_pos.as_ptr().cast(),
+                    nb_bytes,
+                    s,
+                )
+            },
+            "dspark_stage_start_pos_h2d",
+        )?;
+
         check_cuda(
             // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
             // residency this runner holds for the whole step, so every pointer and shape is
@@ -188,7 +282,7 @@ impl Gb300ModelRunner {
                 // live and no other writer races it.
                 unsafe {
                     ffi::ds_embed_expand_hc_bf16(
-                        dsp.d_draft_tids.as_ptr(),
+                        dsp.d_draft_tids_dev.as_ptr(),
                         embed.as_ptr(),
                         h_a,
                         count_i32(b),
@@ -200,32 +294,33 @@ impl Gb300ModelRunner {
                 "dspark_embed_expand",
             )?;
         }
-        check_cuda(
+        let topk_rc = if nb == 1 {
+            // SAFETY: builds `[block, 128 + block]` top-k indices (`window_kv[slot]` + own `block` `self_kv` rows).
+            unsafe {
+                ffi::ds_build_dspark_topk_idxs(
+                    dsp.d_start_pos_dev.as_ptr(),
+                    dsp.d_topk_idxs.as_ptr().cast_mut(),
+                    count_i32(ds41::SLIDING_WINDOW),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(block),
+                    s,
+                )
+            }
+        } else {
             // SAFETY: builds per-stream `[nb * block, 128 + block]` top-k indices (`window_kv[slot]` + own `block` `self_kv` rows).
             unsafe {
-                if nb == 1 {
-                    ffi::ds_build_dspark_topk_idxs(
-                        dsp.d_start_pos.as_ptr(),
-                        dsp.d_topk_idxs.as_ptr().cast_mut(),
-                        count_i32(ds41::SLIDING_WINDOW),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(block),
-                        s,
-                    )
-                } else {
-                    ffi::ds_build_dspark_topk_idxs_batch(
-                        dsp.d_start_pos.as_ptr(),
-                        dsp.d_topk_idxs.as_ptr().cast_mut(),
-                        count_i32(ds41::SLIDING_WINDOW),
-                        count_i32(WINDOW_RING_CAP),
-                        count_i32(block),
-                        count_i32(nb),
-                        s,
-                    )
-                }
-            },
-            "dspark_topk_idxs",
-        )?;
+                ffi::ds_build_dspark_topk_idxs_batch(
+                    dsp.d_start_pos_dev.as_ptr(),
+                    dsp.d_topk_idxs.as_ptr().cast_mut(),
+                    count_i32(ds41::SLIDING_WINDOW),
+                    count_i32(WINDOW_RING_CAP),
+                    count_i32(block),
+                    count_i32(nb),
+                    s,
+                )
+            }
+        };
+        check_cuda(topk_rc, "dspark_topk_idxs")?;
 
         // Initial hc_pre + attn_norm + MXFP8 quant for mtp.0 (layers 1 & 2 are cross-layer fused!)
         check_cuda(
@@ -289,7 +384,7 @@ impl Gb300ModelRunner {
                         qr_kv_stride,
                         layer.kv_norm.as_ptr(),
                         rope_ptr,
-                        dsp.d_draft_pos.as_ptr(),
+                        dsp.d_draft_pos_dev.as_ptr(),
                         self_kv_ptr,
                         std::ptr::null_mut(),
                         count_i32(b),
@@ -340,11 +435,11 @@ impl Gb300ModelRunner {
                         self.scratch.q.as_ptr(),
                         window_kv_ptr,
                         dsp.self_kv.as_ptr(),
-                        dsp.d_draft_slots.as_ptr(),
+                        dsp.d_draft_slots_dev.as_ptr(),
                         layer.attn_sink.as_ptr(),
                         dsp.d_topk_idxs.as_ptr(),
                         rope_ptr,
-                        dsp.d_draft_pos.as_ptr(),
+                        dsp.d_draft_pos_dev.as_ptr(),
                         count_i32(b),
                         count_i32(local_heads),
                         count_i32(ds41::HEAD_DIM),

@@ -359,6 +359,7 @@ struct CublasLtCtx {
         cudaMalloc(&workspace[0], ws_bytes_large_fp8);
         cudaMalloc(&workspace[1], ws_bytes_large_bf16);
         cudaMalloc(&workspace[2], ws_bytes_large_fp8);
+        ds_sm120_mxfp8_decode_warmup(nullptr);
     }
 
     void ensure_nvfp4_init() {
@@ -1092,6 +1093,13 @@ static int cublaslt_mxfp8_gemm_bf16_impl(
         if (qerr != cudaSuccess) return static_cast<int>(qerr);
     }
 
+    if (m >= 2 && m <= 32) {
+        int fp8d_rc = ds_sm120_mxfp8_decode_gemm_bf16(
+            a_fp8, a_sf, b_fp8, b_scale_swizzled, c_bf16,
+            m, n, k, use_aux ? 1 : 0, stream);
+        if (fp8d_rc >= 0) return fp8d_rc;
+    }
+
     uint64_t key = make_key(use_aux ? 5 : 1, m, n, k, 1);
     auto& plan = lt_ctx().plans[key];
     if (!plan.valid) {
@@ -1404,6 +1412,15 @@ int ds_cublaslt_rmsnorm_mxfp8_gemm_bf16_strided(
         rmsnorm_act_quant_mxfp8_swizzled_kernel<<<m, 256, 0, st>>>(
             a_bf16, norm_w, lt_ctx().act_fp8, lt_ctx().act_sf, k, pad_k, eps);
     }
+    cudaError_t qerr = cudaGetLastError();
+    if (qerr != cudaSuccess) return static_cast<int>(qerr);
+
+    if (m >= 2 && m <= 32) {
+        int fp8d_rc = ds_sm120_mxfp8_decode_gemm_bf16(
+            lt_ctx().act_fp8, lt_ctx().act_sf, b_fp8, b_scale_swizzled, c_bf16,
+            m, n, k, /*use_aux=*/0, stream);
+        if (fp8d_rc >= 0) return fp8d_rc;
+    }
 
     size_t ws_sz = (m <= 16) ? lt_ctx().ws_bytes : lt_ctx().ws_bytes_large_fp8;
     uint64_t key = make_key(1, m, n, k, 1);
@@ -1567,6 +1584,12 @@ int ds_cublaslt_grouped_wo_a_mxfp8_prequant(
     ds_stream_t stream) {
     if (m <= 0) return 0;
     lt_ctx().ensure_init();
+    if (m >= 2 && m <= 32) {
+        int fp8d_rc = ds_sm120_mxfp8_decode_grouped_wo_a_bf16(
+            lt_ctx().act_fp8, lt_ctx().act_sf, wo_a_fp8, wo_a_scale_swizzled, out_bf16,
+            m, o_groups, o_lora_rank, group_in_dim, stream);
+        if (fp8d_rc >= 0) return fp8d_rc;
+    }
     auto st = static_cast<cudaStream_t>(stream);
     size_t ws_sz = (m <= 16) ? lt_ctx().ws_bytes : lt_ctx().ws_bytes_large_fp8;
 
@@ -1642,6 +1665,8 @@ int ds_cublaslt_grouped_wo_a_mxfp8(
     act_quant_grouped_mxfp8_swizzled_kernel<<<qgrid, warps_per_blk * 32, 0, st>>>(
         o_bf16, lt_ctx().act_fp8, lt_ctx().act_sf, m, o_groups, group_in_dim, pad_k,
         per_g_a_bytes, per_g_sa_bytes);
+    cudaError_t qerr = cudaGetLastError();
+    if (qerr != cudaSuccess) return static_cast<int>(qerr);
 
     return ds_cublaslt_grouped_wo_a_mxfp8_prequant(
         wo_a_fp8, wo_a_scale_swizzled, out_bf16, m, o_groups, o_lora_rank, group_in_dim, stream);

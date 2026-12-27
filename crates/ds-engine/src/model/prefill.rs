@@ -1291,6 +1291,7 @@ impl Gb300ModelRunner {
                 self.ev_mb_sync.wait_on(cs)?;
 
                 // Layer-0 prelude (all k tokens) on `cs`.
+                in_bank.stage_meta_to_dev(k, cs)?;
                 check_cuda(
                     // SAFETY: disjoint device ranges owned by `PrefillScratch`, queued on `cs`.
                     unsafe {
@@ -1308,7 +1309,7 @@ impl Gb300ModelRunner {
                         // SAFETY: live device/UVA buffers sized for `k`, queued on `cs`.
                         unsafe {
                             ffi::ds_embed_expand_hc_bf16(
-                                in_bank.d_token_ids.as_ptr(),
+                                in_bank.d_token_ids_dev.as_ptr(),
                                 embed.as_ptr(),
                                 h_a,
                                 m,
@@ -1439,7 +1440,7 @@ impl Gb300ModelRunner {
                                         prefill.q_or_shared.as_ptr(),
                                         eng.q_weight.as_ptr(),
                                         eng.k_weight.as_ptr(),
-                                        in_bank.d_token_ids.as_ptr().add(so),
+                                        in_bank.d_token_ids_dev.as_ptr().add(so),
                                         ds41::IMAGE_TOKEN_ID,
                                         count_i32(sub_m),
                                         d,
@@ -1465,7 +1466,7 @@ impl Gb300ModelRunner {
                                         prefill.q_or_shared.as_ptr(),
                                         eng.q_weight.as_ptr(),
                                         eng.k_weight.as_ptr(),
-                                        in_bank.d_token_ids.as_ptr().add(so),
+                                        in_bank.d_token_ids_dev.as_ptr().add(so),
                                         ds41::IMAGE_TOKEN_ID,
                                         count_i32(sub_m),
                                         d,
@@ -1550,8 +1551,8 @@ impl Gb300ModelRunner {
                                 prefill.h_norm.as_ptr().cast_mut().add(so * d_u),
                                 prefill.sub_out.as_ptr().cast_mut().add(so * d_u),
                                 pm_a.add(so * hc_u),
-                                in_bank.d_pos_ids.as_ptr().add(so),
-                                in_bank.d_seq_slots.as_ptr().add(so),
+                                in_bank.d_pos_ids_dev.as_ptr().add(so),
+                                in_bank.d_seq_slots_dev.as_ptr().add(so),
                                 prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row),
                                 prefill
                                     .cand_blocks
@@ -2376,7 +2377,7 @@ impl Gb300ModelRunner {
                                     prefill.gate_logits.as_ptr(),
                                     layer.gate_bias.as_ptr(),
                                     bias_vl.as_ptr(),
-                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    in_bank.d_token_ids_dev.as_ptr().add(so),
                                     moe_weights_s,
                                     moe_indices_s,
                                     sm,
@@ -2614,7 +2615,7 @@ impl Gb300ModelRunner {
                                 qr_kv_stride,
                                 layer.kv_norm.as_ptr(),
                                 rope_ptr,
-                                in_bank.d_pos_ids.as_ptr().add(so),
+                                in_bank.d_pos_ids_dev.as_ptr().add(so),
                                 prefill.d_zero_slots.as_ptr(),
                                 prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 count_i32(PREFILL_WIN_RING),
@@ -2781,6 +2782,7 @@ impl Gb300ModelRunner {
             };
 
             if lid == 0 {
+                in_bank.stage_meta_to_dev(k, &self.stream)?;
                 check_cuda(
                     // SAFETY: the copy runs between two ranges that are live for the whole call, each side owning the bytys it moves, and it is queued on their own stream.
                     unsafe {
@@ -2798,7 +2800,7 @@ impl Gb300ModelRunner {
                         // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
                         unsafe {
                             ffi::ds_embed_expand_hc_bf16(
-                                in_bank.d_token_ids.as_ptr(),
+                                in_bank.d_token_ids_dev.as_ptr(),
                                 embed.as_ptr(),
                                 h_a,
                                 m,
@@ -2873,7 +2875,7 @@ impl Gb300ModelRunner {
                                     prefill.q_or_shared.as_ptr(),
                                     eng.q_weight.as_ptr(),
                                     eng.k_weight.as_ptr(),
-                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    in_bank.d_token_ids_dev.as_ptr().add(so),
                                     ds41::IMAGE_TOKEN_ID,
                                     count_i32(sub_m),
                                     d,
@@ -2897,7 +2899,7 @@ impl Gb300ModelRunner {
                                     prefill.q_or_shared.as_ptr(),
                                     eng.q_weight.as_ptr(),
                                     eng.k_weight.as_ptr(),
-                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    in_bank.d_token_ids_dev.as_ptr().add(so),
                                     ds41::IMAGE_TOKEN_ID,
                                     count_i32(sub_m),
                                     d,
@@ -3024,7 +3026,7 @@ impl Gb300ModelRunner {
                                 qr_kv_stride,
                                 layer.kv_norm.as_ptr(),
                                 rope_ptr,
-                                in_bank.d_pos_ids.as_ptr().add(so),
+                                in_bank.d_pos_ids_dev.as_ptr().add(so),
                                 prefill.d_zero_slots.as_ptr(),
                                 prefill.prefill_win_kv.as_ptr().cast_mut(),
                                 count_i32(PREFILL_WIN_RING),
@@ -3160,9 +3162,9 @@ impl Gb300ModelRunner {
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     unsafe { prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let pos_strip = unsafe { in_bank.d_pos_ids.as_ptr().add(so) };
+                let pos_strip = unsafe { in_bank.d_pos_ids_dev.as_ptr().add(so) };
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
-                let slot_s = unsafe { in_bank.d_seq_slots.as_ptr().add(so) };
+                let slot_s = unsafe { in_bank.d_seq_slots_dev.as_ptr().add(so) };
                 let topk_s =
                     // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                     unsafe { prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row) };
@@ -4038,7 +4040,7 @@ impl Gb300ModelRunner {
                                 prefill.gate_logits.as_ptr(),
                                 layer.gate_bias.as_ptr(),
                                 bias_vl.as_ptr(),
-                                in_bank.d_token_ids.as_ptr().add(g_so),
+                                in_bank.d_token_ids_dev.as_ptr().add(g_so),
                                 prefill.moe_weights.as_ptr().cast_mut()
                                     .add(g_so * ds41::NUM_EXPERTS_PER_TOK),
                                 prefill.moe_indices.as_ptr().cast_mut()
@@ -4604,7 +4606,7 @@ impl Gb300ModelRunner {
                                     count_i32(ds41::HEAD_DIM),
                                     dlayer.kv_norm.as_ptr(),
                                     self.rope_cos_sin_sw.as_ptr(),
-                                    in_bank.d_pos_ids.as_ptr().add(dspark_tail_off + so),
+                                    in_bank.d_pos_ids_dev.as_ptr().add(dspark_tail_off + so),
                                     prefill.d_zero_slots.as_ptr(),
                                     prefill.prefill_win_kv.as_ptr().cast_mut(),
                                     count_i32(PREFILL_WIN_RING),
@@ -5468,6 +5470,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "linear 40-layer packed prefill sequence matching forward_real_prefill_large_impl"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "single greedy-mode toggle matching forward_real_prefill_large_impl"
+    )]
     pub(super) fn forward_real_prefill_packed_batch_impl(
         &mut self,
         flat_tokens: &[u32],
@@ -5560,6 +5566,7 @@ impl Gb300ModelRunner {
             };
 
             if lid == 0 {
+                in_bank.stage_meta_to_dev(k, &self.stream)?;
                 check_cuda(
                     // SAFETY: live device buffers sized for `k <= max_m`.
                     unsafe {
@@ -5577,7 +5584,7 @@ impl Gb300ModelRunner {
                         // SAFETY: live device buffers sized for `k <= max_m`.
                         unsafe {
                             ffi::ds_embed_expand_hc_bf16(
-                                in_bank.d_token_ids.as_ptr(),
+                                in_bank.d_token_ids_dev.as_ptr(),
                                 embed.as_ptr(),
                                 h_a,
                                 m,
@@ -5631,7 +5638,7 @@ impl Gb300ModelRunner {
                                     prefill.q_or_shared.as_ptr(),
                                     eng.q_weight.as_ptr(),
                                     eng.k_weight.as_ptr(),
-                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    in_bank.d_token_ids_dev.as_ptr().add(so),
                                     ds41::IMAGE_TOKEN_ID,
                                     count_i32(sub_m),
                                     d,
@@ -5655,7 +5662,7 @@ impl Gb300ModelRunner {
                                     prefill.q_or_shared.as_ptr(),
                                     eng.q_weight.as_ptr(),
                                     eng.k_weight.as_ptr(),
-                                    in_bank.d_token_ids.as_ptr().add(so),
+                                    in_bank.d_token_ids_dev.as_ptr().add(so),
                                     ds41::IMAGE_TOKEN_ID,
                                     count_i32(sub_m),
                                     d,
@@ -5737,6 +5744,10 @@ impl Gb300ModelRunner {
             while so < k {
                 let sub_m = (k - so).min(strip_m);
                 let sm = count_i32(sub_m);
+                #[expect(
+                    clippy::multiple_unsafe_ops_per_block,
+                    reason = "grouped strip pointer offsets share the same so < k bounds invariant"
+                )]
                 // SAFETY: strip slices stay strictly within `[0..k)`.
                 let (h_a_s, h_b_strip, h_norm_s, pm_a_s, pm_b_strip, post_s, comb_s, pos_strip, slot_s, topk_s, cand_s) = unsafe {
                     (
@@ -5747,8 +5758,8 @@ impl Gb300ModelRunner {
                         pm_b.add(so * hc_u),
                         prefill.post_mix.as_ptr().cast_mut().add(so * hc_u),
                         prefill.comb_mix.as_ptr().cast_mut().add(so * hc_u * hc_u),
-                        in_bank.d_pos_ids.as_ptr().add(so),
-                        in_bank.d_seq_slots.as_ptr().add(so),
+                        in_bank.d_pos_ids_dev.as_ptr().add(so),
+                        in_bank.d_seq_slots_dev.as_ptr().add(so),
                         prefill.d_active_topk_idxs.as_ptr().cast_mut().add(so * topk_row),
                         prefill.cand_blocks.as_ptr().cast_mut().add(so * ds41::CANDIDATE_TOPK_BLOCKS),
                     )
@@ -6732,8 +6743,8 @@ impl Gb300ModelRunner {
                                 count_i32(ds41::HEAD_DIM),
                                 dlayer.kv_norm.as_ptr(),
                                 self.rope_cos_sin_sw.as_ptr(),
-                                in_bank.d_pos_ids.as_ptr().add(so),
-                                in_bank.d_seq_slots.as_ptr().add(so),
+                                in_bank.d_pos_ids_dev.as_ptr().add(so),
+                                in_bank.d_seq_slots_dev.as_ptr().add(so),
                                 mtp_layer_ptr,
                                 count_i32(WINDOW_RING_CAP),
                                 count_i32(sub_m),

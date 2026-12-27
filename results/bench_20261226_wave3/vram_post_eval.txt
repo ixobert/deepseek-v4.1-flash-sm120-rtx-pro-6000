@@ -1,0 +1,5 @@
+index, name, memory.used [MiB], memory.free [MiB], memory.total [MiB], temperature.gpu
+0, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 89270 MiB, 7981 MiB, 97887 MiB, 63
+1, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 87876 MiB, 9375 MiB, 97887 MiB, 41
+2, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 87876 MiB, 9375 MiB, 97887 MiB, 52
+3, NVIDIA RTX PRO 6000 Blackwell Workstation Edition, 87876 MiB, 9375 MiB, 97887 MiB, 77

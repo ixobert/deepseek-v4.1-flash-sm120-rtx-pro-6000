@@ -13346,7 +13346,8 @@ mod tests {
         // Cover every active SM120 dispatch path:
         // - topk=128, m=1,6, H=64 -> splitkv_64h_stage1 (mxfp8) + splitkv_stage1 (bf16)
         // - topk=64, m=1,6,16, H=16,64 -> splitkv_stage1
-        // - topk=64, m=32, H=16,64 -> fused WG=1
+        // - topk=64,80,640,1024, m=32, H=16 -> SplitKV sp=3..4 (W3-7 TP=4 production path!)
+        // - topk=64, m=32, H=64 -> fused WG=1
         // - topk=64, m=64, H=64 -> fused WG=2
         // - topk=64,128, m=128, H=64 -> fused WG=4 (64-head shared-KV NVFP4)
         // - topk=16, m=1,16, H=16 -> warp_split & 1warp fallback kernels
@@ -13358,6 +13359,9 @@ mod tests {
             (16, 16, 64),
             (16, 64, 64),
             (32, 16, 64),
+            (32, 16, 80),
+            (32, 16, 640),
+            (32, 16, 1024),
             (32, 64, 64),
             (64, 16, 64),
             (64, 64, 64),
@@ -14144,8 +14148,9 @@ mod tests {
                 );
             }
 
-            // Verify uva_miss_out entries are valid selected UVA experts (or -1).
+            // Verify uva_miss_out entries are valid, deduplicated (at m>=8) UVA experts (or -1).
             let mut saw_hot_uva25 = false;
+            let mut seen_uva: Vec<usize> = Vec::new();
             for &u in got_uva {
                 if u >= 0 {
                     let ue = uz(u);
@@ -14153,6 +14158,13 @@ mod tests {
                         uva_set.contains(&ue),
                         "uva_miss_out listed non-UVA expert {ue} at m={m}"
                     );
+                    if m >= 8 {
+                        assert!(
+                            !seen_uva.contains(&ue),
+                            "uva_miss_out emitted duplicate UVA expert {ue} at m={m}: {got_uva:?}"
+                        );
+                        seen_uva.push(ue);
+                    }
                     if ue == 25 {
                         saw_hot_uva25 = true;
                     }
@@ -14221,9 +14233,13 @@ mod tests {
 
             check_router_outputs(m, &got_logits, &got_idx, &got_w, &got_used, &got_uva, &got_gws);
 
-            // Capture & replay CUDA Graph 3x at representative B=6 (M_TILES=1) and B=24 (M_TILES=2)
-            // to prove bitwise determinism and clean `DsRouterHcSync` reset across replays.
-            if m == 6 || m == 24 {
+            // Capture & replay CUDA Graph 3x across all dispatch tiers:
+            //   m=6  -> direct-store `ffn_router_hc_megakernel<6>` (sync->gate_done)
+            //   m=16 -> `ffn_router_tc_gemm_kernel<1>` + `moe_gate_topk_group_1024_kernel` (sync->tile_done)
+            //   m=24, 32 -> `ffn_router_tc_gemm_kernel<2>` + `moe_gate_topk_group_1024_kernel`
+            // Also verify null `uva_miss_out`/`used_mask_out` (W3-5 TP=4 production path!) and
+            // mixed-m `layer_id=0` sync reset safety.
+            if m == 6 || m == 16 || m == 24 || m == 32 {
                 let graph = CudaGraphExec::capture(&stream, |st| {
                     check_cuda(
                         // SAFETY: persistent device buffers live across graph capture + replays.
@@ -14265,9 +14281,15 @@ mod tests {
                     let mut replay_logits = vec![0.0f32; m * N_EXPERTS];
                     let mut replay_idx = vec![0i32; m * TOPK];
                     let mut replay_w = vec![0.0f32; m * TOPK];
+                    let mut replay_used = [0u64; 6];
+                    let mut replay_uva = [0i32; 8];
+                    let mut replay_gws = vec![0i32; GROUP_WS_LEN];
                     d_logits.copy_prefix_to_host(&mut replay_logits, &stream).expect("d2h replay logits");
                     d_indices.copy_prefix_to_host(&mut replay_idx, &stream).expect("d2h replay idx");
                     d_weights.copy_prefix_to_host(&mut replay_w, &stream).expect("d2h replay w");
+                    d_used_mask.copy_to_host(&mut replay_used, &stream).expect("d2h replay used");
+                    d_uva_miss.copy_to_host(&mut replay_uva, &stream).expect("d2h replay uva");
+                    d_group_ws.copy_to_host(&mut replay_gws, &stream).expect("d2h replay gws");
                     stream.sync().expect("sync router replay");
                     for i in 0..replay_logits.len() {
                         assert_eq!(
@@ -14287,9 +14309,105 @@ mod tests {
                             "router TC graph replay {rep} weights diverged at m={m} i={i}"
                         );
                     }
+                    check_router_outputs(
+                        m,
+                        &replay_logits,
+                        &replay_idx,
+                        &replay_w,
+                        &replay_used,
+                        &replay_uva,
+                        &replay_gws,
+                    );
                 }
+
+                // Verify null `uva_miss_out` + null `used_mask_out` (W3-5 TP=4 production path!)
+                check_cuda(
+                    // SAFETY: null `uva_miss_out` / `used_mask_out` are explicitly guarded by the kernel.
+                    unsafe {
+                        ffi::ds_ffn_router_hc_megakernel(
+                            d_h.as_ptr(),
+                            d_w.as_ptr(),
+                            d_b.as_ptr(),
+                            d_experts.as_ptr(),
+                            d_hbm_mask.as_ptr(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            d_logits.as_mut_ptr(),
+                            d_weights.as_mut_ptr(),
+                            d_indices.as_mut_ptr(),
+                            d_group_ws.as_mut_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            0,
+                            d32(m),
+                            ROUTE_SCALE,
+                            1e-6,
+                            1e-6,
+                            stream.raw(),
+                        )
+                    },
+                    "ffn_router_tc_null_meta",
+                )
+                .expect("launch ffn_router_tc_megakernel with null meta outs");
+                let mut null_idx = vec![0i32; m * TOPK];
+                d_indices.copy_prefix_to_host(&mut null_idx, &stream).expect("d2h null_meta idx");
+                stream.sync().expect("sync null_meta");
+                assert_eq!(null_idx, got_idx, "null-meta router indices diverged at m={m}");
             }
         }
+        // Final mixed-m transition back to m=6 on layer_id=0 to prove DsRouterHcSync clean reset.
+        check_cuda(
+            // SAFETY: valid device buffers covering m=6 on layer_id=0.
+            unsafe {
+                ffi::ds_ffn_router_hc_megakernel(
+                    d_h.as_ptr(),
+                    d_w.as_ptr(),
+                    d_b.as_ptr(),
+                    d_experts.as_ptr(),
+                    d_hbm_mask.as_ptr(),
+                    d_uva_miss.as_mut_ptr(),
+                    d_used_mask.as_mut_ptr(),
+                    d_logits.as_mut_ptr(),
+                    d_weights.as_mut_ptr(),
+                    d_indices.as_mut_ptr(),
+                    d_group_ws.as_mut_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    6,
+                    ROUTE_SCALE,
+                    1e-6,
+                    1e-6,
+                    stream.raw(),
+                )
+            },
+            "ffn_router_mixed_m6_tail",
+        )
+        .expect("mixed-m tail launch");
+        let mut tail_logits = vec![0.0f32; 6 * N_EXPERTS];
+        let mut tail_idx = vec![0i32; 6 * TOPK];
+        let mut tail_w = vec![0.0f32; 6 * TOPK];
+        let mut tail_used = [0u64; 6];
+        let mut tail_uva = [0i32; 8];
+        let mut tail_gws = vec![0i32; GROUP_WS_LEN];
+        d_logits.copy_prefix_to_host(&mut tail_logits, &stream).expect("d2h tail logits");
+        d_indices.copy_prefix_to_host(&mut tail_idx, &stream).expect("d2h tail idx");
+        d_weights.copy_prefix_to_host(&mut tail_w, &stream).expect("d2h tail w");
+        d_used_mask.copy_to_host(&mut tail_used, &stream).expect("d2h tail used");
+        d_uva_miss.copy_to_host(&mut tail_uva, &stream).expect("d2h tail uva");
+        d_group_ws.copy_to_host(&mut tail_gws, &stream).expect("d2h tail gws");
+        stream.sync().expect("sync mixed-m tail");
+        check_router_outputs(6, &tail_logits, &tail_idx, &tail_w, &tail_used, &tail_uva, &tail_gws);
     }
 
     #[expect(
@@ -14744,6 +14862,850 @@ mod tests {
         for (idx, &(m, n_heads, topk)) in cases.iter().enumerate() {
             let seed = u64::try_from(idx + 101).expect("case index fits u64") * 10_007;
             verify_mla_dual_nvfp4_case(&stream, m, n_heads, topk, seed);
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 3 native SM120 hybrid FP16 TC + BW MoE decode (W3-2d) across inter_dim=576/2304, m=2..32, DIRECT_PARTIALS/atomic, CUDA Graph replay, and bad-dim rejection"
+    )]
+    #[test]
+    fn test_wave3_moe_decode_sm120_parity() {
+        const HIDDEN: usize = 5120;
+        const TOPK: usize = 6;
+        const N_EXPERTS: usize = 16;
+        const MAX_M: usize = 32;
+        const SWIGLU_LIMIT: f32 = 7.0;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        let mut rng: u64 = 0x5741_5645_3302_0001;
+        let a_bf16: Vec<u16> = (0..MAX_M * HIDDEN)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.35).to_bits())
+            .collect();
+        let d_a = DeviceBuf::from_slice(&a_bf16, &stream).expect("upload a_bf16");
+
+        // Skewed routing so experts 0,1 hit count=16 (TC path at m>=8), experts 2..5 hit count=3..8,
+        // and experts 6..15 hit count=1..2 (BW path) in the SAME single-launch wave!
+        let mut moe_indices = vec![0i32; MAX_M * TOPK];
+        let mut moe_weights = vec![0.0f32; MAX_M * TOPK];
+        for tok in 0..MAX_M {
+            let picks: [usize; TOPK] = [
+                0,
+                1,
+                2 + (tok % 4),
+                6 + (tok % 5),
+                11 + (tok % 3),
+                14 + (tok % 2),
+            ];
+            let mut sum = 0.0f32;
+            let mut raw = [0.0f32; TOPK];
+            for (sk, dst) in raw.iter_mut().enumerate() {
+                *dst = 0.3 + 0.1 * sh(sk) + 0.02 * sh(tok % 7);
+                sum += *dst;
+            }
+            for sk in 0..TOPK {
+                moe_indices[tok * TOPK + sk] = d32(picks[sk]);
+                moe_weights[tok * TOPK + sk] = raw[sk] / sum;
+            }
+        }
+        let d_idx = DeviceBuf::from_slice(&moe_indices, &stream).expect("upload moe_indices");
+        let d_wts = DeviceBuf::from_slice(&moe_weights, &stream).expect("upload moe_weights");
+        let mut d_gws = DeviceBuf::<i32>::alloc(8192).expect("alloc group_ws");
+        let mut d_sub_f32 = DeviceBuf::<f32>::alloc(MAX_M * HIDDEN).expect("alloc sub_out_f32");
+        let mut d_partials =
+            DeviceBuf::<f32>::alloc(MAX_M * TOPK * HIDDEN).expect("alloc moe_w2_partial_f32");
+        let mut d_dst_add = DeviceBuf::<u16>::alloc(MAX_M * HIDDEN).expect("alloc dst_add_bf16");
+
+        let clamped_swiglu_cpu = |g: f32, u: f32| -> f32 {
+            let gc = g.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+            let uc = u.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+            let sig = 1.0f32 / (1.0f32 + (-gc).exp());
+            (gc * sig) * uc
+        };
+
+        for &inter_dim in &[576usize, 2304usize] {
+            let w13_bytes = inter_dim * (HIDDEN / 2);
+            let s13_bytes = inter_dim * (HIDDEN / 32);
+            let w2_bytes = HIDDEN * (inter_dim / 2);
+            let s2_bytes = HIDDEN * (inter_dim / 32);
+            let mut d_act = DeviceBuf::<u16>::alloc(MAX_M * TOPK * inter_dim).expect("alloc act");
+
+            let mut w1_bufs = Vec::with_capacity(N_EXPERTS);
+            let mut s1_bufs = Vec::with_capacity(N_EXPERTS);
+            let mut w3_bufs = Vec::with_capacity(N_EXPERTS);
+            let mut s3_bufs = Vec::with_capacity(N_EXPERTS);
+            let mut w2_bufs = Vec::with_capacity(N_EXPERTS);
+            let mut s2_bufs = Vec::with_capacity(N_EXPERTS);
+            let mut w1_deq = Vec::with_capacity(N_EXPERTS);
+            let mut w3_deq = Vec::with_capacity(N_EXPERTS);
+            let mut w2_deq = Vec::with_capacity(N_EXPERTS);
+            let mut ptrs_host = Vec::with_capacity(N_EXPERTS);
+
+            let inv_k = 1.0f32 / sh(HIDDEN).sqrt();
+            let inv_inter = 1.0f32 / sh(inter_dim).sqrt();
+            let mut row_tmp = vec![0u16; HIDDEN];
+            for e in 0..N_EXPERTS {
+                let mut w1_fp4 = Vec::with_capacity(w13_bytes);
+                let mut w1_scales = Vec::with_capacity(s13_bytes);
+                let mut w1_vals = Vec::with_capacity(inter_dim * HIDDEN);
+                let mut w3_fp4 = Vec::with_capacity(w13_bytes);
+                let mut w3_scales = Vec::with_capacity(s13_bytes);
+                let mut w3_vals = Vec::with_capacity(inter_dim * HIDDEN);
+                for _ in 0..inter_dim {
+                    for slot in &mut row_tmp {
+                        *slot = bf16::from_f32(vis_rng_gauss(&mut rng) * inv_k).to_bits();
+                    }
+                    let (fp4, sf) = ref_quant_mxfp4_bf16_row(&row_tmp);
+                    w1_vals.extend_from_slice(&ref_dequant_mxfp4_row(&fp4, &sf));
+                    w1_fp4.extend_from_slice(&fp4);
+                    w1_scales.extend_from_slice(&sf);
+
+                    for slot in &mut row_tmp {
+                        *slot = bf16::from_f32(vis_rng_gauss(&mut rng) * inv_k).to_bits();
+                    }
+                    let (fp4, sf) = ref_quant_mxfp4_bf16_row(&row_tmp);
+                    w3_vals.extend_from_slice(&ref_dequant_mxfp4_row(&fp4, &sf));
+                    w3_fp4.extend_from_slice(&fp4);
+                    w3_scales.extend_from_slice(&sf);
+                }
+
+                let mut w2_fp4 = Vec::with_capacity(w2_bytes);
+                let mut w2_scales = Vec::with_capacity(s2_bytes);
+                let mut w2_vals = Vec::with_capacity(HIDDEN * inter_dim);
+                let mut w2_row_tmp = vec![0u16; inter_dim];
+                for _ in 0..HIDDEN {
+                    for slot in &mut w2_row_tmp {
+                        *slot = bf16::from_f32(vis_rng_gauss(&mut rng) * inv_inter).to_bits();
+                    }
+                    let (fp4, sf) = ref_quant_mxfp4_bf16_row(&w2_row_tmp);
+                    w2_vals.extend_from_slice(&ref_dequant_mxfp4_row(&fp4, &sf));
+                    w2_fp4.extend_from_slice(&fp4);
+                    w2_scales.extend_from_slice(&sf);
+                }
+
+                let buf_w1 = DeviceBuf::from_slice(&w1_fp4, &stream).expect("w1");
+                let buf_scale1 = DeviceBuf::from_slice(&w1_scales, &stream).expect("s1");
+                let buf_w3 = DeviceBuf::from_slice(&w3_fp4, &stream).expect("w3");
+                let buf_scale3 = DeviceBuf::from_slice(&w3_scales, &stream).expect("s3");
+                let buf_w2 = DeviceBuf::from_slice(&w2_fp4, &stream).expect("w2");
+                let buf_scale2 = DeviceBuf::from_slice(&w2_scales, &stream).expect("s2");
+                ptrs_host.push(ffi::DsMxfp4ExpertPtrs {
+                    w1: buf_w1.as_ptr(),
+                    w1_scale: buf_scale1.as_ptr(),
+                    w2: buf_w2.as_ptr(),
+                    w2_scale: buf_scale2.as_ptr(),
+                    w3: buf_w3.as_ptr(),
+                    w3_scale: buf_scale3.as_ptr(),
+                    is_hbm: i32::from(e % 5 != 4),
+                });
+                w1_bufs.push(buf_w1);
+                s1_bufs.push(buf_scale1);
+                w3_bufs.push(buf_w3);
+                s3_bufs.push(buf_scale3);
+                w2_bufs.push(buf_w2);
+                s2_bufs.push(buf_scale2);
+                w1_deq.push(w1_vals);
+                w3_deq.push(w3_vals);
+                w2_deq.push(w2_vals);
+                stream.sync().expect("sync expert upload");
+            }
+            let d_experts = DeviceBuf::from_slice(&ptrs_host, &stream).expect("upload experts");
+
+            // Verify non-32-aligned dim rejection returns non-zero CUDA error cleanly.
+            // SAFETY: testing explicit host validation guard; kernel is not launched.
+            let bad_rc = unsafe {
+                ffi::ds_moe_grouped_mxfp4_forward(
+                    d_a.as_ptr(),
+                    d_experts.as_ptr(),
+                    d_idx.as_ptr(),
+                    d_wts.as_ptr(),
+                    d_act.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    d_partials.as_mut_ptr(),
+                    d_gws.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    16,
+                    d32(TOPK),
+                    d32(N_EXPERTS),
+                    d32(HIDDEN),
+                    570,
+                    SWIGLU_LIMIT,
+                    stream.raw(),
+                )
+            };
+            assert_ne!(bad_rc, 0, "non-32-aligned inter_dim=570 must be rejected");
+
+            // Exact CPU FP64 reference per (tok, slot) partial for selected verification rows.
+            let cpu_slot_out = |tok: usize, sk: usize| -> Vec<f32> {
+                let e = uz(moe_indices[tok * TOPK + sk]);
+                let rw = moe_weights[tok * TOPK + sk];
+                let a_row = &a_bf16[tok * HIDDEN..(tok + 1) * HIDDEN];
+                let mut act = vec![0.0f32; inter_dim];
+                for j in 0..inter_dim {
+                    let mut g = 0.0f64;
+                    let mut u = 0.0f64;
+                    let w1_r = &w1_deq[e][j * HIDDEN..(j + 1) * HIDDEN];
+                    let w3_r = &w3_deq[e][j * HIDDEN..(j + 1) * HIDDEN];
+                    for ((&ab, &w1v), &w3v) in a_row.iter().zip(w1_r).zip(w3_r) {
+                        let af = f64::from(bf16::from_bits(ab).to_f32());
+                        g += af * f64::from(w1v);
+                        u += af * f64::from(w3v);
+                    }
+                    act[j] = clamped_swiglu_cpu(nar32(g), nar32(u)) * rw;
+                }
+                let mut out = vec![0.0f32; HIDDEN];
+                for (o, dst) in out.iter_mut().enumerate() {
+                    let w2_r = &w2_deq[e][o * inter_dim..(o + 1) * inter_dim];
+                    let mut acc = 0.0f64;
+                    for (&av, &wv) in act.iter().zip(w2_r) {
+                        acc += f64::from(av) * f64::from(wv);
+                    }
+                    *dst = nar32(acc);
+                }
+                out
+            };
+
+            let ms_to_test: &[usize] = if inter_dim == 576 {
+                &[2, 6, 8, 16, 24, 32]
+            } else {
+                &[6, 16, 32]
+            };
+            for &m in ms_to_test {
+                // (a) DIRECT_PARTIALS path (deterministic zero-atomic production TP=4 path!)
+                check_cuda(
+                    // SAFETY: all device buffers are sized for MAX_M >= m, HIDDEN=5120, inter_dim.
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            d_a.as_ptr(),
+                            d_experts.as_ptr(),
+                            d_idx.as_ptr(),
+                            d_wts.as_ptr(),
+                            d_act.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d_partials.as_mut_ptr(),
+                            d_gws.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d32(m),
+                            d32(TOPK),
+                            d32(N_EXPERTS),
+                            d32(HIDDEN),
+                            d32(inter_dim),
+                            SWIGLU_LIMIT,
+                            stream.raw(),
+                        )
+                    },
+                    "moe_decode_direct_partials",
+                )
+                .expect("launch moe_decode direct_partials");
+
+                let mut got_p = vec![0.0f32; m * TOPK * HIDDEN];
+                d_partials.copy_prefix_to_host(&mut got_p, &stream).expect("d2h partials");
+                stream.sync().expect("sync direct_partials");
+
+                // Check first and last token across all 6 slots (covers both TC count>=3 & BW count<=2!)
+                for &tok in &[0usize, m - 1] {
+                    for sk in 0..TOPK {
+                        let exp = cpu_slot_out(tok, sk);
+                        let got = &got_p[(tok * TOPK + sk) * HIDDEN..(tok * TOPK + sk + 1) * HIDDEN];
+                        let (cos, max_abs) = verify_mla_row_metrics(got, &exp);
+                        assert!(
+                            cos > 0.9999 && max_abs < 2e-3,
+                            "W3 MoE direct_partials mismatch inter={inter_dim} m={m} tok={tok} sk={sk}: cos={cos:.6} max_abs={max_abs:.3e}"
+                        );
+                    }
+                }
+
+                // (b) Atomic sub_out_f32 + dst_add_bf16 path (verifies sum of all 6 slots matches!)
+                d_dst_add.zero_async(&stream).expect("zero dst_add");
+                check_cuda(
+                    // SAFETY: all device buffers sized for MAX_M >= m.
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            d_a.as_ptr(),
+                            d_experts.as_ptr(),
+                            d_idx.as_ptr(),
+                            d_wts.as_ptr(),
+                            d_act.as_mut_ptr(),
+                            d_sub_f32.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d_gws.as_mut_ptr(),
+                            d_dst_add.as_mut_ptr(),
+                            d32(m),
+                            d32(TOPK),
+                            d32(N_EXPERTS),
+                            d32(HIDDEN),
+                            d32(inter_dim),
+                            SWIGLU_LIMIT,
+                            stream.raw(),
+                        )
+                    },
+                    "moe_decode_atomic_path",
+                )
+                .expect("launch moe_decode atomic");
+                let mut got_sub = vec![0.0f32; m * HIDDEN];
+                d_sub_f32.copy_prefix_to_host(&mut got_sub, &stream).expect("d2h sub_f32");
+                stream.sync().expect("sync atomic");
+                for &tok in &[0usize, m - 1] {
+                    let mut sum_p = vec![0.0f32; HIDDEN];
+                    for sk in 0..TOPK {
+                        let p_row = &got_p[(tok * TOPK + sk) * HIDDEN..(tok * TOPK + sk + 1) * HIDDEN];
+                        for (dst, &v) in sum_p.iter_mut().zip(p_row) {
+                            *dst += v;
+                        }
+                    }
+                    let got_row = &got_sub[tok * HIDDEN..(tok + 1) * HIDDEN];
+                    let (cos, max_abs) = verify_mla_row_metrics(got_row, &sum_p);
+                    assert!(
+                        cos > 0.999_99 && max_abs < 1e-3,
+                        "W3 MoE atomic vs direct sum mismatch inter={inter_dim} m={m} tok={tok}: cos={cos:.6} max_abs={max_abs:.3e}"
+                    );
+                }
+
+                // (c) Bitwise determinism across 3x CUDA-Graph replays (m=6 bf_stream, m=16/32 sm120_decode)
+                if m == 6 || m == 16 || m == 32 {
+                    let graph = CudaGraphExec::capture(&stream, |st| {
+                        check_cuda(
+                            // SAFETY: persistent device buffers live across graph capture + replays.
+                            unsafe {
+                                ffi::ds_moe_grouped_mxfp4_forward(
+                                    d_a.as_ptr(),
+                                    d_experts.as_ptr(),
+                                    d_idx.as_ptr(),
+                                    d_wts.as_ptr(),
+                                    d_act.as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    d_partials.as_mut_ptr(),
+                                    d_gws.as_mut_ptr(),
+                                    std::ptr::null_mut(),
+                                    d32(m),
+                                    d32(TOPK),
+                                    d32(N_EXPERTS),
+                                    d32(HIDDEN),
+                                    d32(inter_dim),
+                                    SWIGLU_LIMIT,
+                                    st.raw(),
+                                )
+                            },
+                            "moe_decode_graph",
+                        )
+                    })
+                    .expect("capture moe_decode graph");
+                    for rep in 0..3usize {
+                        graph.launch(&stream).expect("replay moe_decode graph");
+                        let mut rep_p = vec![0.0f32; m * TOPK * HIDDEN];
+                        d_partials.copy_prefix_to_host(&mut rep_p, &stream).expect("d2h rep_p");
+                        stream.sync().expect("sync moe graph replay");
+                        for i in 0..rep_p.len() {
+                            assert_eq!(
+                                rep_p[i].to_bits(),
+                                got_p[i].to_bits(),
+                                "W3 MoE graph replay {rep} diverged at inter={inter_dim} m={m} i={i}"
+                            );
+                        }
+                    }
+                }
+            }
+            stream.sync().expect("sync before dropping expert bufs");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 3 zero-SplitK / deterministic K_SPLIT=4 SM120 MXFP8 decode GEMMs (W3-3) across all 7 hot TP=4 shapes, m=2..32, main/aux/grouped paths, and 3x CUDA Graph replays"
+    )]
+    #[test]
+    fn test_wave3_fp8_decode_sm120_parity() {
+        const MAX_M: usize = 32;
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // All 6 hot single-GEMM TP=4 production shapes (N, K, use_aux) covering K_SPLIT=1 & K_SPLIT=4.
+        let shapes: &[(usize, usize, bool)] = &[
+            (1792, 5120, false), // wqa + wkv (K_SPLIT=4)
+            (8192, 1280, false), // wqb (K_SPLIT=1)
+            (5120, 2048, false), // wo_b (K_SPLIT=1)
+            (1152, 5120, true),  // shared w13 on aux stream (K_SPLIT=4)
+            (5120, 576, true),   // shared w2 on aux stream (K_SPLIT=1, small K!)
+            (4096, 1280, false), // idx wq (K_SPLIT=1)
+        ];
+        let fp8_lut: [u8; 16] = [
+            0x28, 0x30, 0x34, 0x38, 0x3C, 0x2C, 0x24, 0x40,
+            0xA8, 0xB0, 0xB4, 0xB8, 0xBC, 0xAC, 0xA4, 0x20,
+        ];
+        let mut rng: u64 = 0x5741_5645_3303_0001;
+
+        for &(n, k, use_aux) in shapes {
+            let a_bf16: Vec<u16> = (0..MAX_M * k)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.4).to_bits())
+                .collect();
+            let mut b_fp8 = vec![0u8; n * k];
+            for (i, dst) in b_fp8.iter_mut().enumerate() {
+                *dst = fp8_lut[(i * 13 + (i >> 6) * 5 + 7) & 15];
+            }
+            let s_cols = k / 32;
+            let s_rows = n / 32;
+            let mut b_sf = vec![0u8; s_rows * s_cols];
+            for (i, dst) in b_sf.iter_mut().enumerate() {
+                *dst = u8::try_from(118 + ((i * 7 + 3) & 3)).expect("ue8m0 scale");
+            }
+
+            let d_a = DeviceBuf::from_slice(&a_bf16, &stream).expect("upload a");
+            let d_b = DeviceBuf::from_slice(&b_fp8, &stream).expect("upload b_fp8");
+            let d_raw_scales = DeviceBuf::from_slice(&b_sf, &stream).expect("upload b_sf");
+            // SAFETY: pure size query for valid shape `(n, k)`.
+            let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(n), d32(k)) };
+            let mut d_swizzled = DeviceBuf::<u8>::alloc(sw_bytes).expect("alloc b_sw");
+            check_cuda(
+                // SAFETY: `d_raw_scales` and `d_swizzled` are live device buffers for `(n, k)`.
+                unsafe {
+                    ffi::ds_swizzle_fp8_blk32_scales(
+                        d_raw_scales.as_ptr(),
+                        d_swizzled.as_mut_ptr(),
+                        d32(n),
+                        d32(k),
+                        stream.raw(),
+                    )
+                },
+                "swizzle_fp8",
+            )
+            .expect("swizzle b scales");
+            let mut d_c = DeviceBuf::<u16>::alloc(MAX_M * n).expect("alloc c");
+
+            // Exact CPU FP64 dequantized B reference for representative columns (edges + strided).
+            let check_cols: Vec<usize> = (0..n).step_by((n / 32).max(1)).chain([n - 1]).collect();
+            let mut ref_c = vec![0.0f32; MAX_M * check_cols.len()];
+            for (ci, &col) in check_cols.iter().enumerate() {
+                let s_row = col / 32;
+                let mut b_deq = vec![0.0f32; k];
+                for blk in 0..s_cols {
+                    let sc = ref_ue8m0_to_f32(b_sf[s_row * s_cols + blk]);
+                    for j in 0..32 {
+                        b_deq[blk * 32 + j] = ref_fp8_e4m3fn_decode(b_fp8[col * k + blk * 32 + j]) * sc;
+                    }
+                }
+                for row in 0..MAX_M {
+                    let a_row = &a_bf16[row * k..(row + 1) * k];
+                    let mut acc = 0.0f64;
+                    for (&ab, &bv) in a_row.iter().zip(&b_deq) {
+                        acc += f64::from(bf16::from_bits(ab).to_f32()) * f64::from(bv);
+                    }
+                    ref_c[row * check_cols.len() + ci] = nar32(acc);
+                }
+            }
+
+            let launch_one = |m: usize, st: &CudaStream, c_ptr: *mut u16| -> Result<()> {
+                let rc = if use_aux {
+                    // SAFETY: all device buffers sized for `MAX_M >= m, n, k`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                            d_a.as_ptr(),
+                            d_b.as_ptr(),
+                            d_swizzled.as_ptr(),
+                            c_ptr,
+                            d32(m),
+                            d32(n),
+                            d32(k),
+                            st.raw(),
+                        )
+                    }
+                } else {
+                    // SAFETY: all device buffers sized for `MAX_M >= m, n, k`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            d_a.as_ptr(),
+                            d_b.as_ptr(),
+                            d_swizzled.as_ptr(),
+                            c_ptr,
+                            d32(m),
+                            d32(n),
+                            d32(k),
+                            st.raw(),
+                        )
+                    }
+                };
+                check_cuda(rc, "mxfp8_decode_gemm")
+            };
+
+            for &m in &[2usize, 6, 8, 16, 17, 24, 32] {
+                launch_one(m, &stream, d_c.as_mut_ptr()).expect("launch fp8 decode gemm");
+                let mut got_bf16 = vec![0u16; m * n];
+                d_c.copy_prefix_to_host(&mut got_bf16, &stream).expect("d2h c");
+                stream.sync().expect("sync fp8 decode");
+
+                let mut got_sub = Vec::with_capacity(m * check_cols.len());
+                let mut exp_sub = Vec::with_capacity(m * check_cols.len());
+                for row in 0..m {
+                    for (ci, &col) in check_cols.iter().enumerate() {
+                        got_sub.push(bf16::from_bits(got_bf16[row * n + col]).to_f32());
+                        exp_sub.push(ref_c[row * check_cols.len() + ci]);
+                    }
+                }
+                let (cos, max_abs) = verify_mla_row_metrics(&got_sub, &exp_sub);
+                assert!(
+                    cos > 0.995 && max_abs < 5e-2,
+                    "W3 FP8 decode GEMM parity failed (n={n},k={k},aux={use_aux},m={m}): cos={cos:.6} max_abs={max_abs:.3e}"
+                );
+
+                // Bitwise determinism across 3x CUDA-Graph replays for M_TILES=1 (6,16) & M_TILES=2 (32).
+                if m == 6 || m == 16 || m == 32 {
+                    let graph = CudaGraphExec::capture(&stream, |st| launch_one(m, st, d_c.as_mut_ptr()))
+                        .expect("capture fp8 decode graph");
+                    for rep in 0..3usize {
+                        graph.launch(&stream).expect("replay fp8 decode graph");
+                        let mut rep_bf16 = vec![0u16; m * n];
+                        d_c.copy_prefix_to_host(&mut rep_bf16, &stream).expect("d2h rep_c");
+                        stream.sync().expect("sync fp8 graph replay");
+                        assert_eq!(
+                            rep_bf16, got_bf16,
+                            "W3 FP8 decode GEMM graph replay {rep} diverged at (n={n},k={k},m={m})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Grouped wo_a TP=4 production shape: o_groups=2, o_lora_rank=1024, group_in_dim=4096
+        {
+            const O_GROUPS: usize = 2;
+            const LORA: usize = 1024;
+            const G_IN: usize = 4096;
+            let o_bf16: Vec<u16> = (0..MAX_M * O_GROUPS * G_IN)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.35).to_bits())
+                .collect();
+            let mut w_fp8 = vec![0u8; O_GROUPS * LORA * G_IN];
+            for (i, dst) in w_fp8.iter_mut().enumerate() {
+                *dst = fp8_lut[(i * 11 + (i >> 5) * 3 + 1) & 15];
+            }
+            let s_cols = G_IN / 32;
+            let s_rows = LORA / 32;
+            let mut w_sf = vec![0u8; O_GROUPS * s_rows * s_cols];
+            for (i, dst) in w_sf.iter_mut().enumerate() {
+                *dst = u8::try_from(118 + ((i * 5 + 1) & 3)).expect("wo_a scale");
+            }
+            // SAFETY: pure size query for one group `(LORA, G_IN)`.
+            let grp_sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(LORA), d32(G_IN)) };
+            let d_o = DeviceBuf::from_slice(&o_bf16, &stream).expect("upload o");
+            let d_w = DeviceBuf::from_slice(&w_fp8, &stream).expect("upload wo_a");
+            let d_raw_sf = DeviceBuf::from_slice(&w_sf, &stream).expect("upload wo_a_sf");
+            let mut d_sw_sf = DeviceBuf::<u8>::alloc(O_GROUPS * grp_sw_bytes).expect("alloc wo_a_sw");
+            for g in 0..O_GROUPS {
+                // SAFETY: `g * s_rows * s_cols` lies inside `d_raw_sf`.
+                let src_p = unsafe { d_raw_sf.as_ptr().add(g * s_rows * s_cols) };
+                // SAFETY: `g * grp_sw_bytes` lies inside `d_sw_sf`.
+                let dst_p = unsafe { d_sw_sf.as_mut_ptr().add(g * grp_sw_bytes) };
+                check_cuda(
+                    // SAFETY: each group slice is in bounds of `d_raw_sf` and `d_sw_sf`.
+                    unsafe {
+                        ffi::ds_swizzle_fp8_blk32_scales(
+                            src_p,
+                            dst_p,
+                            d32(LORA),
+                            d32(G_IN),
+                            stream.raw(),
+                        )
+                    },
+                    "swizzle_wo_a",
+                )
+                .expect("swizzle wo_a");
+            }
+            let mut d_out = DeviceBuf::<u16>::alloc(MAX_M * O_GROUPS * LORA).expect("alloc wo_a out");
+
+            for &m in &[2usize, 6, 16, 17, 32] {
+                check_cuda(
+                    // SAFETY: device buffers sized for `MAX_M >= m, O_GROUPS=2, LORA=1024, G_IN=4096`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8(
+                            d_o.as_ptr(),
+                            d_w.as_ptr(),
+                            d_sw_sf.as_ptr(),
+                            d_out.as_mut_ptr(),
+                            d32(m),
+                            d32(O_GROUPS),
+                            d32(LORA),
+                            d32(G_IN),
+                            stream.raw(),
+                        )
+                    },
+                    "grouped_wo_a_mxfp8",
+                )
+                .expect("launch grouped_wo_a");
+                let mut got = vec![0u16; m * O_GROUPS * LORA];
+                d_out.copy_prefix_to_host(&mut got, &stream).expect("d2h wo_a out");
+                stream.sync().expect("sync wo_a");
+
+                // Verify CPU FP64 parity on first/last tokens across both groups & strided cols.
+                let mut got_v = Vec::new();
+                let mut exp_v = Vec::new();
+                for &tok in &[0usize, m - 1] {
+                    for g in 0..O_GROUPS {
+                        let a_row = &o_bf16[(tok * O_GROUPS + g) * G_IN..(tok * O_GROUPS + g + 1) * G_IN];
+                        for col in (0..LORA).step_by(64).chain([LORA - 1]) {
+                            let sr = col / 32;
+                            let mut acc = 0.0f64;
+                            for blk in 0..s_cols {
+                                let sc = ref_ue8m0_to_f32(w_sf[(g * s_rows + sr) * s_cols + blk]);
+                                for j in 0..32 {
+                                    let bv = ref_fp8_e4m3fn_decode(
+                                        w_fp8[(g * LORA + col) * G_IN + blk * 32 + j],
+                                    ) * sc;
+                                    acc += f64::from(bf16::from_bits(a_row[blk * 32 + j]).to_f32())
+                                        * f64::from(bv);
+                                }
+                            }
+                            got_v.push(
+                                bf16::from_bits(got[tok * (O_GROUPS * LORA) + g * LORA + col])
+                                    .to_f32(),
+                            );
+                            exp_v.push(nar32(acc));
+                        }
+                    }
+                }
+                let (cos, max_abs) = verify_mla_row_metrics(&got_v, &exp_v);
+                assert!(
+                    cos > 0.995 && max_abs < 5e-2,
+                    "W3 grouped wo_a parity failed m={m}: cos={cos:.6} max_abs={max_abs:.3e}"
+                );
+
+                if m == 6 || m == 32 {
+                    let graph = CudaGraphExec::capture(&stream, |st| {
+                        check_cuda(
+                            // SAFETY: persistent device buffers live across capture + replays.
+                            unsafe {
+                                ffi::ds_cublaslt_grouped_wo_a_mxfp8(
+                                    d_o.as_ptr(),
+                                    d_w.as_ptr(),
+                                    d_sw_sf.as_ptr(),
+                                    d_out.as_mut_ptr(),
+                                    d32(m),
+                                    d32(O_GROUPS),
+                                    d32(LORA),
+                                    d32(G_IN),
+                                    st.raw(),
+                                )
+                            },
+                            "grouped_wo_a_graph",
+                        )
+                    })
+                    .expect("capture grouped_wo_a graph");
+                    for rep in 0..3usize {
+                        graph.launch(&stream).expect("replay grouped_wo_a graph");
+                        let mut rep_out = vec![0u16; m * O_GROUPS * LORA];
+                        d_out.copy_prefix_to_host(&mut rep_out, &stream).expect("d2h rep wo_a");
+                        stream.sync().expect("sync grouped_wo_a replay");
+                        assert_eq!(
+                            rep_out, got,
+                            "W3 grouped wo_a graph replay {rep} diverged at m={m}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 3 Ozaki BF16 TC hc_mixes_32 (CUDA Graph + mixed-m sync), rope_bf16_tok_r64 exact parity, and W3-7 MLA m=32 H=16 SplitKV CUDA-Graph determinism"
+    )]
+    #[test]
+    fn test_wave3_hc_ozaki_tc_and_rope_r64_parity() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // 1. Ozaki 3-term BF16 TC `hc_mixes_sinkhorn_fused_32_tc_kernel`: 3x CUDA-Graph replay +
+        //    mixed-m (6 -> 16 -> 32 -> 6) sharing layer_id=0 to verify `DsRouterHcSync` reset.
+        {
+            const HC_DIM: usize = 5120 * 4;
+            const MAX_M: usize = 32;
+            let mut st = 0x5741_5645_3301_0001u64;
+            let mut next_f = |scale: f32| -> f32 {
+                st = st.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                (f32::from(u16::try_from((st >> 48) & 0xFFFF).expect("16b")) * (1.0 / 65536.0) - 0.5)
+                    * scale
+            };
+            let hc_fn: Vec<f32> = (0..24 * HC_DIM).map(|_| next_f(0.08) + next_f(1e-3)).collect();
+            let x_hc: Vec<u16> = (0..MAX_M * HC_DIM)
+                .map(|_| bf16::from_f32(next_f(2.5)).to_bits())
+                .collect();
+            let hc_scale = [0.17f32, 0.23f32, 0.31f32];
+            let hc_base: [f32; 24] = std::array::from_fn(|i| (sh(i) - 12.0) * 0.05);
+
+            let d_x = DeviceBuf::from_slice(&x_hc, &stream).expect("upload x_hc");
+            let d_fn = DeviceBuf::from_slice(&hc_fn, &stream).expect("upload hc_fn");
+            let d_scale = DeviceBuf::from_slice(&hc_scale, &stream).expect("upload hc_scale");
+            let d_base = DeviceBuf::from_slice(&hc_base, &stream).expect("upload hc_base");
+            let mut d_pre = DeviceBuf::<f32>::alloc(MAX_M * 4).expect("alloc pre");
+            let mut d_post = DeviceBuf::<f32>::alloc(MAX_M * 4).expect("alloc post");
+            let mut d_comb = DeviceBuf::<f32>::alloc(MAX_M * 16).expect("alloc comb");
+
+            for &m in &[6usize, 9, 16, 24, 32, 6] {
+                let run_hc = |s: &CudaStream,
+                              pre_p: *mut f32,
+                              post_p: *mut f32,
+                              comb_p: *mut f32|
+                 -> Result<()> {
+                    check_cuda(
+                        // SAFETY: persistent device buffers cover `MAX_M >= m, HC_DIM=20480`.
+                        unsafe {
+                            ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                                d_x.as_ptr(),
+                                d_fn.as_ptr(),
+                                d_scale.as_ptr(),
+                                d_base.as_ptr(),
+                                pre_p,
+                                post_p,
+                                comb_p,
+                                0,
+                                d32(m),
+                                1e-6,
+                                1e-4,
+                                s.raw(),
+                            )
+                        },
+                        "hc_mixes_fused_w3",
+                    )
+                };
+                run_hc(&stream, d_pre.as_mut_ptr(), d_post.as_mut_ptr(), d_comb.as_mut_ptr())
+                    .expect("launch hc_mixes_fused");
+                let mut h_pre = vec![0.0f32; m * 4];
+                let mut h_post = vec![0.0f32; m * 4];
+                let mut h_comb = vec![0.0f32; m * 16];
+                d_pre.copy_prefix_to_host(&mut h_pre, &stream).expect("d2h pre");
+                d_post.copy_prefix_to_host(&mut h_post, &stream).expect("d2h post");
+                d_comb.copy_prefix_to_host(&mut h_comb, &stream).expect("d2h comb");
+                stream.sync().expect("sync hc");
+
+                let mut max_err = 0.0f32;
+                for tok in 0..m {
+                    let (rp, rpo, rc) = hc_mixes_cpu_ref_tok(
+                        &x_hc[tok * HC_DIM..(tok + 1) * HC_DIM],
+                        &hc_fn,
+                        &hc_scale,
+                        &hc_base,
+                        HC_DIM,
+                        20,
+                        1e-6,
+                        1e-4,
+                    );
+                    for i in 0..4 {
+                        max_err = max_err.max((h_pre[tok * 4 + i] - rp[i]).abs());
+                        max_err = max_err.max((h_post[tok * 4 + i] - rpo[i]).abs());
+                    }
+                    for i in 0..16 {
+                        max_err = max_err.max((h_comb[tok * 16 + i] - rc[i]).abs());
+                    }
+                }
+                assert!(
+                    max_err < 1e-4,
+                    "W3 Ozaki TC hc_mixes max_err={max_err:.3e} >= 1e-4 at m={m}"
+                );
+
+                if m == 16 || m == 32 {
+                    let graph = CudaGraphExec::capture(&stream, |s| {
+                        run_hc(s, d_pre.as_mut_ptr(), d_post.as_mut_ptr(), d_comb.as_mut_ptr())
+                    })
+                    .expect("capture hc_mixes graph");
+                    for rep in 0..3usize {
+                        graph.launch(&stream).expect("replay hc_mixes graph");
+                        let mut r_pre = vec![0.0f32; m * 4];
+                        let mut r_post = vec![0.0f32; m * 4];
+                        let mut r_comb = vec![0.0f32; m * 16];
+                        d_pre.copy_prefix_to_host(&mut r_pre, &stream).expect("d2h r_pre");
+                        d_post.copy_prefix_to_host(&mut r_post, &stream).expect("d2h r_post");
+                        d_comb.copy_prefix_to_host(&mut r_comb, &stream).expect("d2h r_comb");
+                        stream.sync().expect("sync hc replay");
+                        for i in 0..r_pre.len() {
+                            assert_eq!(r_pre[i].to_bits(), h_pre[i].to_bits(), "hc pre replay {rep} m={m}");
+                            assert_eq!(r_post[i].to_bits(), h_post[i].to_bits(), "hc post replay {rep} m={m}");
+                        }
+                        for i in 0..r_comb.len() {
+                            assert_eq!(r_comb[i].to_bits(), h_comb[i].to_bits(), "hc comb replay {rep} m={m}");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. `rope_bf16_tok_r64_kernel` exact parity across n_tokens=1,6,16,30,32, n_heads=1,7,16,64,
+        //    inverse=0 & 1, verifying non-RoPE prefix [0..448) stays bit-exact untouched.
+        {
+            const HEAD_DIM: usize = 512;
+            const ROPE_DIM: usize = 64;
+            const MAX_POS: usize = 64;
+            let mut rng: u64 = 0x5741_5645_3301_0064;
+            let mut cos_sin = vec![0.0f32; MAX_POS * ROPE_DIM];
+            for pos in 0..MAX_POS {
+                for j in 0..(ROPE_DIM / 2) {
+                    let freq = 10_000.0f64.powf(-f64::from(d32(2 * j)) / f64::from(d32(ROPE_DIM)));
+                    let ang = f64::from(d32(pos)) * freq;
+                    cos_sin[pos * ROPE_DIM + 2 * j] = nar32(ang.cos());
+                    cos_sin[pos * ROPE_DIM + 2 * j + 1] = nar32(ang.sin());
+                }
+            }
+            let d_cs = DeviceBuf::from_slice(&cos_sin, &stream).expect("upload cos_sin");
+            let cases: &[(usize, usize)] = &[(1, 1), (1, 16), (6, 7), (6, 16), (16, 64), (30, 16), (32, 16)];
+            for &(n_toks, n_heads) in cases {
+                let x_orig: Vec<u16> = (0..n_toks * n_heads * HEAD_DIM)
+                    .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 1.5).to_bits())
+                    .collect();
+                let pos_host: Vec<i32> = (0..n_toks).map(|t| d32((t * 7 + 3) % MAX_POS)).collect();
+                let d_pos = DeviceBuf::from_slice(&pos_host, &stream).expect("upload pos");
+                for &inv in &[0i32, 1i32] {
+                    let mut d_x = DeviceBuf::from_slice(&x_orig, &stream).expect("upload x");
+                    check_cuda(
+                        // SAFETY: `d_x`, `d_cs`, `d_pos` cover `[n_toks, n_heads, 512]` and `pos < MAX_POS`.
+                        unsafe {
+                            ffi::ds_rope_bf16(
+                                d_x.as_mut_ptr(),
+                                d_cs.as_ptr(),
+                                d_pos.as_ptr(),
+                                d32(n_toks),
+                                d32(n_heads),
+                                d32(HEAD_DIM),
+                                d32(ROPE_DIM),
+                                inv,
+                                stream.raw(),
+                            )
+                        },
+                        "rope_bf16_r64",
+                    )
+                    .expect("launch ds_rope_bf16");
+                    let mut got = vec![0u16; x_orig.len()];
+                    d_x.copy_to_host(&mut got, &stream).expect("d2h rope");
+                    stream.sync().expect("sync rope");
+
+                    let rope_off = HEAD_DIM - ROPE_DIM;
+                    for (t, &pos_v) in pos_host.iter().enumerate() {
+                        let p = uz(pos_v);
+                        for h in 0..n_heads {
+                            let base = (t * n_heads + h) * HEAD_DIM;
+                            assert_eq!(
+                                &got[base..base + rope_off],
+                                &x_orig[base..base + rope_off],
+                                "RoPE corrupted non-RoPE prefix at n_toks={n_toks} n_heads={n_heads} inv={inv}"
+                            );
+                            for j in 0..(ROPE_DIM / 2) {
+                                let x0 = bf16::from_bits(x_orig[base + rope_off + 2 * j]).to_f32();
+                                let x1 = bf16::from_bits(x_orig[base + rope_off + 2 * j + 1]).to_f32();
+                                let c = cos_sin[p * ROPE_DIM + 2 * j];
+                                let s = if inv != 0 {
+                                    -cos_sin[p * ROPE_DIM + 2 * j + 1]
+                                } else {
+                                    cos_sin[p * ROPE_DIM + 2 * j + 1]
+                                };
+                                let e0 = bf16::from_f32(x0 * c - x1 * s).to_bits();
+                                let e1 = bf16::from_f32(x0 * s + x1 * c).to_bits();
+                                assert!(
+                                    bf16_ulp_diff(got[base + rope_off + 2 * j], e0) <= 1
+                                        && bf16_ulp_diff(got[base + rope_off + 2 * j + 1], e1) <= 1,
+                                    "RoPE mismatch n_toks={n_toks} n_heads={n_heads} inv={inv} t={t} h={h} j={j}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

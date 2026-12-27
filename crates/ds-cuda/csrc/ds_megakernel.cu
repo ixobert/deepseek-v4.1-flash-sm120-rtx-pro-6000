@@ -14,12 +14,14 @@
 // handoff: the final CTA to finish its work tile is guaranteed by the SM103
 // GPU-scope release-acquire chain to observe all prior writes and immediately
 // executes the reduction/epilogue with 0ns wait latency:
-//   - FFN-Router Only TC Megakernel (192 CTAs = 24 N-tiles x 8 K-splits, h_b_hc == nullptr):
-//       * CTAs   0..191: double-buffered cp.async.16 + ldmatrix.x4 + mma.sync.m16n8k16 BF16->FP32
-//                        (M_TILES=1 for m<=16, M_TILES=2 for 17..32; 5 K-iters x 128 BF16/CTA) ->
-//                        intra-CTA warp reduction -> __threadfence() + __syncthreads() ->
-//                        last-arriver (old == 191) reduces 8 K-splits via 2x float4 cg loads,
-//                        stores gate_logits_f32, and runs topk_and_group_384_6 (1-wave on 188 SMs!).
+//   - FFN-Router Only TC Split Pipeline (h_b_hc == nullptr, m in [8, 32], single-stream per GPU):
+//       * Kernel 1 (`ffn_router_tc_gemm_kernel<1/2>`, 192 CTAs = 24 N-tiles x 8 K-splits):
+//           double-buffered cp.async.16 + ldmatrix.x4 + mma.sync.m16n8k16 BF16->FP32 ->
+//           coalesced router_partials[n_tile][k_split][m_row][16] -> 24 independent per-tile
+//           release-acquire counters (`sync->tile_done[24]`) reduce 8 K-splits in parallel in
+//           strict pairwise `__fadd_rn` order directly into `gate_logits_f32`!
+//       * Kernel 2 (`moe_gate_topk_group_1024_kernel`, 1 CTA x 1024t = 32 warps):
+//           1 warp/token in parallel for top-6 + 1-pass 384-expert classification & grouping.
 //   - FFN-Router + HC Megakernel (559 CTAs = 384 gate + 175 HC, h_b_hc != nullptr or capture fallback):
 //       * CTAs   0..383: bf16_gate_proj [M, 384] -> last-arriver (old == 383)
 //                        runs topk_and_group_384_6 (UVA-first + LPT + 4-miss).
@@ -33,20 +35,6 @@
 //                       120 (splitkv_stage1 at B=6) + 40 = 160 <= 188 SMs (1-wave co-resident!).
 // ============================================================================
 
-struct DsRouterHcSync {
-    uint32_t gate_done;
-    uint32_t hc_done;
-};
-
-static constexpr int MEGA_MAX_LAYERS = 64;
-static constexpr int MEGA_MAX_GROUPS = 256;
-static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
-static constexpr int MEGA_HC_SPLITS = 7; // 25 x 7 = 175 CTAs (<=188 SM120 SMs: 384+175=559 <= 3*188 FFN-router+HC!)
-static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
-static constexpr int ATTN_HC_SPLITS = 40; // 40 CTAs x 512 elems = 20480 exact; 120 (splitkv) + 40 = 160 <= 188 SMs!
-static_assert(20480 == ATTN_HC_SPLITS * 512, "HC_DIM=20480 must be exact multiple of ATTN_HC_SPLITS*512");
-static_assert(ATTN_HC_SPLITS % 4 == 0, "ATTN_HC_SPLITS must be multiple of 4 for 16B-aligned float4 partial loads");
-
 static constexpr int ROUTER_TC_N_TILE   = 16;   // 24 N-tiles x 16 = 384 experts exact
 static constexpr int ROUTER_TC_N_TILES  = 24;   // 384 / 16 = 24
 static constexpr int ROUTER_TC_K_SPLITS = 8;    // 8 K-splits x 640 = 5120 exact
@@ -55,7 +43,26 @@ static constexpr int ROUTER_TC_K_ITERS  = 5;    // 5 x 128 = 640 BF16 per K-spli
 static constexpr int ROUTER_TC_CTAS     = ROUTER_TC_N_TILES * ROUTER_TC_K_SPLITS; // 192 CTAs (1-wave at 2 CTAs/SM!)
 static_assert(ROUTER_TC_N_TILES * ROUTER_TC_N_TILE == 384, "ROUTER_TC_N_TILES * 16 must equal 384");
 static_assert(ROUTER_TC_K_SPLITS * ROUTER_TC_K_ITERS * ROUTER_TC_K_STEP == 5120, "K-tiling must cover 5120 exact");
-static_assert(ROUTER_TC_K_SPLITS == 8, "Last-arriver reduction expects 8 K-splits (2 x float4 cg loads)");
+static_assert(ROUTER_TC_K_SPLITS == 8, "Per-tile reduction expects 8 K-splits");
+
+struct DsRouterHcSync {
+    uint32_t gate_done;
+    uint32_t hc_done;
+    uint32_t tile_done[ROUTER_TC_N_TILES];
+};
+
+static constexpr int MEGA_MAX_LAYERS = 64;
+static constexpr int MEGA_MAX_GROUPS = 256;
+static constexpr int MEGA_MAX_TOKS_PER_GROUP = 16;
+static constexpr int MEGA_HC_SPLITS = 7; // 25 x 7 = 175 CTAs (<=188 SM120 SMs: 384+175=559 <= 3*188 FFN-router+HC!)
+static constexpr int MEGA_HC_CTAS = 25 * MEGA_HC_SPLITS;
+static constexpr int ATTN_HC_SPLITS = 40; // 40 CTAs x 512 elems = 20480 exact; 120 (splitkv) + 40 = 160 <= 188 SMs!
+static constexpr int HC_TC_SPLITS   = 40; // 40 CTAs x 512 elems (8 iters x K_CHUNK=64) = 20480 exact; 120+40=160<=188 SMs!
+static_assert(20480 == ATTN_HC_SPLITS * 512, "HC_DIM=20480 must be exact multiple of ATTN_HC_SPLITS*512");
+static_assert(20480 == HC_TC_SPLITS * 512, "HC_DIM=20480 must be exact multiple of HC_TC_SPLITS*512");
+static_assert(HC_TC_SPLITS >= ATTN_HC_SPLITS, "HC_TC_SPLITS must be >= ATTN_HC_SPLITS for shared partials buffer");
+static_assert(ATTN_HC_SPLITS % 4 == 0, "ATTN_HC_SPLITS must be multiple of 4 for 16B-aligned float4 partial loads");
+static_assert(HC_TC_SPLITS % 4 == 0, "HC_TC_SPLITS must be multiple of 4 for 16B-aligned float4 partial loads");
 
 static std::atomic<DsRouterHcSync*> g_router_hc_sync[DS_MAX_DEVS] = {};
 static std::mutex g_router_hc_sync_mu[DS_MAX_DEVS];
@@ -134,7 +141,7 @@ static inline float* get_mega_hc_partials(cudaStream_t st, cudaError_t* out_err)
     return p_ptr;
 }
 
-static std::atomic<float*> g_router_tc_partials[DS_MAX_DEVS] = {}; // [32, 384, ROUTER_TC_K_SPLITS] (384 KiB)
+static std::atomic<float*> g_router_tc_partials[DS_MAX_DEVS] = {}; // [24, 8, 32, 16] (384 KiB)
 static std::mutex g_router_tc_init_mu[DS_MAX_DEVS];
 
 static inline float* try_get_router_tc_partials(cudaStream_t st) {
@@ -210,7 +217,7 @@ __device__ __forceinline__ uint4 mega_ld128_na(const uint4* ptr) {
 }
 
 __device__ __forceinline__ void mega_ld256_na_f32(const float4* ptr, float4& lo, float4& hi) {
-    asm("ld.global.nc.L1::no_allocate.L2::256B.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+    asm volatile("ld.global.nc.L1::no_allocate.L2::256B.v8.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
         : "=f"(lo.x), "=f"(lo.y), "=f"(lo.z), "=f"(lo.w),
           "=f"(hi.x), "=f"(hi.y), "=f"(hi.z), "=f"(hi.w)
         : "l"(ptr));
@@ -253,6 +260,29 @@ __device__ __forceinline__ void mega_ldmatrix_x4(
         "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
         : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
         : "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void mega_ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void mega_bf16_split3_pair(
+    float w0, float w1, uint32_t& u0, uint32_t& u1, uint32_t& u2) {
+    __nv_bfloat162 b0 = __floats2bfloat162_rn(w0, w1);
+    float2 f0 = __bfloat1622float2(b0);
+    float r1x = w0 - f0.x, r1y = w1 - f0.y;
+    __nv_bfloat162 b1 = __floats2bfloat162_rn(r1x, r1y);
+    float2 f1 = __bfloat1622float2(b1);
+    float r2x = r1x - f1.x, r2y = r1y - f1.y;
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(r2x, r2y);
+    u0 = *reinterpret_cast<const uint32_t*>(&b0);
+    u1 = *reinterpret_cast<const uint32_t*>(&b1);
+    u2 = *reinterpret_cast<const uint32_t*>(&b2);
 }
 
 __device__ __forceinline__ void mega_mma_m16n8k16_bf16_f32(
@@ -350,6 +380,20 @@ __device__ __forceinline__ void run_one_tok_sinkhorn_20_splits(
                 // 2 batches of 5 float4 loads (10x ld.global.cg.v4.f32 = 40 splits, 16B aligned per row).
 #pragma unroll
                 for (int b = 0; b < 2; ++b) {
+                    float4 a0 = mega_ld128_f32_cg(pr4 + b * 5 + 0);
+                    float4 a1 = mega_ld128_f32_cg(pr4 + b * 5 + 1);
+                    float4 a2 = mega_ld128_f32_cg(pr4 + b * 5 + 2);
+                    float4 a3 = mega_ld128_f32_cg(pr4 + b * 5 + 3);
+                    float4 a4 = mega_ld128_f32_cg(pr4 + b * 5 + 4);
+                    s4.x += (a0.x + a1.x) + (a2.x + a3.x) + a4.x;
+                    s4.y += (a0.y + a1.y) + (a2.y + a3.y) + a4.y;
+                    s4.z += (a0.z + a1.z) + (a2.z + a3.z) + a4.z;
+                    s4.w += (a0.w + a1.w) + (a2.w + a3.w) + a4.w;
+                }
+            } else if constexpr (Q == 20) {
+                // 4 batches of 5 float4 loads (20x ld.global.cg.v4.f32 = 80 splits, 16B aligned per row).
+#pragma unroll
+                for (int b = 0; b < 4; ++b) {
                     float4 a0 = mega_ld128_f32_cg(pr4 + b * 5 + 0);
                     float4 a1 = mega_ld128_f32_cg(pr4 + b * 5 + 1);
                     float4 a2 = mega_ld128_f32_cg(pr4 + b * 5 + 2);
@@ -483,14 +527,16 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             if (lane == 0) s_w[m][warp] = v;
         }
         __syncthreads();
-        if (warp == 0 && lane < M_CONST) {
-            float tot = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-            mega_st_f32_cg(gate_logits_f32 + static_cast<size_t>(lane) * 384 + row, tot);
-        }
-        __syncthreads();
+        // Single-thread program-order stores before atom.global.acq_rel.gpu.add.u32:
+        // guarantees GPU-scope release visibility of all M_CONST logits without __threadfence().
         if (tid == 0) {
+#pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                float tot = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) tot += s_w[m][w];
+                mega_st_f32_cg(gate_logits_f32 + static_cast<size_t>(m) * 384 + row, tot);
+            }
             uint32_t old = mega_atom_acq_rel_add(&sync->gate_done, 1u);
             if (old == 383u) {
                 mega_st_u32_cg(&sync->gate_done, 0u);
@@ -732,15 +778,16 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel(
             if (lane == 0) s_w[m][warp] = v;
         }
         __syncthreads();
-        if (warp == 0 && lane < M_CONST) {
-            float tot = 0.0f;
-#pragma unroll
-            for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-            mega_st_f32_cg(
-                hc_partials + (static_cast<size_t>(lane) * 25 + row) * MEGA_HC_SPLITS + split, tot);
-        }
-        __syncthreads();
+        // Single-thread program-order stores before atom.global.acq_rel.gpu.add.u32.
         if (tid == 0) {
+#pragma unroll
+            for (int m = 0; m < M_CONST; ++m) {
+                float tot = 0.0f;
+#pragma unroll
+                for (int w = 0; w < 8; ++w) tot += s_w[m][w];
+                mega_st_f32_cg(
+                    hc_partials + (static_cast<size_t>(m) * 25 + row) * MEGA_HC_SPLITS + split, tot);
+            }
             uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
             if (old == static_cast<uint32_t>(MEGA_HC_CTAS - 1)) {
                 mega_st_u32_cg(&sync->hc_done, 0u);
@@ -855,12 +902,14 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_32(
                 if (lane == 0) s_w[m][warp] = v;
             }
             __syncthreads();
-            if (warp == 0 && lane < m_cnt) {
-                float tot = 0.0f;
+            if (tid == 0) {
+                for (int m = 0; m < m_cnt; ++m) {
+                    float tot = 0.0f;
 #pragma unroll
-                for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-                mega_st_f32_cg(
-                    gate_logits_f32 + static_cast<size_t>(base_m + lane) * 384 + row, tot);
+                    for (int w = 0; w < 8; ++w) tot += s_w[m][w];
+                    mega_st_f32_cg(
+                        gate_logits_f32 + static_cast<size_t>(base_m + m) * 384 + row, tot);
+                }
             }
             __syncthreads();
         }
@@ -1148,13 +1197,15 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_32(
                 if (lane == 0) s_w[m][warp] = v;
             }
             __syncthreads();
-            if (warp == 0 && lane < m_cnt) {
-                float tot = 0.0f;
+            if (tid == 0) {
+                for (int m = 0; m < m_cnt; ++m) {
+                    float tot = 0.0f;
 #pragma unroll
-                for (int w = 0; w < 8; ++w) tot += s_w[lane][w];
-                mega_st_f32_cg(
-                    hc_partials + (static_cast<size_t>(base_m + lane) * 25 + row) * MEGA_HC_SPLITS + split,
-                    tot);
+                    for (int w = 0; w < 8; ++w) tot += s_w[m][w];
+                    mega_st_f32_cg(
+                        hc_partials + (static_cast<size_t>(base_m + m) * 25 + row) * MEGA_HC_SPLITS + split,
+                        tot);
+                }
             }
             __syncthreads();
         }
@@ -1183,33 +1234,27 @@ __global__ void __launch_bounds__(256, 4) ffn_router_hc_megakernel_32(
 }
 
 // ============================================================================
-// SM120 BF16 Tensor Core (mma.sync.m16n8k16) Single-Wave FFN Router Megakernel
-// (router-only path when h_b_hc == nullptr; 192 CTAs = 24 N-tiles x 8 K-splits)
+// SM120 BF16 Tensor Core (mma.sync.m16n8k16) FFN Router GEMM + 24-Way Parallel
+// Coalesced K-Split Reduction + Single-Pass 32-Warp (1024-thread) Top-6 & Grouping
+// (router-only path when h_b_hc == nullptr and m in [8, 32])
 //
-// - M_TILES=1 (m <= 16): 17.02 KiB SMEM (<=5 CTAs/SM), 2 MMAs/warp/iter.
-// - M_TILES=2 (17..32):  25.52 KiB SMEM (<=3 CTAs/SM), 4 MMAs/warp/iter.
-// - Double-buffered cp.async.16 (2 tiles in flight from t=0) + 17-uint4 (136 BF16)
-//   bank-conflict-free row stride for both cp.async and ldmatrix.m8n8.x4.
-// - Deterministic 8-warp SMEM reduction -> __threadfence() + __syncthreads() ->
-//   last-arriver (old == 191) fused 2x float4 K-split reduction + top-6 + grouping.
+// - Kernel 1 (`ffn_router_tc_gemm_kernel<M_TILES>`, 192 CTAs = 24 N-tiles x 8 K-splits):
+//     * Coalesced `router_partials[n_tile][k_split][m_row][16]` (64B coalesced stores & loads!)
+//     * 24 independent per-`n_tile` release-acquire counters (`sync->tile_done[n_tile]`) so
+//       all 24 N-tiles reduce their 8 K-splits in strict deterministic pairwise FP32 order
+//       IN PARALLEL directly into `gate_logits_f32`!
+// - Kernel 2 (`moe_gate_topk_group_1024_kernel`, 1 CTA x 1024 threads = 32 warps):
+//     * 1 warp per token simultaneously (ZERO 4-pass serialization at m=17..32!),
+//       1-pass 384-expert classification & grouping, 0 B PTX spills!
 // ============================================================================
 template <int M_TILES>
-__global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
+__global__ void __launch_bounds__(256, 3) ffn_router_tc_gemm_kernel(
     const uint16_t* __restrict__ h_norm_bf16,
     const uint16_t* __restrict__ gate_w_bf16,
-    const float* __restrict__ gate_bias_f32,
-    const DsMxfp4ExpertPtrs* __restrict__ experts,
-    const uint64_t* __restrict__ hbm_mask,
-    int32_t* __restrict__ uva_miss_out,
-    uint64_t* __restrict__ used_mask_out,
     float* __restrict__ gate_logits_f32,
-    float* __restrict__ moe_weights_f32,
-    int32_t* __restrict__ moe_indices_i32,
-    int32_t* __restrict__ group_ws,
     float* __restrict__ router_partials,
     DsRouterHcSync* __restrict__ sync,
-    int m_tot,
-    float route_scale) {
+    int m_tot) {
     static_assert(M_TILES == 1 || M_TILES == 2, "M_TILES must be 1 or 2");
     constexpr int K_DIM = 5120;
     static_assert((K_DIM >> 3) == ROUTER_TC_K_SPLITS * ROUTER_TC_K_ITERS * 16,
@@ -1230,19 +1275,6 @@ __global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
             uint4 s_a[2][M_TILES * 16][17]; //  8,704 B (M_TILES=1) | 17,408 B (M_TILES=2)
         } k;                                // 17,408 B (M_TILES=1) | 26,112 B (M_TILES=2)
         float s_red[8][M_TILES * 16][16];   //  8,192 B (M_TILES=1) | 16,384 B (M_TILES=2)
-        struct {
-            int32_t  s_tok_idx[8][6];
-            float    s_tok_w[8][6];
-            uint32_t s_mask[384];
-            uint8_t  s_sk[384][32];
-            uint64_t s_hbm_bits[6];
-            int32_t  s_uva_e[MEGA_MAX_GROUPS];
-            int32_t  s_hbm_heavy[MEGA_MAX_GROUPS];
-            int32_t  s_hbm_one[MEGA_MAX_GROUPS];
-            int32_t  s_n_uva;
-            int32_t  s_n_heavy;
-            int32_t  s_n_one;
-        } last;                             // 17,344 B
     };
     __shared__ RouterTcSmem sm;
     __shared__ int s_is_last;
@@ -1294,11 +1326,6 @@ __global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
     issue_stage(0);
     issue_stage(1);
 
-    // Loop-invariant ldmatrix.m8n8.x4 coordinates (verified against hc_mixes_dot_sq_sm120 & FlashMLA):
-    //   A [16, 16]: mat0 (0..7) -> rows 0..7, k+0;  mat1 (8..15) -> rows 8..15, k+0;
-    //               mat2 (16..23) -> rows 0..7, k+8; mat3 (24..31) -> rows 8..15, k+8.
-    //   B [16, 16]: mat0 (0..7) -> N 0..7, k+0;  mat1 (8..15) -> N 0..7, k+8;
-    //               mat2 (16..23) -> N 8..15, k+0; mat3 (24..31) -> N 8..15, k+8.
     const int k_off_u4 = warp << 1;                      // 0, 2, ..., 14 (16 BF16/warp)
     const int a_lrow = lane & 15;                        // 0..15
     const int a_lcol = k_off_u4 + (lane >> 4);           // k_off_u4 + {0, 1}
@@ -1349,7 +1376,7 @@ __global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
     // Drain all K-loop SMEM reads before reusing aliased union buffer sm.s_red
     __syncthreads();
 
-    // 3. Deterministic intra-CTA 8-warp reduction -> router_partials[(m * 384 + e) * 8 + k_split]
+    // 3. Deterministic intra-CTA 8-warp reduction -> coalesced router_partials[n_tile][k_split][m_row][16]
     const int gid = lane >> 2;  // 0..7
     const int tid4 = lane & 3;  // 0..3
 #pragma unroll
@@ -1369,7 +1396,8 @@ __global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
 
     const int red_row_base = tid >> 4; // 0..15
     const int red_n_loc = tid & 15;    // 0..15
-    const int red_e = n_base + red_n_loc;
+    float* tile_partials = router_partials
+        + static_cast<size_t>(n_tile) * (ROUTER_TC_K_SPLITS * 32 * 16);
 #pragma unroll
     for (int mt = 0; mt < M_TILES; ++mt) {
         const int m_row = mt * 16 + red_row_base;
@@ -1377,22 +1405,21 @@ __global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
             float sum = 0.0f;
 #pragma unroll
             for (int w = 0; w < 8; ++w) {
-                sum += sm.s_red[w][m_row][red_n_loc];
+                sum = __fadd_rn(sum, sm.s_red[w][m_row][red_n_loc]);
             }
             mega_st_f32_cg(
-                router_partials + (static_cast<size_t>(m_row) * 384 + red_e) * ROUTER_TC_K_SPLITS + k_split,
+                tile_partials + (static_cast<size_t>(k_split) * 32 + m_row) * 16 + red_n_loc,
                 sum);
         }
     }
 
-    // 4. GPU-scope fence + CTA barrier so all 8 warps' st.global.cg are globally visible
-    //    (and all sm.s_red reads complete) before tid==0 executes the release-acquire atomic.
+    // 4. Per-N-tile GPU-scope fence + release-acquire handoff (24 independent counters -> 24-way parallel reduce!)
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        uint32_t old = mega_atom_acq_rel_add(&sync->gate_done, 1u);
-        if (old == static_cast<uint32_t>(ROUTER_TC_CTAS - 1)) {
-            mega_st_u32_cg(&sync->gate_done, 0u);
+        uint32_t old = mega_atom_acq_rel_add(&sync->tile_done[n_tile], 1u);
+        if (old == static_cast<uint32_t>(ROUTER_TC_K_SPLITS - 1)) {
+            mega_st_u32_cg(&sync->tile_done[n_tile], 0u);
             s_is_last = 1;
         } else {
             s_is_last = 0;
@@ -1400,203 +1427,232 @@ __global__ void __launch_bounds__(256, 3) ffn_router_tc_megakernel(
     }
     __syncthreads();
 
-    // 5. Last-arriver epilogue: fused 2x float4 K-split reduction + gate_logits_f32 store +
-    //    r_sqrt_softplus + gate_bias_f32 + top-6 + moe_group_routes (matches ffn_router_hc_megakernel_32!)
+    // 5. 24-way parallel coalesced K-split reduction in strictly deterministic pairwise order -> gate_logits_f32
     if (s_is_last) {
-        auto& s_tok_idx = sm.last.s_tok_idx;
-        auto& s_tok_w = sm.last.s_tok_w;
-        auto& s_mask = sm.last.s_mask;
-        auto& s_sk = sm.last.s_sk;
-        auto& s_hbm_bits = sm.last.s_hbm_bits;
-        auto& s_uva_e = sm.last.s_uva_e;
-        auto& s_hbm_heavy = sm.last.s_hbm_heavy;
-        auto& s_hbm_one = sm.last.s_hbm_one;
-        auto& s_n_uva = sm.last.s_n_uva;
-        auto& s_n_heavy = sm.last.s_n_heavy;
-        auto& s_n_one = sm.last.s_n_one;
-
-        for (int i = tid; i < 384; i += 256) s_mask[i] = 0u;
-        if (hbm_mask != nullptr && tid < 6) s_hbm_bits[tid] = __ldg(hbm_mask + tid);
-        if (tid == 0) {
-            s_n_uva = 0;
-            s_n_heavy = 0;
-            s_n_one = 0;
-        }
-        __syncthreads();
-
-        for (int base_t = 0; base_t < m_tot; base_t += 8) {
-            const int tok = base_t + warp;
-            if (tok < m_tot) {
-                const float* pr_tok =
-                    router_partials + static_cast<size_t>(tok) * (384 * ROUTER_TC_K_SPLITS);
-                float* lrow = gate_logits_f32 + static_cast<size_t>(tok) * 384;
-                float reg_sc[12], reg_bi[12];
+        const int red_e = n_base + red_n_loc;
 #pragma unroll
-                for (int i = 0; i < 12; ++i) {
-                    const int e = lane + i * 32;
-                    const float4* pr4 = reinterpret_cast<const float4*>(pr_tok + e * ROUTER_TC_K_SPLITS);
-                    const float4 v0 = mega_ld128_f32_cg(pr4 + 0);
-                    const float4 v1 = mega_ld128_f32_cg(pr4 + 1);
-                    const float logit =
-                        ((v0.x + v0.y) + (v0.z + v0.w)) + ((v1.x + v1.y) + (v1.z + v1.w));
-                    lrow[e] = logit;
-                    reg_sc[i] = logit;
-                    reg_bi[i] = __ldg(gate_bias_f32 + e);
-                }
-#pragma unroll
-                for (int i = 0; i < 12; ++i) {
-                    float sc = r_sqrt_softplus(reg_sc[i]);
-                    reg_sc[i] = sc;
-                    reg_bi[i] = sc + reg_bi[i];
-                }
-                float sum_w = 0.0f;
-#pragma unroll
-                for (int k = 0; k < 6; ++k) {
-                    float best_v = -1e30f;
-                    int best_e = 0;
-#pragma unroll
-                    for (int i = 0; i < 12; ++i) {
-                        if (reg_bi[i] > best_v) {
-                            best_v = reg_bi[i];
-                            best_e = lane + i * 32;
-                        }
-                    }
-#pragma unroll
-                    for (int off = 16; off > 0; off >>= 1) {
-                        float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
-                        int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
-                        if (ov > best_v || (ov == best_v && oe < best_e)) {
-                            best_v = ov;
-                            best_e = oe;
-                        }
-                    }
-                    float w_val = 0.0f;
-#pragma unroll
-                    for (int i = 0; i < 12; ++i) {
-                        if ((lane + i * 32) == best_e) {
-                            w_val = reg_sc[i];
-                            reg_bi[i] = -1e30f;
-                        }
-                    }
-                    w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
-                    if (lane == 0) {
-                        s_tok_idx[warp][k] = best_e;
-                        s_tok_w[warp][k] = w_val;
-                    }
-                    sum_w += w_val;
-                }
-                __syncwarp();
-                if (lane < 6) {
-                    float inv = route_scale / (sum_w + 1e-20f);
-                    int e = s_tok_idx[warp][lane];
-                    moe_indices_i32[static_cast<size_t>(tok) * 6 + lane] = e;
-                    moe_weights_f32[static_cast<size_t>(tok) * 6 + lane] = s_tok_w[warp][lane] * inv;
-                    atomicOr(&s_mask[e], 1u << tok);
-                    s_sk[e][tok] = static_cast<uint8_t>(lane);
-                }
-                __syncwarp();
+        for (int mt = 0; mt < M_TILES; ++mt) {
+            const int m_row = mt * 16 + red_row_base;
+            if (m_row < m_tot) {
+                const float* col_base = tile_partials + static_cast<size_t>(m_row) * 16 + red_n_loc;
+                const float p0 = mega_ld_f32_cg(col_base + 0 * (32 * 16));
+                const float p1 = mega_ld_f32_cg(col_base + 1 * (32 * 16));
+                const float p2 = mega_ld_f32_cg(col_base + 2 * (32 * 16));
+                const float p3 = mega_ld_f32_cg(col_base + 3 * (32 * 16));
+                const float p4 = mega_ld_f32_cg(col_base + 4 * (32 * 16));
+                const float p5 = mega_ld_f32_cg(col_base + 5 * (32 * 16));
+                const float p6 = mega_ld_f32_cg(col_base + 6 * (32 * 16));
+                const float p7 = mega_ld_f32_cg(col_base + 7 * (32 * 16));
+                const float logit = __fadd_rn(
+                    __fadd_rn(__fadd_rn(p0, p1), __fadd_rn(p2, p3)),
+                    __fadd_rn(__fadd_rn(p4, p5), __fadd_rn(p6, p7)));
+                gate_logits_f32[static_cast<size_t>(m_row) * 384 + red_e] = logit;
             }
         }
-        __syncthreads();
+    }
+}
 
-        for (int e = tid; e < 384; e += 256) {
-            uint32_t msk = s_mask[e];
-            if (msk != 0u && experts[e].w1 != nullptr) {
-                int cnt = __popc(msk);
-                bool is_hbm = (hbm_mask != nullptr)
-                    ? (((s_hbm_bits[e >> 6] >> (e & 63)) & 1ULL) != 0ULL)
-                    : (__ldg(&experts[e].is_hbm) != 0);
-                if (!is_hbm) {
-                    int pos = atomicAdd(&s_n_uva, 1);
-                    if (pos < MEGA_MAX_GROUPS) s_uva_e[pos] = e;
-                    if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
-                        int pos2 = atomicAdd(&s_n_uva, 1);
-                        if (pos2 < MEGA_MAX_GROUPS) s_uva_e[pos2] = (1 << 16) | e;
-                    }
-                } else if (cnt >= 2) {
-                    int pos = atomicAdd(&s_n_heavy, 1);
-                    if (pos < MEGA_MAX_GROUPS) s_hbm_heavy[pos] = e;
-                    if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
-                        int pos2 = atomicAdd(&s_n_heavy, 1);
-                        if (pos2 < MEGA_MAX_GROUPS) s_hbm_heavy[pos2] = (1 << 16) | e;
-                    }
-                } else {
-                    int pos = atomicAdd(&s_n_one, 1);
-                    if (pos < MEGA_MAX_GROUPS) s_hbm_one[pos] = e;
-                }
-            }
-        }
-        __syncthreads();
+// Single-pass 32-warp (1024-thread) fused top-6 routing + expert grouping for m in [1, 32].
+// All m tokens run in parallel across warps 0..m-1 (ZERO multi-pass serialization at m=17..32!).
+__global__ void __launch_bounds__(1024, 1) moe_gate_topk_group_1024_kernel(
+    const float* __restrict__ gate_logits_f32,
+    const float* __restrict__ gate_bias_f32,
+    const DsMxfp4ExpertPtrs* __restrict__ experts,
+    const uint64_t* __restrict__ hbm_mask,
+    int32_t* __restrict__ uva_miss_out,
+    uint64_t* __restrict__ used_mask_out,
+    float* __restrict__ moe_weights_f32,
+    int32_t* __restrict__ moe_indices_i32,
+    int32_t* __restrict__ group_ws,
+    int m_tot,
+    float route_scale) {
+    const int tid = static_cast<int>(threadIdx.x); // 0..1023
+    const int warp = tid >> 5;                     // 0..31 (1 warp per token!)
+    const int lane = tid & 31;                     // 0..31
 
-        int n_uva = min(s_n_uva, MEGA_MAX_GROUPS);
-        int n_heavy = min(s_n_heavy, MEGA_MAX_GROUPS - n_uva);
-        int n_one = min(s_n_one, MEGA_MAX_GROUPS - n_uva - n_heavy);
-        int num_u = n_uva + n_heavy + n_one;
-        if (tid == 0) {
-            group_ws[0] = num_u;
-            if (uva_miss_out != nullptr) {
+    __shared__ int32_t  s_tok_idx[32][6];
+    __shared__ float    s_tok_w[32][6];
+    __shared__ uint32_t s_mask[384];
+    __shared__ uint8_t  s_sk[384][32];
+    __shared__ uint64_t s_hbm_bits[6];
+    __shared__ int32_t  s_uva_e[MEGA_MAX_GROUPS];
+    __shared__ int32_t  s_hbm_heavy[MEGA_MAX_GROUPS];
+    __shared__ int32_t  s_hbm_one[MEGA_MAX_GROUPS];
+    __shared__ int32_t  s_n_uva;
+    __shared__ int32_t  s_n_heavy;
+    __shared__ int32_t  s_n_one;
+
+    if (tid < 384) s_mask[tid] = 0u;
+    if (hbm_mask != nullptr && tid < 6) s_hbm_bits[tid] = __ldg(hbm_mask + tid);
+    if (tid == 0) {
+        s_n_uva = 0;
+        s_n_heavy = 0;
+        s_n_one = 0;
+    }
+    __syncthreads();
+
+    if (warp < m_tot) {
+        const float* lrow = gate_logits_f32 + static_cast<size_t>(warp) * 384;
+        float reg_sc[12], reg_bi[12];
 #pragma unroll
-                for (int k = 0; k < 8; ++k) {
-                    uva_miss_out[k] = (n_uva > k) ? (s_uva_e[k] & 0xFFFF) : -1;
+        for (int i = 0; i < 12; ++i) {
+            const int e = lane + i * 32;
+            const float sc = r_sqrt_softplus(__ldg(lrow + e));
+            const float raw_bi = sc + __ldg(gate_bias_f32 + e);
+            // Bitwise NaN check (immune to --use_fast_math) so warp-wide tie-breaking is always a
+            // strict total order and `picked` guarantees 6 distinct experts even on faulted inputs.
+            const bool is_nan = ((__float_as_uint(raw_bi) & 0x7FFFFFFFu) > 0x7F800000u);
+            reg_sc[i] = sc;
+            reg_bi[i] = is_nan ? -INFINITY : raw_bi;
+        }
+        uint32_t picked = 0u;
+        float sum_w = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 6; ++k) {
+            float best_v = -INFINITY;
+            int best_e = -1;
+#pragma unroll
+            for (int i = 0; i < 12; ++i) {
+                if ((picked & (1u << i)) == 0u && (best_e < 0 || reg_bi[i] > best_v)) {
+                    best_v = reg_bi[i];
+                    best_e = lane + i * 32;
                 }
             }
-        }
-        if (used_mask_out != nullptr) {
-            int w_id = tid >> 5;
-            int l_id = tid & 31;
-            if (w_id < 6) {
-                uint32_t lo = __ballot_sync(0xFFFFFFFFu, s_mask[w_id * 64 + l_id] != 0u);
-                uint32_t hi = __ballot_sync(0xFFFFFFFFu, s_mask[w_id * 64 + 32 + l_id] != 0u);
-                if (l_id == 0) {
-                    used_mask_out[w_id] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+#pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                float ov = __shfl_xor_sync(0xFFFFFFFFu, best_v, off);
+                int oe = __shfl_xor_sync(0xFFFFFFFFu, best_e, off);
+                if (oe >= 0 && (best_e < 0 || ov > best_v || (ov == best_v && oe < best_e))) {
+                    best_v = ov;
+                    best_e = oe;
                 }
             }
+            float w_val = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 12; ++i) {
+                if ((lane + i * 32) == best_e) {
+                    w_val = reg_sc[i];
+                    picked |= (1u << i);
+                }
+            }
+            w_val = __shfl_sync(0xFFFFFFFFu, w_val, best_e & 31);
+            if (lane == 0) {
+                s_tok_idx[warp][k] = best_e;
+                s_tok_w[warp][k] = w_val;
+            }
+            sum_w += w_val;
         }
+        __syncwarp();
+        if (lane < 6) {
+            const float inv = route_scale / (sum_w + 1e-20f);
+            const int e = s_tok_idx[warp][lane];
+            moe_indices_i32[static_cast<size_t>(warp) * 6 + lane] = e;
+            moe_weights_f32[static_cast<size_t>(warp) * 6 + lane] = s_tok_w[warp][lane] * inv;
+            atomicOr(&s_mask[e], 1u << warp);
+            s_sk[e][warp] = static_cast<uint8_t>(lane);
+        }
+    }
+    __syncthreads();
 
-        int32_t* u_exp = group_ws + 1;
-        int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
-        int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
-        int n_hbm = n_heavy + n_one;
-        int n_triples = min(n_uva, n_hbm >> 1);
-        int triple_len = n_triples * 3;
-        for (int g = tid; g < num_u; g += 256) {
-            int packed;
-            if (g < triple_len) {
-                int t_idx = g / 3;
-                int rem = g - t_idx * 3;
-                if (rem == 0) {
-                    packed = s_uva_e[t_idx];
-                } else {
-                    int h = t_idx * 2 + (rem - 1);
-                    packed = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+    if (tid < 384) {
+        const uint32_t msk = s_mask[tid];
+        if (msk != 0u && experts[tid].w1 != nullptr) {
+            const int cnt = __popc(msk);
+            const bool is_hbm = (hbm_mask != nullptr)
+                ? (((s_hbm_bits[tid >> 6] >> (tid & 63)) & 1ULL) != 0ULL)
+                : (__ldg(&experts[tid].is_hbm) != 0);
+            if (!is_hbm) {
+                int pos = atomicAdd(&s_n_uva, 1);
+                if (pos < MEGA_MAX_GROUPS) s_uva_e[pos] = tid;
+                if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
+                    int pos2 = atomicAdd(&s_n_uva, 1);
+                    if (pos2 < MEGA_MAX_GROUPS) s_uva_e[pos2] = (1 << 16) | tid;
+                }
+            } else if (cnt >= 2) {
+                int pos = atomicAdd(&s_n_heavy, 1);
+                if (pos < MEGA_MAX_GROUPS) s_hbm_heavy[pos] = tid;
+                if (cnt > MEGA_MAX_TOKS_PER_GROUP) {
+                    int pos2 = atomicAdd(&s_n_heavy, 1);
+                    if (pos2 < MEGA_MAX_GROUPS) s_hbm_heavy[pos2] = (1 << 16) | tid;
                 }
             } else {
-                int tail = g - triple_len;
-                int rem_uva = n_uva - n_triples;
-                if (tail < rem_uva) {
-                    packed = s_uva_e[n_triples + tail];
-                } else {
-                    int h = n_triples * 2 + (tail - rem_uva);
-                    packed = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+                int pos = atomicAdd(&s_n_one, 1);
+                if (pos < MEGA_MAX_GROUPS) s_hbm_one[pos] = tid;
+            }
+        }
+    }
+    __syncthreads();
+
+    const int n_uva = min(s_n_uva, MEGA_MAX_GROUPS);
+    const int n_heavy = min(s_n_heavy, MEGA_MAX_GROUPS - n_uva);
+    const int n_one = min(s_n_one, MEGA_MAX_GROUPS - n_uva - n_heavy);
+    const int num_u = n_uva + n_heavy + n_one;
+    if (tid == 0) {
+        group_ws[0] = num_u;
+        if (uva_miss_out != nullptr) {
+            int miss_k = 0;
+            for (int i = 0; i < n_uva && miss_k < 8; ++i) {
+                const int packed = s_uva_e[i];
+                if ((packed >> 16) == 0) {
+                    uva_miss_out[miss_k++] = packed & 0xFFFF;
                 }
             }
-            int e = packed & 0xFFFF;
-            int part = packed >> 16;
-            uint32_t mask = s_mask[e];
-            if (part != 0) {
+            for (; miss_k < 8; ++miss_k) {
+                uva_miss_out[miss_k] = -1;
+            }
+        }
+    }
+    if (used_mask_out != nullptr && warp < 6) {
+        const uint32_t lo = __ballot_sync(0xFFFFFFFFu, s_mask[warp * 64 + lane] != 0u);
+        const uint32_t hi = __ballot_sync(0xFFFFFFFFu, s_mask[warp * 64 + 32 + lane] != 0u);
+        if (lane == 0) {
+            used_mask_out[warp] = static_cast<uint64_t>(lo) | (static_cast<uint64_t>(hi) << 32);
+        }
+    }
+
+    int32_t* u_exp = group_ws + 1;
+    int32_t* u_cnt = group_ws + 1 + DS_MOE_GROUP_WS_STRIDE;
+    int32_t* u_pairs = group_ws + 1 + 2 * DS_MOE_GROUP_WS_STRIDE;
+    const int n_hbm = n_heavy + n_one;
+    const int n_triples = min(n_uva, n_hbm >> 1);
+    const int triple_len = n_triples * 3;
+    if (tid < num_u) {
+        int packed;
+        if (tid < triple_len) {
+            int t_idx = tid / 3;
+            int rem = tid - t_idx * 3;
+            if (rem == 0) {
+                packed = s_uva_e[t_idx];
+            } else {
+                int h = t_idx * 2 + (rem - 1);
+                packed = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+            }
+        } else {
+            int tail = tid - triple_len;
+            int rem_uva = n_uva - n_triples;
+            if (tail < rem_uva) {
+                packed = s_uva_e[n_triples + tail];
+            } else {
+                int h = n_triples * 2 + (tail - rem_uva);
+                packed = (h < n_heavy) ? s_hbm_heavy[h] : s_hbm_one[h - n_heavy];
+            }
+        }
+        const int e = packed & 0xFFFF;
+        const int part = packed >> 16;
+        uint32_t mask = s_mask[e];
+        if (part != 0) {
 #pragma unroll 4
-                for (int s = 0; s < MEGA_MAX_TOKS_PER_GROUP; ++s) {
-                    mask &= (mask - 1u);
-                }
-            }
-            int g_cnt = min(__popc(mask), MEGA_MAX_TOKS_PER_GROUP);
-            u_exp[g] = e;
-            u_cnt[g] = g_cnt;
-            for (int p = 0; p < g_cnt; ++p) {
-                int t = __ffs(mask) - 1;
+            for (int s = 0; s < MEGA_MAX_TOKS_PER_GROUP; ++s) {
                 mask &= (mask - 1u);
-                u_pairs[g * MEGA_MAX_TOKS_PER_GROUP + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
             }
+        }
+        const int g_cnt = min(__popc(mask), MEGA_MAX_TOKS_PER_GROUP);
+        u_exp[tid] = e;
+        u_cnt[tid] = g_cnt;
+        for (int p = 0; p < g_cnt; ++p) {
+            const int t = __ffs(mask) - 1;
+            mask &= (mask - 1u);
+            u_pairs[tid * MEGA_MAX_TOKS_PER_GROUP + p] = (t << 8) | static_cast<int>(s_sk[e][t]);
         }
     }
 }
@@ -1770,6 +1826,253 @@ __global__ void __launch_bounds__(256, 2) hc_mixes_sinkhorn_fused_kernel(
             run_one_tok_sinkhorn_20_splits<ATTN_HC_SPLITS>(
                 hc_partials, hc_scale, hc_base, out_pre, out_post, out_comb,
                 warp, norm_eps, hc_eps, lane);
+        }
+    }
+}
+
+// ============================================================================
+// SM120 Native BF16 Tensor Core (m16n8k16 + 3-term lossless Ozaki BF16)
+// Fused HC Mixes + Sinkhorn-20 Megakernel for m = 9..32 (80 CTAs x 256 elems)
+//
+// - Replaces scalar-FMA 40-CTA hc_mixes_sinkhorn_fused_32_kernel (48-74 us -> <10 us).
+// - Decomposes FP32 hc_fn[24, 20480] losslessly into 3 BF16 terms (b0+b1+b2 == w
+//   to all 23 FP32 mantissa bits), 192 threads = exact 6 warps doing coalesced
+//   256-bit ld.global.nc.L1::no_allocate.L2::256B.v8.f32 hidden behind 9 MMAs!
+// - 8 warps = 2 M-tiles (16 tokens each) x 4 K-slices (16 BF16 each = K_CHUNK 64),
+//   4 K-iters/CTA x 80 CTAs = 20,480 exact!
+// - XOR-swizzled double-buffered SMEM (26.0 KiB -> 3 CTAs/SM, 0-way bank conflicts),
+//   dual-issued row sum-of-squares on FMA pipe, deterministic 4-warp SMEM reduction
+//   -> __threadfence() + __syncthreads() -> last-arriver (old == 79) 20x float4
+//   K-split reduction + multi-warp Sinkhorn-20!
+// ============================================================================
+__global__ void __launch_bounds__(256, 3) hc_mixes_sinkhorn_fused_32_tc_kernel(
+    const uint16_t* __restrict__ x_hc,
+    const float* __restrict__ hc_fn,
+    const float* __restrict__ hc_scale,
+    const float* __restrict__ hc_base,
+    float* __restrict__ out_pre,
+    float* __restrict__ out_post,
+    float* __restrict__ out_comb,
+    float* __restrict__ hc_partials,
+    DsRouterHcSync* __restrict__ sync,
+    int m_tot,
+    float norm_eps,
+    float hc_eps) {
+    constexpr int HC_DIM = 20480;
+    constexpr int HC_DIM8 = HC_DIM >> 3; // 2560 uint4s per token
+    constexpr int K_ITERS = 8;           // 8 x 64 = 512 elems/CTA; 40 x 512 = 20480 exact
+    static_assert(HC_DIM == HC_TC_SPLITS * K_ITERS * 64, "HC_DIM must equal HC_TC_SPLITS * 8 * 64");
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int warp_m = warp >> 2; // 0 (tokens 0..15) or 1 (tokens 16..31)
+    const int warp_k = warp & 3;  // 0..3 (16 BF16 slice within K_CHUNK=64)
+    const int gid = lane >> 2;    // 0..7
+    const int tid4 = lane & 3;    // 0..3
+    const int bid = static_cast<int>(blockIdx.x); // 0..HC_TC_SPLITS-1
+
+    union alignas(16) HcFused32TcSmem {
+        struct {
+            uint4 s_x[2][32][8]; //  8,192 B: double-buffered [32, 64] BF16, XOR-swizzled
+            uint4 s_b[2][72][8]; // 18,432 B: double-buffered [3*24, 64] BF16 Ozaki terms
+        } k;                     // 26,624 B total -> >=3 CTAs/SM on SM120
+        float s_red[4][32][25];  // 12,800 B: 4-warp K-slice reduction buffer (post-K-loop)
+    };
+    __shared__ HcFused32TcSmem sm;
+    __shared__ int s_is_last;
+
+    // 1. 100%-coalesced async x_hc load mapping: 32 rows x 8 uint4s = 256 threads (1 load/thread!)
+    const int x_row = tid >> 3;                    // 0..31
+    const int x_k4 = tid & 7;                      // 0..7
+    const int x_col_swz = x_k4 ^ (x_row & 7);      // 0-way bank conflicts for cp.async & ldmatrix
+    const uint4* x_p = (x_row < m_tot)
+        ? (reinterpret_cast<const uint4*>(x_hc) + static_cast<size_t>(x_row) * HC_DIM8
+           + static_cast<size_t>(bid) * 64 + x_k4)
+        : nullptr;
+
+    if (m_tot < 32 && x_row >= m_tot) {
+        const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
+        sm.k.s_x[0][x_row][x_col_swz] = z4;
+        sm.k.s_x[1][x_row][x_col_swz] = z4;
+    }
+
+    // 2. 100%-coalesced 256-bit hc_fn load mapping: 24 rows x 8 groups of 8 floats = 192 threads (exact 6 warps!)
+    const int fn_row = tid >> 3;                   // 0..23 when tid < 192
+    const int fn_k8 = tid & 7;                     // 0..7
+    const int b_col_wr = fn_k8 ^ (fn_row & 7);     // invariant across +24 and +48 (24 % 8 == 0)
+    const float4* fn_p = (tid < 192)
+        ? reinterpret_cast<const float4*>(
+              hc_fn + static_cast<size_t>(fn_row) * HC_DIM + static_cast<size_t>(bid) * 512 + fn_k8 * 8)
+        : nullptr;
+
+    auto issue_x_adv = [&](int stg) {
+        if (x_p != nullptr) {
+            mega_cp_async_16_ca(&sm.k.s_x[stg][x_row][x_col_swz], x_p);
+            x_p += 8;
+        }
+        mega_cp_async_commit();
+    };
+
+    auto split_store_b = [&](int stg, const float4& f0, const float4& f1) {
+        uint4 b0, b1, b2;
+        mega_bf16_split3_pair(f0.x, f0.y, b0.x, b1.x, b2.x);
+        mega_bf16_split3_pair(f0.z, f0.w, b0.y, b1.y, b2.y);
+        mega_bf16_split3_pair(f1.x, f1.y, b0.z, b1.z, b2.z);
+        mega_bf16_split3_pair(f1.z, f1.w, b0.w, b1.w, b2.w);
+        sm.k.s_b[stg][fn_row +  0][b_col_wr] = b0;
+        sm.k.s_b[stg][fn_row + 24][b_col_wr] = b1;
+        sm.k.s_b[stg][fn_row + 48][b_col_wr] = b2;
+    };
+
+    // Prologue: load K-iter 0 into stage 0
+    issue_x_adv(0);
+    if (fn_p != nullptr) {
+        float4 f0, f1;
+        mega_ld256_na_f32(fn_p, f0, f1);
+        fn_p += 16;
+        split_store_b(0, f0, f1);
+    }
+
+    // Loop-invariant ldmatrix swizzled indices (0-way bank conflicts for all 8-row tiles!)
+    const int m_base = warp_m * 16;
+    const int k_u4_base = warp_k * 2;
+    const int a_row = m_base + (lane & 15);
+    const int a_col = (k_u4_base + (lane >> 4)) ^ (a_row & 7);
+
+    const int mat = lane >> 3;                          // 0..3
+    const int b4_lrow = (lane & 7) + ((mat >> 1) << 3); // mat 0,1 -> 0..7; mat 2,3 -> 8..15
+    const int b2_lrow = 64 + (lane & 7);                // rows 64..71
+    const int b_col = (k_u4_base + (mat & 1)) ^ (lane & 7);
+
+    float c_hi[3][4] = {};
+    float c_lo[3][4] = {};
+    float2 sq_lo_2 = make_float2(0.0f, 0.0f);
+    float2 sq_hi_2 = make_float2(0.0f, 0.0f);
+
+    // 3. Main K-loop: 4 iterations x 64 BF16 = 256 BF16 per CTA
+#pragma unroll 1
+    for (int it = 0; it < K_ITERS; ++it) {
+        const int stg = it & 1;
+        const int nxt = stg ^ 1;
+        mega_cp_async_wait<0>();
+        __syncthreads();
+
+        const bool has_next = (it + 1 < K_ITERS);
+        float4 nf0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float4 nf1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (has_next) {
+            issue_x_adv(nxt);
+            if (fn_p != nullptr) {
+                mega_ld256_na_f32(fn_p, nf0, nf1);
+                fn_p += 16;
+            }
+        }
+
+        uint32_t a0, a1, a2, a3;
+        uint32_t b0, b1, b2, b3;
+        mega_ldmatrix_x4(a0, a1, a2, a3, &sm.k.s_x[stg][a_row][a_col]);
+
+        // Tile 0 (term 0, N 0..7 -> c_hi[0]) + Tile 1 (term 0, N 8..15 -> c_hi[1])
+        mega_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][0 + b4_lrow][b_col]);
+        mega_mma_m16n8k16_bf16_f32(c_hi[0][0], c_hi[0][1], c_hi[0][2], c_hi[0][3], a0, a1, a2, a3, b0, b1);
+        mega_mma_m16n8k16_bf16_f32(c_hi[1][0], c_hi[1][1], c_hi[1][2], c_hi[1][3], a0, a1, a2, a3, b2, b3);
+
+        // Dual-issue row m_base+gid sum-of-squares on FMA pipe while Tensor Cores execute
+        {
+            float2 fa0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a0));
+            float2 fa2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a2));
+            sq_lo_2 = mega_fma_f32x2(fa0, fa0, mega_fma_f32x2(fa2, fa2, sq_lo_2));
+        }
+
+        // Tile 2 (term 0, N 16..23 -> c_hi[2]) + Tile 3 (term 1, N 0..7 -> c_lo[0])
+        mega_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][16 + b4_lrow][b_col]);
+        mega_mma_m16n8k16_bf16_f32(c_hi[2][0], c_hi[2][1], c_hi[2][2], c_hi[2][3], a0, a1, a2, a3, b0, b1);
+        mega_mma_m16n8k16_bf16_f32(c_lo[0][0], c_lo[0][1], c_lo[0][2], c_lo[0][3], a0, a1, a2, a3, b2, b3);
+
+        // Dual-issue row m_base+gid+8 sum-of-squares on FMA pipe while Tensor Cores execute
+        {
+            float2 fa1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a1));
+            float2 fa3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&a3));
+            sq_hi_2 = mega_fma_f32x2(fa1, fa1, mega_fma_f32x2(fa3, fa3, sq_hi_2));
+        }
+
+        // Tile 4 (term 1, N 8..15 -> c_lo[1]) + Tile 5 (term 1, N 16..23 -> c_lo[2])
+        mega_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][32 + b4_lrow][b_col]);
+        mega_mma_m16n8k16_bf16_f32(c_lo[1][0], c_lo[1][1], c_lo[1][2], c_lo[1][3], a0, a1, a2, a3, b0, b1);
+        mega_mma_m16n8k16_bf16_f32(c_lo[2][0], c_lo[2][1], c_lo[2][2], c_lo[2][3], a0, a1, a2, a3, b2, b3);
+
+        // Tile 6 (term 2, N 0..7 -> c_lo[0]) + Tile 7 (term 2, N 8..15 -> c_lo[1])
+        mega_ldmatrix_x4(b0, b1, b2, b3, &sm.k.s_b[stg][48 + b4_lrow][b_col]);
+        mega_mma_m16n8k16_bf16_f32(c_lo[0][0], c_lo[0][1], c_lo[0][2], c_lo[0][3], a0, a1, a2, a3, b0, b1);
+        mega_mma_m16n8k16_bf16_f32(c_lo[1][0], c_lo[1][1], c_lo[1][2], c_lo[1][3], a0, a1, a2, a3, b2, b3);
+
+        // Tile 8 (term 2, N 16..23 -> c_lo[2])
+        mega_ldmatrix_x2(b0, b1, &sm.k.s_b[stg][b2_lrow][b_col]);
+        mega_mma_m16n8k16_bf16_f32(c_lo[2][0], c_lo[2][1], c_lo[2][2], c_lo[2][3], a0, a1, a2, a3, b0, b1);
+
+        if (has_next && fn_p != nullptr) {
+            split_store_b(nxt, nf0, nf1);
+        }
+    }
+
+    // Intra-warp reduction of sum-of-squares across tid4=0..3
+    float sq_lo = sq_lo_2.x + sq_lo_2.y;
+    float sq_hi = sq_hi_2.x + sq_hi_2.y;
+    sq_lo += __shfl_xor_sync(0xFFFFFFFFu, sq_lo, 1);
+    sq_lo += __shfl_xor_sync(0xFFFFFFFFu, sq_lo, 2);
+    sq_hi += __shfl_xor_sync(0xFFFFFFFFu, sq_hi, 1);
+    sq_hi += __shfl_xor_sync(0xFFFFFFFFu, sq_hi, 2);
+
+    // Drain all K-loop SMEM reads before reusing aliased union buffer sm.s_red
+    __syncthreads();
+
+    // 4. Deterministic intra-CTA 4-warp K-slice reduction -> hc_partials[(tok * 25 + row) * 80 + bid]
+#pragma unroll
+    for (int g = 0; g < 3; ++g) {
+        sm.s_red[warp_k][m_base + gid][g * 8 + tid4 * 2]          = c_hi[g][0] + c_lo[g][0];
+        sm.s_red[warp_k][m_base + gid][g * 8 + tid4 * 2 + 1]      = c_hi[g][1] + c_lo[g][1];
+        sm.s_red[warp_k][m_base + gid + 8][g * 8 + tid4 * 2]      = c_hi[g][2] + c_lo[g][2];
+        sm.s_red[warp_k][m_base + gid + 8][g * 8 + tid4 * 2 + 1]  = c_hi[g][3] + c_lo[g][3];
+    }
+    if (tid4 == 0) {
+        sm.s_red[warp_k][m_base + gid][24]     = sq_lo;
+        sm.s_red[warp_k][m_base + gid + 8][24] = sq_hi;
+    }
+    __syncthreads();
+
+    const int tot_pairs = m_tot * 25;
+    for (int idx = tid; idx < tot_pairs; idx += 256) {
+        const int tok = idx / 25;
+        const int row = idx - tok * 25;
+        const float sum = (sm.s_red[0][tok][row] + sm.s_red[1][tok][row])
+                        + (sm.s_red[2][tok][row] + sm.s_red[3][tok][row]);
+        mega_st_f32_cg(hc_partials + static_cast<size_t>(idx) * HC_TC_SPLITS + bid, sum);
+    }
+
+    // 5. GPU-scope fence + CTA barrier so all 8 warps' st.global.cg are globally visible
+    //    before tid==0 executes the GPU-scope release-acquire last-arriver atomic.
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t old = mega_atom_acq_rel_add(&sync->hc_done, 1u);
+        if (old == static_cast<uint32_t>(HC_TC_SPLITS - 1)) {
+            mega_st_u32_cg(&sync->hc_done, 0u);
+            s_is_last = 1;
+        } else {
+            s_is_last = 0;
+        }
+    }
+    __syncthreads();
+
+    if (s_is_last) {
+        for (int base_t = 0; base_t < m_tot; base_t += 8) {
+            int tok = base_t + warp;
+            if (tok < m_tot) {
+                run_one_tok_sinkhorn_20_splits<HC_TC_SPLITS>(
+                    hc_partials, hc_scale, hc_base, out_pre, out_post, out_comb,
+                    tok, norm_eps, hc_eps, lane);
+            }
         }
     }
 }
@@ -2460,20 +2763,28 @@ int ds_ffn_router_hc_megakernel(
     if (!sync || sync_err != cudaSuccess) {
         return static_cast<int>(sync_err != cudaSuccess ? sync_err : cudaErrorMemoryAllocation);
     }
+    // B=1..7 is 100% gate_w BW-bound; direct-store 384-CTA ffn_router_hc_megakernel<M> avoids
+    // __threadfence() + 8x K-split router_partials round-trip (-0.15ms at B=6, -0.18ms at B=1).
+    // B=8..32 is compute-bound and dispatches SM120 BF16 TC ffn_router_tc_gemm_kernel<1/2>
+    // (24-way parallel coalesced K-split reduce) + moe_gate_topk_group_1024_kernel (32-warp single-pass).
+    // Warm g_router_tc_partials lazily on any eager h_b_hc==nullptr call so subsequent m>=8
+    // CUDA-Graph captures always have TC partials ready.
     if (h_b_hc == nullptr) {
         float* tc_partials = try_get_router_tc_partials(st);
-        if (tc_partials != nullptr) {
+        if (m >= 8 && tc_partials != nullptr) {
             if (m <= 16) {
-                ffn_router_tc_megakernel<1><<<ROUTER_TC_CTAS, 256, 0, st>>>(
-                    h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask,
-                    uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32,
-                    moe_indices_i32, group_ws, tc_partials, sync, m, route_scale);
+                ffn_router_tc_gemm_kernel<1><<<ROUTER_TC_CTAS, 256, 0, st>>>(
+                    h_norm_bf16, gate_w_bf16, gate_logits_f32, tc_partials, sync, m);
             } else {
-                ffn_router_tc_megakernel<2><<<ROUTER_TC_CTAS, 256, 0, st>>>(
-                    h_norm_bf16, gate_w_bf16, gate_bias_f32, experts, hbm_mask,
-                    uva_miss_out, used_mask_out, gate_logits_f32, moe_weights_f32,
-                    moe_indices_i32, group_ws, tc_partials, sync, m, route_scale);
+                ffn_router_tc_gemm_kernel<2><<<ROUTER_TC_CTAS, 256, 0, st>>>(
+                    h_norm_bf16, gate_w_bf16, gate_logits_f32, tc_partials, sync, m);
             }
+            cudaError_t err = cudaGetLastError();
+            if (err != cudaSuccess) return static_cast<int>(err);
+            moe_gate_topk_group_1024_kernel<<<1, 1024, 0, st>>>(
+                gate_logits_f32, gate_bias_f32, experts, hbm_mask,
+                uva_miss_out, used_mask_out, moe_weights_f32, moe_indices_i32,
+                group_ws, m, route_scale);
             return static_cast<int>(cudaGetLastError());
         }
     }
@@ -2517,6 +2828,11 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
     float hc_eps,
     ds_stream_t stream) {
     if (m <= 0 || m > 32) return -1;
+    if (!x_hc || !hc_fn || !hc_scale || !hc_base || !out_pre || !out_post || !out_comb ||
+        ((reinterpret_cast<uintptr_t>(x_hc) & 15u) != 0u) ||
+        ((reinterpret_cast<uintptr_t>(hc_fn) & 31u) != 0u)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     int d = ds_cur_dev();
     if (d < 0 || d >= DS_MAX_DEVS) return static_cast<int>(cudaErrorInvalidDevice);
     auto st = static_cast<cudaStream_t>(stream);
@@ -2545,7 +2861,7 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
         }
         if (!partials) {
             float* p_ptr = nullptr;
-            cudaError_t err = cudaMalloc(&p_ptr, 32 * 25 * ATTN_HC_SPLITS * sizeof(float));
+            cudaError_t err = cudaMalloc(&p_ptr, 32ULL * 25ULL * static_cast<size_t>(HC_TC_SPLITS) * sizeof(float));
             if (err != cudaSuccess || !p_ptr) return static_cast<int>(err != cudaSuccess ? err : cudaErrorMemoryAllocation);
             g_attn_hc_partials[d].store(p_ptr, std::memory_order_release);
             partials = p_ptr;
@@ -2561,7 +2877,10 @@ int ds_hc_mixes_sinkhorn_fused_bf16(
         case 6: hc_mixes_sinkhorn_fused_kernel<6><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
         case 7: hc_mixes_sinkhorn_fused_kernel<7><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
         case 8: hc_mixes_sinkhorn_fused_kernel<8><<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, norm_eps, hc_eps); break;
-        default: hc_mixes_sinkhorn_fused_32_kernel<<<ATTN_HC_SPLITS, 256, 0, st>>>(x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps); break;
+        default:
+            hc_mixes_sinkhorn_fused_32_tc_kernel<<<HC_TC_SPLITS, 256, 0, st>>>(
+                x_hc, hc_fn, hc_scale, hc_base, out_pre, out_post, out_comb, partials, sync, m, norm_eps, hc_eps);
+            break;
     }
     return static_cast<int>(cudaGetLastError());
 }

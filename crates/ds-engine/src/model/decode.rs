@@ -1633,6 +1633,7 @@ impl Gb300ModelRunner {
         };
         let s = stream.raw();
         let d = count_i32(ds41::HIDDEN_SIZE);
+        dsp.stage_seed_meta_to_dev(n_tokens, stream)?;
         check_cuda(
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
@@ -1710,8 +1711,8 @@ impl Gb300ModelRunner {
                         count_i32(ds41::HEAD_DIM),
                         layer.kv_norm.as_ptr(),
                         self.rope_cos_sin_sw.as_ptr(),
-                        dsp.d_seed_pos.as_ptr(),
-                        dsp.d_seed_slots.as_ptr(),
+                        dsp.d_seed_pos_dev.as_ptr(),
+                        dsp.d_seed_slots_dev.as_ptr(),
                         dsp.window_kv.as_ptr().cast_mut().add(win_off),
                         count_i32(WINDOW_RING_CAP),
                         count_i32(n_tokens),

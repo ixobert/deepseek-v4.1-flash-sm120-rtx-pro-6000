@@ -8326,8 +8326,11 @@ int ds_rope_bf16(
     int rope_dim,
     int inverse,
     ds_stream_t stream) {
-    if (n_tokens <= 0) return 0;
-    if (rope_dim == 64 && n_tokens >= 32 && (head_dim & 1) == 0) {
+    if (n_tokens <= 0 || n_heads <= 0) return 0;
+    if (!x || !cos_sin || !pos_ids) return static_cast<int>(cudaErrorInvalidValue);
+    if (rope_dim == 64 && head_dim >= 64 && (head_dim & 1) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(cos_sin) & 7u) == 0u)) {
         rope_bf16_tok_r64_kernel<<<n_tokens, 256, 0, static_cast<cudaStream_t>(stream)>>>(
             x, cos_sin, pos_ids, n_heads, head_dim, inverse);
         return static_cast<int>(cudaGetLastError());
