@@ -1629,7 +1629,7 @@ pub mod ffi {
         ) -> i32;
 
         /// Multi-block zero-FP64 exact top-p categorical sampler over `[nb, vocab]` that saves `DsDistMeta`
-        /// into `ws->meta[save_meta_base..+nb]` (`save_meta_base` in `[nb, 128 - nb]`; `vocab >= 4096`
+        /// into `ws->meta[save_meta_base..+nb]` (`save_meta_base` in `[nb, 192 - nb]`; `vocab >= 4096`
         /// required whenever `save_meta_base >= 0` or `prev_toks` is non-null). Bit-exact with
         /// `ds_dspark_markov_add_sample[_batch]_save_meta_f32`.
         pub fn ds_sample_top_p_save_meta_f32(
@@ -6823,7 +6823,7 @@ mod tests {
         for &(prev_ptr, nb, vocab, meta_base, label) in &[
             (std::ptr::null(), 17i32, 4096i32, -1i32, "nb=17"),
             (std::ptr::null(), 4, 4096, 2, "0 <= save_meta_base < nb overlap"),
-            (std::ptr::null(), 1, 4096, 128, "save_meta_base + nb > MB_MAX_ROWS"),
+            (std::ptr::null(), 1, 4096, 192, "save_meta_base + nb > MB_MAX_ROWS"),
             (std::ptr::null(), 1, 16, 6, "vocab < 4096 with save_meta_base >= 0"),
             (tok_buf.as_ptr(), 1, 16, -1, "vocab < 4096 with non-null prev_toks"),
         ] {
@@ -15707,5 +15707,2573 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn wave4_router_score(logit: f32) -> f32 {
+        if logit > 20.0 {
+            logit.sqrt()
+        } else if logit <= -210.0 {
+            0.0
+        } else {
+            logit.exp().ln_1p().sqrt()
+        }
+    }
+
+    fn wave4_quant_mxfp8_deq_row(row_bf16: &[u16], fp8_pos_lut: &[f32; 127]) -> Vec<f32> {
+        let (blocks, rem) = row_bf16.as_chunks::<32>();
+        assert!(rem.is_empty(), "MXFP8 row length must be a multiple of 32");
+        let mut out = Vec::with_capacity(row_bf16.len());
+        for blk in blocks {
+            let mut vals = [0.0f32; 32];
+            let mut amax = 0.0f32;
+            for (dst, &bits) in vals.iter_mut().zip(blk.iter()) {
+                let val = bf16::from_bits(bits).to_f32();
+                *dst = val;
+                amax = amax.max(val.abs());
+            }
+            let scaled = amax.max(1e-4f32) * (1.0f32 / 448.0f32);
+            let bits = scaled.to_bits();
+            let raw_exp = i32::try_from((bits >> 23) & 0xFF).expect("8-bit exp fits i32");
+            let unbiased = raw_exp - 127 + i32::from((bits & 0x7F_FFFF) != 0);
+            let ue8m0 =
+                u8::try_from((unbiased + 127).clamp(1, 254)).expect("clamped ue8m0 fits u8");
+            let inv_s = f32::from_bits((254u32 - u32::from(ue8m0)) << 23);
+            let scale_f32 = ref_ue8m0_to_f32(ue8m0);
+            for &val in &vals {
+                let q_in = (val * inv_s).clamp(-448.0, 448.0);
+                let abs_q = q_in.abs();
+                let hi = fp8_pos_lut.partition_point(|&cand| cand < abs_q);
+                let code = if hi == 0 {
+                    0
+                } else if hi >= fp8_pos_lut.len() {
+                    fp8_pos_lut.len() - 1
+                } else {
+                    let lo = hi - 1;
+                    let d_lo = abs_q - fp8_pos_lut[lo];
+                    let d_hi = fp8_pos_lut[hi] - abs_q;
+                    match d_lo.total_cmp(&d_hi) {
+                        std::cmp::Ordering::Less => lo,
+                        std::cmp::Ordering::Greater => hi,
+                        std::cmp::Ordering::Equal => {
+                            if (lo & 1) == 0 {
+                                lo
+                            } else {
+                                hi
+                            }
+                        }
+                    }
+                };
+                let mag = fp8_pos_lut[code];
+                let signed = if q_in.is_sign_negative() { -mag } else { mag };
+                out.push(signed * scale_f32);
+            }
+        }
+        out
+    }
+
+    fn wave4_verify_group_ws(
+        got_gws: &[i32],
+        exp_pairs: &mut [(usize, usize, usize)],
+        experts_host: &[ffi::DsMxfp4ExpertPtrs],
+        m: usize,
+        topk: usize,
+        max_groups: usize,
+        label: &str,
+    ) -> Vec<usize> {
+        const GROUP_WS_STRIDE: usize = 384;
+        const MAX_TOKS_PER_GROUP: usize = 16;
+
+        let n_experts = experts_host.len();
+        let num_u = uz(got_gws[0]);
+        assert!(
+            num_u <= max_groups,
+            "{label}: num_u={num_u} exceeded max_groups={max_groups} at m={m}"
+        );
+        let u_exp = &got_gws[1..=GROUP_WS_STRIDE];
+        let u_cnt = &got_gws[(1 + GROUP_WS_STRIDE)..=(2 * GROUP_WS_STRIDE)];
+        let u_pairs = &got_gws[1 + 2 * GROUP_WS_STRIDE..];
+
+        let mut got_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(exp_pairs.len());
+        let mut per_expert_groups = vec![0usize; n_experts];
+        for grp in 0..num_u {
+            let exp_idx = uz(u_exp[grp]);
+            let cnt = uz(u_cnt[grp]);
+            assert!(
+                exp_idx < n_experts,
+                "{label}: group_ws expert out of range exp_idx={exp_idx} at m={m} grp={grp}"
+            );
+            assert!(
+                !experts_host[exp_idx].w1.is_null(),
+                "{label}: group_ws included unloaded expert exp_idx={exp_idx} at m={m}"
+            );
+            assert!(
+                (1..=MAX_TOKS_PER_GROUP).contains(&cnt),
+                "{label}: group_ws cnt={cnt} out of [1, {MAX_TOKS_PER_GROUP}] at m={m} grp={grp}"
+            );
+            per_expert_groups[exp_idx] += 1;
+            let mut prev_tok: Option<usize> = None;
+            for pos in 0..cnt {
+                let packed = uz(u_pairs[grp * MAX_TOKS_PER_GROUP + pos]);
+                let tok_idx = packed >> 8;
+                let slot = packed & 0xFF;
+                assert!(
+                    tok_idx < m && slot < topk,
+                    "{label}: group_ws pair out of bounds tok={tok_idx} slot={slot} at m={m} grp={grp}"
+                );
+                if let Some(prev) = prev_tok {
+                    assert!(
+                        tok_idx > prev,
+                        "{label}: group_ws token order not strictly ascending at m={m} grp={grp} pos={pos}: prev={prev} cur={tok_idx}"
+                    );
+                }
+                prev_tok = Some(tok_idx);
+                got_pairs.push((exp_idx, tok_idx, slot));
+            }
+        }
+        exp_pairs.sort_unstable();
+        got_pairs.sort_unstable();
+        assert_eq!(
+            got_pairs.as_slice(),
+            exp_pairs,
+            "{label}: group_ws (expert, tok, slot) bijection failed at m={m}"
+        );
+        per_expert_groups
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 4 B=33..64 HC Sinkhorn (m_blocks=2, tile_done[1], odd/even two-tok splits + 3x graph), FFN router megakernel (4-part split, 64-bit s_mask, 384 groups, warp-per-group u_pairs + 2x graph), and DSpark 128x3 router megakernel"
+    )]
+    #[test]
+    fn test_wave4_megakernel_b48_b64_parity() {
+        const DIM: usize = 5120;
+        const HC_DIM: usize = DIM * 4;
+        const MAX_M: usize = 64;
+        const N_EXPERTS: usize = 384;
+        const TOPK: usize = 6;
+        const DSPARK_EXPERTS: usize = 128;
+        const DSPARK_TOPK: usize = 3;
+        const DSPARK_MAX_GROUPS: usize = 192;
+        const GROUP_WS_STRIDE: usize = 384;
+        const MAX_TOKS_PER_GROUP: usize = 16;
+        const GROUP_WS_LEN: usize = 1 + 2 * GROUP_WS_STRIDE + GROUP_WS_STRIDE * MAX_TOKS_PER_GROUP;
+        const ROUTE_SCALE: f32 = 2.5;
+        const NORM_EPS: f32 = 1e-6;
+        const HC_EPS: f32 = 1e-4;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // 1. `ds_hc_mixes_sinkhorn_fused_bf16` at m = 33, 40, 48, 49, 64 (m_blocks == 2,
+        //    tile_done[1], run_two_tok_sinkhorn_20_splits odd/even counts) + 3x graph replay.
+        let mut st = 0x5741_5645_3401_0001u64;
+        let mut next_hc_f = |scale: f32| -> f32 {
+            st = st
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (f32::from(u16::try_from((st >> 48) & 0xFFFF).expect("16b")) * (1.0 / 65536.0) - 0.5)
+                * scale
+        };
+        let hc_fn: Vec<f32> = (0..24 * HC_DIM)
+            .map(|_| next_hc_f(0.08) + next_hc_f(1e-3))
+            .collect();
+        let x_hc: Vec<u16> = (0..MAX_M * HC_DIM)
+            .map(|_| bf16::from_f32(next_hc_f(2.5)).to_bits())
+            .collect();
+        let hc_scale = [0.17f32, 0.23f32, 0.31f32];
+        let hc_base: [f32; 24] = std::array::from_fn(|idx| (sh(idx) - 12.0) * 0.05);
+
+        let ref_hc: Vec<([f32; 4], [f32; 4], [f32; 16])> = (0..MAX_M)
+            .map(|tok| {
+                hc_mixes_cpu_ref_tok(
+                    &x_hc[tok * HC_DIM..(tok + 1) * HC_DIM],
+                    &hc_fn,
+                    &hc_scale,
+                    &hc_base,
+                    HC_DIM,
+                    20,
+                    f64::from(NORM_EPS),
+                    f64::from(HC_EPS),
+                )
+            })
+            .collect();
+
+        let d_x = DeviceBuf::from_slice(&x_hc, &stream).expect("upload x_hc");
+        let d_fn = DeviceBuf::from_slice(&hc_fn, &stream).expect("upload hc_fn");
+        let d_scale = DeviceBuf::from_slice(&hc_scale, &stream).expect("upload hc_scale");
+        let d_base = DeviceBuf::from_slice(&hc_base, &stream).expect("upload hc_base");
+        let mut d_pre = DeviceBuf::<f32>::alloc(MAX_M * 4).expect("alloc d_pre");
+        let mut d_post = DeviceBuf::<f32>::alloc(MAX_M * 4).expect("alloc d_post");
+        let mut d_comb = DeviceBuf::<f32>::alloc(MAX_M * 16).expect("alloc d_comb");
+
+        for &m in &[33usize, 40, 48, 49, 64] {
+            let launch_hc = |s_cur: &CudaStream,
+                             pre_p: *mut f32,
+                             post_p: *mut f32,
+                             comb_p: *mut f32|
+             -> Result<()> {
+                check_cuda(
+                    // SAFETY: persistent device buffers cover `MAX_M = 64 >= m` for `HC_DIM = 20480`.
+                    unsafe {
+                        ffi::ds_hc_mixes_sinkhorn_fused_bf16(
+                            d_x.as_ptr(),
+                            d_fn.as_ptr(),
+                            d_scale.as_ptr(),
+                            d_base.as_ptr(),
+                            pre_p,
+                            post_p,
+                            comb_p,
+                            0,
+                            d32(m),
+                            NORM_EPS,
+                            HC_EPS,
+                            s_cur.raw(),
+                        )
+                    },
+                    "w4_hc_mixes_fused",
+                )
+            };
+            launch_hc(
+                &stream,
+                d_pre.as_mut_ptr(),
+                d_post.as_mut_ptr(),
+                d_comb.as_mut_ptr(),
+            )
+            .expect("launch w4 hc_mixes_fused");
+
+            let mut h_pre = vec![0.0f32; m * 4];
+            let mut h_post = vec![0.0f32; m * 4];
+            let mut h_comb = vec![0.0f32; m * 16];
+            d_pre.copy_prefix_to_host(&mut h_pre, &stream).expect("d2h pre");
+            d_post.copy_prefix_to_host(&mut h_post, &stream).expect("d2h post");
+            d_comb.copy_prefix_to_host(&mut h_comb, &stream).expect("d2h comb");
+            stream.sync().expect("sync w4 hc");
+
+            let mut max_err = 0.0f32;
+            for (tok, &(ref_pre, ref_post, ref_comb)) in ref_hc.iter().enumerate().take(m) {
+                for slot in 0..4 {
+                    let pre_v = h_pre[tok * 4 + slot];
+                    let post_v = h_post[tok * 4 + slot];
+                    assert!(
+                        pre_v.is_finite() && post_v.is_finite(),
+                        "W4 hc_mixes non-finite pre/post at m={m} tok={tok} slot={slot}"
+                    );
+                    max_err = max_err.max((pre_v - ref_pre[slot]).abs());
+                    max_err = max_err.max((post_v - ref_post[slot]).abs());
+                }
+                for slot in 0..16 {
+                    let comb_v = h_comb[tok * 16 + slot];
+                    assert!(
+                        comb_v.is_finite(),
+                        "W4 hc_mixes non-finite comb at m={m} tok={tok} slot={slot}"
+                    );
+                    max_err = max_err.max((comb_v - ref_comb[slot]).abs());
+                }
+            }
+            assert!(
+                max_err < 1e-4,
+                "W4 hc_mixes_sinkhorn_fused_bf16 max_err={max_err:.3e} >= 1e-4 at m={m}"
+            );
+
+            if m == 48 || m == 64 {
+                let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                    launch_hc(
+                        s_cur,
+                        d_pre.as_mut_ptr(),
+                        d_post.as_mut_ptr(),
+                        d_comb.as_mut_ptr(),
+                    )
+                })
+                .expect("capture w4 hc graph");
+                for rep in 0..3usize {
+                    graph.launch(&stream).expect("replay w4 hc graph");
+                    let mut rep_pre = vec![0.0f32; m * 4];
+                    let mut rep_post = vec![0.0f32; m * 4];
+                    let mut rep_comb = vec![0.0f32; m * 16];
+                    d_pre.copy_prefix_to_host(&mut rep_pre, &stream).expect("d2h rep_pre");
+                    d_post.copy_prefix_to_host(&mut rep_post, &stream).expect("d2h rep_post");
+                    d_comb.copy_prefix_to_host(&mut rep_comb, &stream).expect("d2h rep_comb");
+                    stream.sync().expect("sync w4 hc replay");
+                    for idx in 0..rep_pre.len() {
+                        assert_eq!(
+                            rep_pre[idx].to_bits(),
+                            h_pre[idx].to_bits(),
+                            "W4 hc pre graph replay {rep} diverged at m={m} idx={idx}"
+                        );
+                        assert_eq!(
+                            rep_post[idx].to_bits(),
+                            h_post[idx].to_bits(),
+                            "W4 hc post graph replay {rep} diverged at m={m} idx={idx}"
+                        );
+                    }
+                    for idx in 0..rep_comb.len() {
+                        assert_eq!(
+                            rep_comb[idx].to_bits(),
+                            h_comb[idx].to_bits(),
+                            "W4 hc comb graph replay {rep} diverged at m={m} idx={idx}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. `ds_ffn_router_hc_megakernel` at m = 48, 53, 64 (4-part split, 64-bit s_mask bits
+        //    32..63, MEGA_MAX_GROUPS = 384, coalesced warp-per-group u_pairs, 2x graph replay).
+        let mut rng: u64 = 0x5741_5645_3401_0002;
+        let inv_sqrt_k = 1.0f32 / sh(DIM).sqrt();
+        let h_norm_bf16: Vec<u16> = (0..MAX_M * DIM)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.6).to_bits())
+            .collect();
+        let gate_w_bf16: Vec<u16> = (0..N_EXPERTS * DIM)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * inv_sqrt_k).to_bits())
+            .collect();
+        let mut gate_bias = vec![0.0f32; N_EXPERTS];
+        for (exp_idx, dst) in gate_bias.iter_mut().enumerate() {
+            *dst = match exp_idx {
+                10 => 6.0,
+                25 => 5.5,
+                77 => 5.0,
+                _ => -0.5 + 0.002 * sh(exp_idx) + 0.3 * vis_rng_gauss(&mut rng),
+            };
+        }
+
+        let dummy_plane = DeviceBuf::<u8>::alloc(64).expect("alloc dummy expert plane");
+        let uva_set: [usize; 6] = [25, 42, 99, 150, 211, 300];
+        let mut experts_host = Vec::with_capacity(N_EXPERTS);
+        let mut hbm_mask_host = [0u64; 6];
+        for exp_idx in 0..N_EXPERTS {
+            let loaded = exp_idx < 380;
+            let is_uva = uva_set.contains(&exp_idx);
+            let is_hbm = i32::from(loaded && !is_uva);
+            if is_hbm != 0 {
+                hbm_mask_host[exp_idx / 64] |= 1u64 << (exp_idx % 64);
+            }
+            experts_host.push(ffi::DsMxfp4ExpertPtrs {
+                w1: if loaded {
+                    dummy_plane.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                w1_scale: dummy_plane.as_ptr(),
+                w2: dummy_plane.as_ptr(),
+                w2_scale: dummy_plane.as_ptr(),
+                w3: dummy_plane.as_ptr(),
+                w3_scale: dummy_plane.as_ptr(),
+                is_hbm,
+            });
+        }
+
+        let d_h = DeviceBuf::from_slice(&h_norm_bf16, &stream).expect("upload h_norm");
+        let d_w = DeviceBuf::from_slice(&gate_w_bf16, &stream).expect("upload gate_w");
+        let d_b = DeviceBuf::from_slice(&gate_bias, &stream).expect("upload gate_bias");
+        let d_experts = DeviceBuf::from_slice(&experts_host, &stream).expect("upload experts");
+        let d_hbm_mask = DeviceBuf::from_slice(&hbm_mask_host, &stream).expect("upload hbm_mask");
+        let mut d_uva_miss = DeviceBuf::<i32>::alloc(8).expect("alloc uva_miss");
+        let mut d_used_mask = DeviceBuf::<u64>::alloc(6).expect("alloc used_mask");
+        let mut d_logits = DeviceBuf::<f32>::alloc(MAX_M * N_EXPERTS).expect("alloc logits");
+        let mut d_weights = DeviceBuf::<f32>::alloc(MAX_M * TOPK).expect("alloc weights");
+        let mut d_indices = DeviceBuf::<i32>::alloc(MAX_M * TOPK).expect("alloc indices");
+        let mut d_group_ws = DeviceBuf::<i32>::alloc(GROUP_WS_LEN).expect("alloc group_ws");
+
+        let mut ref_logits = vec![0.0f32; MAX_M * N_EXPERTS];
+        for tok in 0..MAX_M {
+            let h_row = &h_norm_bf16[tok * DIM..(tok + 1) * DIM];
+            for exp_idx in 0..N_EXPERTS {
+                let w_row = &gate_w_bf16[exp_idx * DIM..(exp_idx + 1) * DIM];
+                let mut acc = 0.0f64;
+                for (&hb, &wb) in h_row.iter().zip(w_row.iter()) {
+                    acc += f64::from(bf16::from_bits(hb).to_f32())
+                        * f64::from(bf16::from_bits(wb).to_f32());
+                }
+                ref_logits[tok * N_EXPERTS + exp_idx] = nar32(acc);
+            }
+        }
+
+        let check_ffn_router = |m: usize,
+                                got_logits: &[f32],
+                                got_idx: &[i32],
+                                got_w: &[f32],
+                                got_used: &[u64; 6],
+                                got_uva: &[i32; 8],
+                                got_gws: &[i32]| {
+            let mut max_logit_err = 0.0f32;
+            for tok in 0..m {
+                for exp_idx in 0..N_EXPERTS {
+                    let got_l = got_logits[tok * N_EXPERTS + exp_idx];
+                    let ref_l = ref_logits[tok * N_EXPERTS + exp_idx];
+                    assert!(
+                        got_l.is_finite(),
+                        "W4 ffn_router logit non-finite at m={m} tok={tok} exp_idx={exp_idx}"
+                    );
+                    max_logit_err = max_logit_err.max((got_l - ref_l).abs());
+                }
+            }
+            assert!(
+                max_logit_err < 2e-3,
+                "W4 ffn_router max_logit_err={max_logit_err:.3e} >= 2e-3 at m={m}"
+            );
+
+            let mut exp_used = [0u64; 6];
+            let mut exp_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(m * TOPK);
+            for tok in 0..m {
+                let mut scored: Vec<(f32, f32, usize)> = (0..N_EXPERTS)
+                    .map(|exp_idx| {
+                        let sc = wave4_router_score(got_logits[tok * N_EXPERTS + exp_idx]);
+                        (sc + gate_bias[exp_idx], sc, exp_idx)
+                    })
+                    .collect();
+                scored.sort_by(|lhs, rhs| rhs.0.total_cmp(&lhs.0).then_with(|| lhs.2.cmp(&rhs.2)));
+                let sum_w: f32 = scored.iter().take(TOPK).map(|item| item.1).sum();
+                let inv = ROUTE_SCALE / (sum_w + 1e-20f32);
+                for (slot, &(_, sc, exp_idx)) in scored.iter().take(TOPK).enumerate() {
+                    let g_exp = got_idx[tok * TOPK + slot];
+                    let g_wt = got_w[tok * TOPK + slot];
+                    assert_eq!(
+                        g_exp,
+                        d32(exp_idx),
+                        "W4 ffn_router top-6 expert mismatch at m={m} tok={tok} slot={slot}"
+                    );
+                    assert!(
+                        (g_wt - sc * inv).abs() < 1e-5,
+                        "W4 ffn_router weight mismatch at m={m} tok={tok} slot={slot}: got={g_wt} exp={}",
+                        sc * inv
+                    );
+                    exp_used[exp_idx / 64] |= 1u64 << (exp_idx % 64);
+                    if !experts_host[exp_idx].w1.is_null() {
+                        exp_pairs.push((exp_idx, tok, slot));
+                    }
+                }
+                // Cross-check CPU FP64 top-6 selection whenever margin to 7th place is well-separated.
+                let mut ref_scored: Vec<(f32, usize)> = (0..N_EXPERTS)
+                    .map(|exp_idx| {
+                        let sc = wave4_router_score(ref_logits[tok * N_EXPERTS + exp_idx]);
+                        (sc + gate_bias[exp_idx], exp_idx)
+                    })
+                    .collect();
+                ref_scored
+                    .sort_by(|lhs, rhs| rhs.0.total_cmp(&lhs.0).then_with(|| lhs.1.cmp(&rhs.1)));
+                if ref_scored[TOPK - 1].0 - ref_scored[TOPK].0 > 2e-2 {
+                    let mut ref_top: Vec<i32> =
+                        ref_scored.iter().take(TOPK).map(|x| d32(x.1)).collect();
+                    let mut got_top: Vec<i32> =
+                        got_idx[tok * TOPK..(tok + 1) * TOPK].to_vec();
+                    ref_top.sort_unstable();
+                    got_top.sort_unstable();
+                    assert_eq!(
+                        got_top, ref_top,
+                        "W4 ffn_router CPU FP64 top-6 set mismatch at m={m} tok={tok}"
+                    );
+                }
+            }
+            assert_eq!(
+                got_used, &exp_used,
+                "W4 ffn_router used_mask_out mismatch at m={m}"
+            );
+
+            let per_exp_groups = wave4_verify_group_ws(
+                got_gws,
+                &mut exp_pairs,
+                &experts_host,
+                m,
+                TOPK,
+                GROUP_WS_STRIDE,
+                "W4 ffn_router",
+            );
+            let exp_parts = m.div_ceil(MAX_TOKS_PER_GROUP);
+            assert_eq!(
+                per_exp_groups[10], exp_parts,
+                "W4 hot HBM expert 10 must split into {exp_parts} parts at m={m}"
+            );
+            assert_eq!(
+                per_exp_groups[25], exp_parts,
+                "W4 hot UVA expert 25 must split into {exp_parts} parts at m={m}"
+            );
+            assert_eq!(
+                per_exp_groups[77], exp_parts,
+                "W4 hot HBM expert 77 must split into {exp_parts} parts at m={m}"
+            );
+
+            let mut saw_hot_uva25 = false;
+            let mut seen_uva: Vec<usize> = Vec::new();
+            for &uva_e in got_uva {
+                if uva_e >= 0 {
+                    let ue = uz(uva_e);
+                    assert!(
+                        uva_set.contains(&ue),
+                        "W4 ffn_router uva_miss_out listed non-UVA expert {ue} at m={m}"
+                    );
+                    assert!(
+                        !seen_uva.contains(&ue),
+                        "W4 ffn_router duplicate UVA miss {ue} at m={m}: {got_uva:?}"
+                    );
+                    seen_uva.push(ue);
+                    if ue == 25 {
+                        saw_hot_uva25 = true;
+                    }
+                }
+            }
+            assert!(
+                saw_hot_uva25,
+                "W4 ffn_router uva_miss_out must contain hot UVA expert 25 at m={m}"
+            );
+        };
+
+        for (case_idx, &m) in [48usize, 53, 64].iter().enumerate() {
+            let mask_ptr = if (case_idx & 1) == 0 {
+                d_hbm_mask.as_ptr()
+            } else {
+                std::ptr::null()
+            };
+            check_cuda(
+                // SAFETY: all device buffers are 256B-aligned and sized for `MAX_M = 64 >= m`.
+                unsafe {
+                    ffi::ds_ffn_router_hc_megakernel(
+                        d_h.as_ptr(),
+                        d_w.as_ptr(),
+                        d_b.as_ptr(),
+                        d_experts.as_ptr(),
+                        mask_ptr,
+                        d_uva_miss.as_mut_ptr(),
+                        d_used_mask.as_mut_ptr(),
+                        d_logits.as_mut_ptr(),
+                        d_weights.as_mut_ptr(),
+                        d_indices.as_mut_ptr(),
+                        d_group_ws.as_mut_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        d32(m),
+                        ROUTE_SCALE,
+                        NORM_EPS,
+                        HC_EPS,
+                        stream.raw(),
+                    )
+                },
+                "w4_ffn_router_tc",
+            )
+            .expect("launch w4 ffn_router_tc");
+
+            let mut got_logits = vec![0.0f32; m * N_EXPERTS];
+            let mut got_idx = vec![0i32; m * TOPK];
+            let mut got_w = vec![0.0f32; m * TOPK];
+            let mut got_used = [0u64; 6];
+            let mut got_uva = [0i32; 8];
+            let mut got_gws = vec![0i32; GROUP_WS_LEN];
+            d_logits
+                .copy_prefix_to_host(&mut got_logits, &stream)
+                .expect("d2h ffn logits");
+            d_indices
+                .copy_prefix_to_host(&mut got_idx, &stream)
+                .expect("d2h ffn idx");
+            d_weights
+                .copy_prefix_to_host(&mut got_w, &stream)
+                .expect("d2h ffn weights");
+            d_used_mask
+                .copy_to_host(&mut got_used, &stream)
+                .expect("d2h ffn used");
+            d_uva_miss
+                .copy_to_host(&mut got_uva, &stream)
+                .expect("d2h ffn uva");
+            d_group_ws
+                .copy_to_host(&mut got_gws, &stream)
+                .expect("d2h ffn gws");
+            stream.sync().expect("sync w4 ffn_router");
+
+            check_ffn_router(
+                m,
+                &got_logits,
+                &got_idx,
+                &got_w,
+                &got_used,
+                &got_uva,
+                &got_gws,
+            );
+
+            if m == 48 || m == 64 {
+                let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                    check_cuda(
+                        // SAFETY: persistent device buffers live across capture and replays.
+                        unsafe {
+                            ffi::ds_ffn_router_hc_megakernel(
+                                d_h.as_ptr(),
+                                d_w.as_ptr(),
+                                d_b.as_ptr(),
+                                d_experts.as_ptr(),
+                                mask_ptr,
+                                d_uva_miss.as_mut_ptr(),
+                                d_used_mask.as_mut_ptr(),
+                                d_logits.as_mut_ptr(),
+                                d_weights.as_mut_ptr(),
+                                d_indices.as_mut_ptr(),
+                                d_group_ws.as_mut_ptr(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                std::ptr::null_mut(),
+                                0,
+                                d32(m),
+                                ROUTE_SCALE,
+                                NORM_EPS,
+                                HC_EPS,
+                                s_cur.raw(),
+                            )
+                        },
+                        "w4_ffn_router_graph",
+                    )
+                })
+                .expect("capture w4 ffn_router graph");
+
+                for rep in 0..2usize {
+                    graph.launch(&stream).expect("replay w4 ffn_router graph");
+                    let mut replay_logits = vec![0.0f32; m * N_EXPERTS];
+                    let mut replay_idx = vec![0i32; m * TOPK];
+                    let mut replay_w = vec![0.0f32; m * TOPK];
+                    let mut replay_used = [0u64; 6];
+                    let mut replay_uva = [0i32; 8];
+                    let mut replay_gws = vec![0i32; GROUP_WS_LEN];
+                    d_logits
+                        .copy_prefix_to_host(&mut replay_logits, &stream)
+                        .expect("d2h replay ffn logits");
+                    d_indices
+                        .copy_prefix_to_host(&mut replay_idx, &stream)
+                        .expect("d2h replay ffn idx");
+                    d_weights
+                        .copy_prefix_to_host(&mut replay_w, &stream)
+                        .expect("d2h replay ffn w");
+                    d_used_mask
+                        .copy_to_host(&mut replay_used, &stream)
+                        .expect("d2h replay ffn used");
+                    d_uva_miss
+                        .copy_to_host(&mut replay_uva, &stream)
+                        .expect("d2h replay ffn uva");
+                    d_group_ws
+                        .copy_to_host(&mut replay_gws, &stream)
+                        .expect("d2h replay ffn gws");
+                    stream.sync().expect("sync w4 ffn replay");
+
+                    for idx in 0..replay_logits.len() {
+                        assert_eq!(
+                            replay_logits[idx].to_bits(),
+                            got_logits[idx].to_bits(),
+                            "W4 ffn_router graph replay {rep} logits diverged at m={m} idx={idx}"
+                        );
+                    }
+                    assert_eq!(
+                        replay_idx, got_idx,
+                        "W4 ffn_router graph replay {rep} indices diverged at m={m}"
+                    );
+                    for idx in 0..replay_w.len() {
+                        assert_eq!(
+                            replay_w[idx].to_bits(),
+                            got_w[idx].to_bits(),
+                            "W4 ffn_router graph replay {rep} weights diverged at m={m} idx={idx}"
+                        );
+                    }
+                    assert_eq!(
+                        replay_used, got_used,
+                        "W4 ffn_router graph replay {rep} used_mask diverged at m={m}"
+                    );
+                    assert_eq!(
+                        replay_gws[0], got_gws[0],
+                        "W4 ffn_router graph replay {rep} group_ws num_u diverged at m={m}"
+                    );
+                    check_ffn_router(
+                        m,
+                        &replay_logits,
+                        &replay_idx,
+                        &replay_w,
+                        &replay_used,
+                        &replay_uva,
+                        &replay_gws,
+                    );
+                }
+            }
+        }
+
+        // Also verify fused router + HC (`h_b_hc != null` -> `ffn_router_hc_megakernel_32`) at m = 64.
+        check_cuda(
+            // SAFETY: all device buffers cover `MAX_M = 64`, `DIM = 5120`, `HC_DIM = 20480`.
+            unsafe {
+                ffi::ds_ffn_router_hc_megakernel(
+                    d_h.as_ptr(),
+                    d_w.as_ptr(),
+                    d_b.as_ptr(),
+                    d_experts.as_ptr(),
+                    d_hbm_mask.as_ptr(),
+                    d_uva_miss.as_mut_ptr(),
+                    d_used_mask.as_mut_ptr(),
+                    d_logits.as_mut_ptr(),
+                    d_weights.as_mut_ptr(),
+                    d_indices.as_mut_ptr(),
+                    d_group_ws.as_mut_ptr(),
+                    d_x.as_ptr(),
+                    d_fn.as_ptr(),
+                    d_scale.as_ptr(),
+                    d_base.as_ptr(),
+                    d_pre.as_mut_ptr(),
+                    d_post.as_mut_ptr(),
+                    d_comb.as_mut_ptr(),
+                    1,
+                    d32(MAX_M),
+                    ROUTE_SCALE,
+                    NORM_EPS,
+                    HC_EPS,
+                    stream.raw(),
+                )
+            },
+            "w4_ffn_router_hc_fused_64",
+        )
+        .expect("launch w4 ffn_router_hc fused m=64");
+        let mut f64_logits = vec![0.0f32; MAX_M * N_EXPERTS];
+        let mut f64_idx = vec![0i32; MAX_M * TOPK];
+        let mut f64_w = vec![0.0f32; MAX_M * TOPK];
+        let mut f64_used = [0u64; 6];
+        let mut f64_uva = [0i32; 8];
+        let mut f64_gws = vec![0i32; GROUP_WS_LEN];
+        let mut f64_pre = vec![0.0f32; MAX_M * 4];
+        let mut f64_post = vec![0.0f32; MAX_M * 4];
+        let mut f64_comb = vec![0.0f32; MAX_M * 16];
+        d_logits.copy_to_host(&mut f64_logits, &stream).expect("d2h f64 logits");
+        d_indices.copy_to_host(&mut f64_idx, &stream).expect("d2h f64 idx");
+        d_weights.copy_to_host(&mut f64_w, &stream).expect("d2h f64 w");
+        d_used_mask.copy_to_host(&mut f64_used, &stream).expect("d2h f64 used");
+        d_uva_miss.copy_to_host(&mut f64_uva, &stream).expect("d2h f64 uva");
+        d_group_ws.copy_to_host(&mut f64_gws, &stream).expect("d2h f64 gws");
+        d_pre.copy_to_host(&mut f64_pre, &stream).expect("d2h f64 pre");
+        d_post.copy_to_host(&mut f64_post, &stream).expect("d2h f64 post");
+        d_comb.copy_to_host(&mut f64_comb, &stream).expect("d2h f64 comb");
+        stream.sync().expect("sync w4 fused 64");
+        check_ffn_router(
+            MAX_M,
+            &f64_logits,
+            &f64_idx,
+            &f64_w,
+            &f64_used,
+            &f64_uva,
+            &f64_gws,
+        );
+        let mut fused_hc_err = 0.0f32;
+        for (tok, &(ref_pre, ref_post, ref_comb)) in ref_hc.iter().enumerate() {
+            for slot in 0..4 {
+                fused_hc_err = fused_hc_err.max((f64_pre[tok * 4 + slot] - ref_pre[slot]).abs());
+                fused_hc_err = fused_hc_err.max((f64_post[tok * 4 + slot] - ref_post[slot]).abs());
+            }
+            for slot in 0..16 {
+                fused_hc_err =
+                    fused_hc_err.max((f64_comb[tok * 16 + slot] - ref_comb[slot]).abs());
+            }
+        }
+        assert!(
+            fused_hc_err < 1e-4,
+            "W4 fused ffn_router_hc_megakernel_32 HC max_err={fused_hc_err:.3e} >= 1e-4 at m=64"
+        );
+
+        // 3. `ds_dspark_router_megakernel` at m = 40, 48, 64 (128 experts, topk = 3,
+        //    DSPARK_MAX_GROUPS = 192, including forced 4-part splitting at m = 64).
+        let dspark_w_bf16: Vec<u16> = (0..DSPARK_EXPERTS * DIM)
+            .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * inv_sqrt_k).to_bits())
+            .collect();
+        let mut dspark_bias = vec![0.0f32; DSPARK_EXPERTS];
+        for (exp_idx, dst) in dspark_bias.iter_mut().enumerate() {
+            *dst = match exp_idx {
+                5 => 6.0,
+                17 => 5.5,
+                _ => -0.5 + 0.004 * sh(exp_idx) + 0.3 * vis_rng_gauss(&mut rng),
+            };
+        }
+        let dspark_uva_set: [usize; 4] = [17, 41, 88, 113];
+        let mut dspark_experts_host = Vec::with_capacity(DSPARK_EXPERTS);
+        for exp_idx in 0..DSPARK_EXPERTS {
+            let loaded = exp_idx < 126;
+            let is_uva = dspark_uva_set.contains(&exp_idx);
+            dspark_experts_host.push(ffi::DsMxfp4ExpertPtrs {
+                w1: if loaded {
+                    dummy_plane.as_ptr()
+                } else {
+                    std::ptr::null()
+                },
+                w1_scale: dummy_plane.as_ptr(),
+                w2: dummy_plane.as_ptr(),
+                w2_scale: dummy_plane.as_ptr(),
+                w3: dummy_plane.as_ptr(),
+                w3_scale: dummy_plane.as_ptr(),
+                is_hbm: i32::from(loaded && !is_uva),
+            });
+        }
+        let mut ref_dspark_logits = vec![0.0f32; MAX_M * DSPARK_EXPERTS];
+        for tok in 0..MAX_M {
+            let h_row = &h_norm_bf16[tok * DIM..(tok + 1) * DIM];
+            for exp_idx in 0..DSPARK_EXPERTS {
+                let w_row = &dspark_w_bf16[exp_idx * DIM..(exp_idx + 1) * DIM];
+                let mut acc = 0.0f64;
+                for (&hb, &wb) in h_row.iter().zip(w_row.iter()) {
+                    acc += f64::from(bf16::from_bits(hb).to_f32())
+                        * f64::from(bf16::from_bits(wb).to_f32());
+                }
+                ref_dspark_logits[tok * DSPARK_EXPERTS + exp_idx] = nar32(acc);
+            }
+        }
+
+        let d_dspark_w = DeviceBuf::from_slice(&dspark_w_bf16, &stream).expect("upload dspark_w");
+        let d_dspark_bias =
+            DeviceBuf::from_slice(&dspark_bias, &stream).expect("upload dspark_bias");
+        let d_dspark_experts =
+            DeviceBuf::from_slice(&dspark_experts_host, &stream).expect("upload dspark_experts");
+        let mut d_dspark_logits =
+            DeviceBuf::<f32>::alloc(MAX_M * DSPARK_EXPERTS).expect("alloc dspark_logits");
+        let mut d_dspark_weights =
+            DeviceBuf::<f32>::alloc(MAX_M * DSPARK_TOPK).expect("alloc dspark_weights");
+        let mut d_dspark_indices =
+            DeviceBuf::<i32>::alloc(MAX_M * DSPARK_TOPK).expect("alloc dspark_indices");
+
+        for &m in &[40usize, 48, 64] {
+            check_cuda(
+                // SAFETY: all device buffers sized for `MAX_M = 64 >= m`, `DSPARK_EXPERTS = 128`, `DIM = 5120`.
+                unsafe {
+                    ffi::ds_dspark_router_megakernel(
+                        d_h.as_ptr(),
+                        d_dspark_w.as_ptr(),
+                        d_dspark_bias.as_ptr(),
+                        d_dspark_experts.as_ptr(),
+                        d_dspark_logits.as_mut_ptr(),
+                        d_dspark_weights.as_mut_ptr(),
+                        d_dspark_indices.as_mut_ptr(),
+                        d_group_ws.as_mut_ptr(),
+                        0,
+                        d32(m),
+                        ROUTE_SCALE,
+                        stream.raw(),
+                    )
+                },
+                "w4_dspark_router",
+            )
+            .expect("launch w4 dspark_router");
+
+            let mut got_dspark_logits = vec![0.0f32; m * DSPARK_EXPERTS];
+            let mut got_dspark_idx = vec![0i32; m * DSPARK_TOPK];
+            let mut got_dspark_wts = vec![0.0f32; m * DSPARK_TOPK];
+            let mut got_dspark_gws = vec![0i32; GROUP_WS_LEN];
+            d_dspark_logits
+                .copy_prefix_to_host(&mut got_dspark_logits, &stream)
+                .expect("d2h dspark logits");
+            d_dspark_indices
+                .copy_prefix_to_host(&mut got_dspark_idx, &stream)
+                .expect("d2h dspark idx");
+            d_dspark_weights
+                .copy_prefix_to_host(&mut got_dspark_wts, &stream)
+                .expect("d2h dspark wts");
+            d_group_ws
+                .copy_to_host(&mut got_dspark_gws, &stream)
+                .expect("d2h dspark gws");
+            stream.sync().expect("sync w4 dspark_router");
+
+            let mut max_err = 0.0f32;
+            let mut exp_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(m * DSPARK_TOPK);
+            for tok in 0..m {
+                for exp_idx in 0..DSPARK_EXPERTS {
+                    let logit_v = got_dspark_logits[tok * DSPARK_EXPERTS + exp_idx];
+                    let ref_logit_v = ref_dspark_logits[tok * DSPARK_EXPERTS + exp_idx];
+                    assert!(
+                        logit_v.is_finite(),
+                        "W4 dspark_router logit non-finite at m={m} tok={tok} exp_idx={exp_idx}"
+                    );
+                    max_err = max_err.max((logit_v - ref_logit_v).abs());
+                }
+                let mut scored: Vec<(f32, f32, usize)> = (0..DSPARK_EXPERTS)
+                    .map(|exp_idx| {
+                        let sc =
+                            wave4_router_score(got_dspark_logits[tok * DSPARK_EXPERTS + exp_idx]);
+                        (sc + dspark_bias[exp_idx], sc, exp_idx)
+                    })
+                    .collect();
+                scored.sort_by(|lhs, rhs| rhs.0.total_cmp(&lhs.0).then_with(|| lhs.2.cmp(&rhs.2)));
+                let sum_w: f32 = scored.iter().take(DSPARK_TOPK).map(|item| item.1).sum();
+                let inv = ROUTE_SCALE / (sum_w + 1e-20f32);
+                for (slot, &(_, sc, exp_idx)) in scored.iter().take(DSPARK_TOPK).enumerate() {
+                    assert_eq!(
+                        got_dspark_idx[tok * DSPARK_TOPK + slot],
+                        d32(exp_idx),
+                        "W4 dspark_router top-3 index mismatch at m={m} tok={tok} slot={slot}"
+                    );
+                    assert!(
+                        (got_dspark_wts[tok * DSPARK_TOPK + slot] - sc * inv).abs() < 1e-5,
+                        "W4 dspark_router weight mismatch at m={m} tok={tok} slot={slot}"
+                    );
+                    if !dspark_experts_host[exp_idx].w1.is_null() {
+                        exp_pairs.push((exp_idx, tok, slot));
+                    }
+                }
+            }
+            assert!(
+                max_err < 2e-3,
+                "W4 dspark_router max_logit_err={max_err:.3e} >= 2e-3 at m={m}"
+            );
+
+            let per_exp = wave4_verify_group_ws(
+                &got_dspark_gws,
+                &mut exp_pairs,
+                &dspark_experts_host,
+                m,
+                DSPARK_TOPK,
+                DSPARK_MAX_GROUPS,
+                "W4 dspark_router",
+            );
+            let exp_parts = m.div_ceil(MAX_TOKS_PER_GROUP);
+            assert_eq!(
+                per_exp[5], exp_parts,
+                "W4 dspark hot HBM expert 5 must split into {exp_parts} parts at m={m}"
+            );
+            assert_eq!(
+                per_exp[17], exp_parts,
+                "W4 dspark hot UVA expert 17 must split into {exp_parts} parts at m={m}"
+            );
+
+            if m == 64 {
+                let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                    check_cuda(
+                        // SAFETY: persistent device buffers live across capture and replays.
+                        unsafe {
+                            ffi::ds_dspark_router_megakernel(
+                                d_h.as_ptr(),
+                                d_dspark_w.as_ptr(),
+                                d_dspark_bias.as_ptr(),
+                                d_dspark_experts.as_ptr(),
+                                d_dspark_logits.as_mut_ptr(),
+                                d_dspark_weights.as_mut_ptr(),
+                                d_dspark_indices.as_mut_ptr(),
+                                d_group_ws.as_mut_ptr(),
+                                0,
+                                d32(m),
+                                ROUTE_SCALE,
+                                s_cur.raw(),
+                            )
+                        },
+                        "w4_dspark_router_graph",
+                    )
+                })
+                .expect("capture w4 dspark_router graph");
+                for rep in 0..2usize {
+                    graph.launch(&stream).expect("replay w4 dspark_router graph");
+                    let mut replay_dspark_logits = vec![0.0f32; m * DSPARK_EXPERTS];
+                    let mut replay_dspark_idx = vec![0i32; m * DSPARK_TOPK];
+                    let mut replay_dspark_wts = vec![0.0f32; m * DSPARK_TOPK];
+                    let mut replay_dspark_gws = vec![0i32; GROUP_WS_LEN];
+                    d_dspark_logits
+                        .copy_prefix_to_host(&mut replay_dspark_logits, &stream)
+                        .expect("d2h replay dspark logits");
+                    d_dspark_indices
+                        .copy_prefix_to_host(&mut replay_dspark_idx, &stream)
+                        .expect("d2h replay dspark idx");
+                    d_dspark_weights
+                        .copy_prefix_to_host(&mut replay_dspark_wts, &stream)
+                        .expect("d2h replay dspark wts");
+                    d_group_ws
+                        .copy_to_host(&mut replay_dspark_gws, &stream)
+                        .expect("d2h replay dspark gws");
+                    stream.sync().expect("sync w4 dspark replay");
+                    for idx in 0..replay_dspark_logits.len() {
+                        assert_eq!(
+                            replay_dspark_logits[idx].to_bits(),
+                            got_dspark_logits[idx].to_bits(),
+                            "W4 dspark_router graph replay {rep} logits diverged at idx={idx}"
+                        );
+                    }
+                    assert_eq!(
+                        replay_dspark_idx, got_dspark_idx,
+                        "W4 dspark_router graph replay {rep} indices diverged"
+                    );
+                    for idx in 0..replay_dspark_wts.len() {
+                        assert_eq!(
+                            replay_dspark_wts[idx].to_bits(),
+                            got_dspark_wts[idx].to_bits(),
+                            "W4 dspark_router graph replay {rep} weights diverged at idx={idx}"
+                        );
+                    }
+                    assert_eq!(
+                        replay_dspark_gws[0], got_dspark_gws[0],
+                        "W4 dspark_router graph replay {rep} num_u diverged"
+                    );
+                    let mut replay_exp = exp_pairs.clone();
+                    let replay_per_exp = wave4_verify_group_ws(
+                        &replay_dspark_gws,
+                        &mut replay_exp,
+                        &dspark_experts_host,
+                        m,
+                        DSPARK_TOPK,
+                        DSPARK_MAX_GROUPS,
+                        "W4 dspark_router replay",
+                    );
+                    assert_eq!(
+                        replay_per_exp[5], exp_parts,
+                        "W4 dspark replay {rep} hot HBM expert 5 split count mismatch"
+                    );
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 4 SM120 MXFP8 decode GEMM M_TILES=3,4 (m=33..64, K_SPLIT=1,4) across all 6 hot TP=4 main/aux shapes and grouped wo_a with CPU FP64 parity and 3x CUDA-Graph replays"
+    )]
+    #[test]
+    fn test_wave4_fp8_decode_sm120_b48_b64_parity() {
+        const MAX_M: usize = 64;
+        const MS_TO_TEST: &[usize] = &[33, 40, 48, 49, 60, 64];
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        let fp8_pos_lut: [f32; 127] = std::array::from_fn(|code| {
+            ref_fp8_e4m3fn_decode(u8::try_from(code).expect("code in 0..127"))
+        });
+        let fp8_lut: [u8; 16] = [
+            0x28, 0x30, 0x34, 0x38, 0x3C, 0x2C, 0x24, 0x40,
+            0xA8, 0xB0, 0xB4, 0xB8, 0xBC, 0xAC, 0xA4, 0x20,
+        ];
+        let shapes: &[(usize, usize, bool)] = &[
+            (1792, 5120, false), // wqa + wkv (K_SPLIT=4)
+            (8192, 1280, false), // wqb (K_SPLIT=1)
+            (5120, 2048, false), // wo_b (K_SPLIT=1)
+            (1152, 5120, true),  // shared w13 aux (K_SPLIT=4)
+            (5120, 576, true),   // shared w2 aux (K_SPLIT=1, has_half=true)
+            (4096, 1280, false), // idx wq (K_SPLIT=1)
+        ];
+        let mut rng: u64 = 0x5741_5645_3402_0001;
+
+        for &(n_dim, k_dim, use_aux) in shapes {
+            let a_bf16: Vec<u16> = (0..MAX_M * k_dim)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.4).to_bits())
+                .collect();
+            let a_mxfp8_deq: Vec<Vec<f32>> = (0..MAX_M)
+                .map(|row| {
+                    wave4_quant_mxfp8_deq_row(&a_bf16[row * k_dim..(row + 1) * k_dim], &fp8_pos_lut)
+                })
+                .collect();
+            let mut b_fp8 = vec![0u8; n_dim * k_dim];
+            for (idx, dst) in b_fp8.iter_mut().enumerate() {
+                *dst = fp8_lut[(idx * 13 + (idx >> 6) * 5 + 7) & 15];
+            }
+            let s_cols = k_dim / 32;
+            let s_rows = n_dim / 32;
+            let mut b_sf = vec![0u8; s_rows * s_cols];
+            for (idx, dst) in b_sf.iter_mut().enumerate() {
+                *dst = u8::try_from(118 + ((idx * 7 + 3) & 3)).expect("ue8m0 scale");
+            }
+
+            let d_a = DeviceBuf::from_slice(&a_bf16, &stream).expect("upload a");
+            let d_b = DeviceBuf::from_slice(&b_fp8, &stream).expect("upload b_fp8");
+            let d_raw_scales = DeviceBuf::from_slice(&b_sf, &stream).expect("upload b_sf");
+            // SAFETY: pure size query for valid shape `(n_dim, k_dim)`.
+            let sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(n_dim), d32(k_dim)) };
+            let mut d_swizzled = DeviceBuf::<u8>::alloc(sw_bytes).expect("alloc b_sw");
+            check_cuda(
+                // SAFETY: `d_raw_scales` and `d_swizzled` are live device buffers for `(n_dim, k_dim)`.
+                unsafe {
+                    ffi::ds_swizzle_fp8_blk32_scales(
+                        d_raw_scales.as_ptr(),
+                        d_swizzled.as_mut_ptr(),
+                        d32(n_dim),
+                        d32(k_dim),
+                        stream.raw(),
+                    )
+                },
+                "w4_swizzle_fp8",
+            )
+            .expect("swizzle b scales");
+            let mut d_c = DeviceBuf::<u16>::alloc(MAX_M * n_dim).expect("alloc c");
+
+            let check_cols: Vec<usize> = (0..n_dim)
+                .step_by((n_dim / 32).max(1))
+                .chain([n_dim - 1])
+                .collect();
+            let mut ref_c_bf16 = vec![0.0f32; MAX_M * check_cols.len()];
+            let mut ref_c_mxfp8 = vec![0.0f32; MAX_M * check_cols.len()];
+            for (col_i, &col) in check_cols.iter().enumerate() {
+                let s_row = col / 32;
+                let mut b_deq = vec![0.0f32; k_dim];
+                for blk in 0..s_cols {
+                    let scale = ref_ue8m0_to_f32(b_sf[s_row * s_cols + blk]);
+                    for lane in 0..32 {
+                        b_deq[blk * 32 + lane] =
+                            ref_fp8_e4m3fn_decode(b_fp8[col * k_dim + blk * 32 + lane]) * scale;
+                    }
+                }
+                for row in 0..MAX_M {
+                    let a_row = &a_bf16[row * k_dim..(row + 1) * k_dim];
+                    let mut acc_bf16 = 0.0f64;
+                    let mut acc_mxfp8 = 0.0f64;
+                    for ((&ab, &aq), &bv) in a_row
+                        .iter()
+                        .zip(&a_mxfp8_deq[row])
+                        .zip(&b_deq)
+                    {
+                        let bv_f64 = f64::from(bv);
+                        acc_bf16 += f64::from(bf16::from_bits(ab).to_f32()) * bv_f64;
+                        acc_mxfp8 += f64::from(aq) * bv_f64;
+                    }
+                    ref_c_bf16[row * check_cols.len() + col_i] = nar32(acc_bf16);
+                    ref_c_mxfp8[row * check_cols.len() + col_i] = nar32(acc_mxfp8);
+                }
+            }
+
+            let launch_one = |m: usize, s_cur: &CudaStream, c_ptr: *mut u16| -> Result<()> {
+                let rc = if use_aux {
+                    // SAFETY: all device buffers sized for `MAX_M >= m, n_dim, k_dim`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16_aux(
+                            d_a.as_ptr(),
+                            d_b.as_ptr(),
+                            d_swizzled.as_ptr(),
+                            c_ptr,
+                            d32(m),
+                            d32(n_dim),
+                            d32(k_dim),
+                            s_cur.raw(),
+                        )
+                    }
+                } else {
+                    // SAFETY: all device buffers sized for `MAX_M >= m, n_dim, k_dim`.
+                    unsafe {
+                        ffi::ds_cublaslt_mxfp8_gemm_bf16(
+                            d_a.as_ptr(),
+                            d_b.as_ptr(),
+                            d_swizzled.as_ptr(),
+                            c_ptr,
+                            d32(m),
+                            d32(n_dim),
+                            d32(k_dim),
+                            s_cur.raw(),
+                        )
+                    }
+                };
+                check_cuda(rc, "w4_mxfp8_decode_gemm")
+            };
+
+            for &m in MS_TO_TEST {
+                launch_one(m, &stream, d_c.as_mut_ptr()).expect("launch w4 fp8 decode gemm");
+                let mut got_bf16 = vec![0u16; m * n_dim];
+                d_c.copy_prefix_to_host(&mut got_bf16, &stream).expect("d2h c");
+                stream.sync().expect("sync w4 fp8 decode");
+
+                let mut got_sub = Vec::with_capacity(m * check_cols.len());
+                let mut exp_bf16 = Vec::with_capacity(m * check_cols.len());
+                let mut exp_mxfp8 = Vec::with_capacity(m * check_cols.len());
+                for row in 0..m {
+                    for (col_i, &col) in check_cols.iter().enumerate() {
+                        let val = bf16::from_bits(got_bf16[row * n_dim + col]).to_f32();
+                        assert!(
+                            val.is_finite(),
+                            "W4 FP8 decode GEMM non-finite (n={n_dim},k={k_dim},aux={use_aux},m={m}) row={row} col={col}"
+                        );
+                        got_sub.push(val);
+                        exp_bf16.push(ref_c_bf16[row * check_cols.len() + col_i]);
+                        exp_mxfp8.push(ref_c_mxfp8[row * check_cols.len() + col_i]);
+                    }
+                }
+                let (cos_bf16, max_abs_bf16) = verify_mla_row_metrics(&got_sub, &exp_bf16);
+                assert!(
+                    cos_bf16 > 0.995 && max_abs_bf16 < 5e-2,
+                    "W4 FP8 decode GEMM vs BF16 ref failed (n={n_dim},k={k_dim},aux={use_aux},m={m}): cos={cos_bf16:.6} max_abs={max_abs_bf16:.3e}"
+                );
+                let (cos_mx, max_abs_mx) = verify_mla_row_metrics(&got_sub, &exp_mxfp8);
+                assert!(
+                    cos_mx > 0.9999 && max_abs_mx < 2e-2,
+                    "W4 FP8 decode GEMM vs MXFP8-quant ref failed (n={n_dim},k={k_dim},aux={use_aux},m={m}): cos={cos_mx:.6} max_abs={max_abs_mx:.3e}"
+                );
+
+                if m == 48 || m == 64 {
+                    let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                        launch_one(m, s_cur, d_c.as_mut_ptr())
+                    })
+                    .expect("capture w4 fp8 decode graph");
+                    for rep in 0..3usize {
+                        graph.launch(&stream).expect("replay w4 fp8 decode graph");
+                        let mut rep_bf16 = vec![0u16; m * n_dim];
+                        d_c.copy_prefix_to_host(&mut rep_bf16, &stream)
+                            .expect("d2h rep_c");
+                        stream.sync().expect("sync w4 fp8 graph replay");
+                        assert_eq!(
+                            rep_bf16, got_bf16,
+                            "W4 FP8 decode GEMM graph replay {rep} diverged at (n={n_dim},k={k_dim},aux={use_aux},m={m})"
+                        );
+                    }
+                }
+            }
+        }
+
+        // Grouped wo_a TP=4 production shape (`o_groups = 2, o_lora_rank = 1024, group_in_dim = 4096`,
+        // `K_SPLIT = 4, batch_count = 2`) across m = 33..64 + 3x CUDA-Graph replay at m = 48, 64.
+        {
+            const O_GROUPS: usize = 2;
+            const LORA: usize = 1024;
+            const G_IN: usize = 4096;
+            let o_bf16: Vec<u16> = (0..MAX_M * O_GROUPS * G_IN)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.35).to_bits())
+                .collect();
+            let mut w_fp8 = vec![0u8; O_GROUPS * LORA * G_IN];
+            for (idx, dst) in w_fp8.iter_mut().enumerate() {
+                *dst = fp8_lut[(idx * 11 + (idx >> 5) * 3 + 1) & 15];
+            }
+            let s_cols = G_IN / 32;
+            let s_rows = LORA / 32;
+            let mut w_sf = vec![0u8; O_GROUPS * s_rows * s_cols];
+            for (idx, dst) in w_sf.iter_mut().enumerate() {
+                *dst = u8::try_from(118 + ((idx * 5 + 1) & 3)).expect("wo_a scale");
+            }
+            // SAFETY: pure size query for one group `(LORA, G_IN)`.
+            let grp_sw_bytes = unsafe { ffi::ds_fp8_swizzled_scale_bytes(d32(LORA), d32(G_IN)) };
+            let d_o = DeviceBuf::from_slice(&o_bf16, &stream).expect("upload o");
+            let d_w = DeviceBuf::from_slice(&w_fp8, &stream).expect("upload wo_a");
+            let d_raw_sf = DeviceBuf::from_slice(&w_sf, &stream).expect("upload wo_a_sf");
+            let mut d_sw_sf =
+                DeviceBuf::<u8>::alloc(O_GROUPS * grp_sw_bytes).expect("alloc wo_a_sw");
+            for grp in 0..O_GROUPS {
+                // SAFETY: `grp * s_rows * s_cols` lies inside `d_raw_sf`.
+                let src_p = unsafe { d_raw_sf.as_ptr().add(grp * s_rows * s_cols) };
+                // SAFETY: `grp * grp_sw_bytes` lies inside `d_sw_sf`.
+                let dst_p = unsafe { d_sw_sf.as_mut_ptr().add(grp * grp_sw_bytes) };
+                check_cuda(
+                    // SAFETY: each group slice is in bounds of `d_raw_sf` and `d_sw_sf`.
+                    unsafe {
+                        ffi::ds_swizzle_fp8_blk32_scales(
+                            src_p,
+                            dst_p,
+                            d32(LORA),
+                            d32(G_IN),
+                            stream.raw(),
+                        )
+                    },
+                    "w4_swizzle_wo_a",
+                )
+                .expect("swizzle w4 wo_a");
+            }
+            let mut d_out =
+                DeviceBuf::<u16>::alloc(MAX_M * O_GROUPS * LORA).expect("alloc wo_a out");
+
+            for &m in MS_TO_TEST {
+                check_cuda(
+                    // SAFETY: device buffers sized for `MAX_M = 64 >= m, O_GROUPS=2, LORA=1024, G_IN=4096`.
+                    unsafe {
+                        ffi::ds_cublaslt_grouped_wo_a_mxfp8(
+                            d_o.as_ptr(),
+                            d_w.as_ptr(),
+                            d_sw_sf.as_ptr(),
+                            d_out.as_mut_ptr(),
+                            d32(m),
+                            d32(O_GROUPS),
+                            d32(LORA),
+                            d32(G_IN),
+                            stream.raw(),
+                        )
+                    },
+                    "w4_grouped_wo_a_mxfp8",
+                )
+                .expect("launch w4 grouped_wo_a");
+                let mut got = vec![0u16; m * O_GROUPS * LORA];
+                d_out
+                    .copy_prefix_to_host(&mut got, &stream)
+                    .expect("d2h w4 wo_a out");
+                stream.sync().expect("sync w4 wo_a");
+
+                let check_rows: Vec<usize> = [0usize, 15, 16, 31, 32, 47, 48, m - 1]
+                    .into_iter()
+                    .filter(|&row| row < m)
+                    .collect();
+                let mut got_v = Vec::new();
+                let mut exp_bf16_v = Vec::new();
+                let mut exp_mx_v = Vec::new();
+                for &tok in &check_rows {
+                    for grp in 0..O_GROUPS {
+                        let a_row =
+                            &o_bf16[(tok * O_GROUPS + grp) * G_IN..(tok * O_GROUPS + grp + 1) * G_IN];
+                        let a_deq = wave4_quant_mxfp8_deq_row(a_row, &fp8_pos_lut);
+                        for col in (0..LORA).step_by(64).chain([LORA - 1]) {
+                            let sr = col / 32;
+                            let mut acc_bf16 = 0.0f64;
+                            let mut acc_mx = 0.0f64;
+                            for blk in 0..s_cols {
+                                let sc =
+                                    ref_ue8m0_to_f32(w_sf[(grp * s_rows + sr) * s_cols + blk]);
+                                for lane in 0..32 {
+                                    let bv = f64::from(
+                                        ref_fp8_e4m3fn_decode(
+                                            w_fp8[(grp * LORA + col) * G_IN + blk * 32 + lane],
+                                        ) * sc,
+                                    );
+                                    acc_bf16 +=
+                                        f64::from(bf16::from_bits(a_row[blk * 32 + lane]).to_f32())
+                                            * bv;
+                                    acc_mx += f64::from(a_deq[blk * 32 + lane]) * bv;
+                                }
+                            }
+                            got_v.push(
+                                bf16::from_bits(got[tok * (O_GROUPS * LORA) + grp * LORA + col])
+                                    .to_f32(),
+                            );
+                            exp_bf16_v.push(nar32(acc_bf16));
+                            exp_mx_v.push(nar32(acc_mx));
+                        }
+                    }
+                }
+                let (cos_bf16, max_abs_bf16) = verify_mla_row_metrics(&got_v, &exp_bf16_v);
+                assert!(
+                    cos_bf16 > 0.995 && max_abs_bf16 < 5e-2,
+                    "W4 grouped wo_a vs BF16 ref failed m={m}: cos={cos_bf16:.6} max_abs={max_abs_bf16:.3e}"
+                );
+                let (cos_mx, max_abs_mx) = verify_mla_row_metrics(&got_v, &exp_mx_v);
+                assert!(
+                    cos_mx > 0.9999 && max_abs_mx < 2e-2,
+                    "W4 grouped wo_a vs MXFP8-quant ref failed m={m}: cos={cos_mx:.6} max_abs={max_abs_mx:.3e}"
+                );
+
+                if m == 48 || m == 64 {
+                    let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                        check_cuda(
+                            // SAFETY: persistent device buffers live across capture and replays.
+                            unsafe {
+                                ffi::ds_cublaslt_grouped_wo_a_mxfp8(
+                                    d_o.as_ptr(),
+                                    d_w.as_ptr(),
+                                    d_sw_sf.as_ptr(),
+                                    d_out.as_mut_ptr(),
+                                    d32(m),
+                                    d32(O_GROUPS),
+                                    d32(LORA),
+                                    d32(G_IN),
+                                    s_cur.raw(),
+                                )
+                            },
+                            "w4_grouped_wo_a_graph",
+                        )
+                    })
+                    .expect("capture w4 grouped_wo_a graph");
+                    for rep in 0..3usize {
+                        graph.launch(&stream).expect("replay w4 grouped_wo_a graph");
+                        let mut rep_out = vec![0u16; m * O_GROUPS * LORA];
+                        d_out
+                            .copy_prefix_to_host(&mut rep_out, &stream)
+                            .expect("d2h rep wo_a");
+                        stream.sync().expect("sync w4 grouped_wo_a replay");
+                        assert_eq!(
+                            rep_out, got,
+                            "W4 grouped wo_a graph replay {rep} diverged at m={m}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Wave 4 MLA SplitKV (m=33,48,64 dual NVFP4 topk=640 + window-only comp_kv=null topk=128 causal_window bypass) and MoE m=48,64 n_loaded_experts=384 multi-wave persistent g_idx loop on direct_partials & sub_out_f32 + 2x graph replays"
+    )]
+    #[test]
+    fn test_wave4_mla_splitkv_and_moe_b48_b64_parity() {
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        // 1a. Dual window + compressed NVFP4 MLA (`topk = 640`, `n_heads = 16`, `head_dim = 512`,
+        //     `rope_dim = 64`) at `m = 33, 48, 64` (SplitKV sp = 4 via `MLA_MAX_TOTAL_SPLITS = 256`).
+        for (idx, &m) in [33usize, 48, 64].iter().enumerate() {
+            let seed = 40_001u64 + u64::try_from(idx).expect("idx fits u64") * 997;
+            verify_mla_dual_nvfp4_case(&stream, m, 16, 640, seed);
+        }
+
+        // 1b. Window-only MLA (`comp_kv_base = null`, `topk = 128`) at `m = 33, 48, 64`, `n_heads = 16`:
+        //     verifies `sparse_mla_tc_causal_window_kernel` bypass at `m = 64, n_heads = 16` routes
+        //     cleanly into Tensor Core SplitKV (`sp = 4`) and matches exact CPU FP64 oracle + 2x graph!
+        {
+            const N_HEADS: usize = 16;
+            const HEAD_DIM: usize = 512;
+            const ROPE_DIM: usize = 64;
+            const WINDOW_SIZE: usize = 128;
+            const TOPK_WIN: usize = 128;
+            const MAX_BATCH: usize = 4;
+            const MAX_POS: usize = 128;
+            const MAX_M: usize = 64;
+
+            let softmax_scale = 1.0f32 / sh(HEAD_DIM).sqrt();
+            let mut rng: u64 = 0x5741_5645_3403_0010;
+            let cos_sin = precompute_yarn_cos_sin(ROPE_DIM, MAX_POS, 0, 10_000.0, 1.0, 32.0, 1.0);
+            let q_bf16: Vec<u16> = (0..MAX_M * N_HEADS * HEAD_DIM)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.45).to_bits())
+                .collect();
+            let win_kv_bf16: Vec<u16> = (0..MAX_BATCH * WINDOW_SIZE * HEAD_DIM)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.40).to_bits())
+                .collect();
+            let attn_sink: Vec<f32> = (0..N_HEADS).map(|h| -1.4 + 0.1 * sh(h)).collect();
+            let seq_slots: Vec<i32> = (0..MAX_M).map(|tok| d32(tok % MAX_BATCH)).collect();
+            let pos_ids: Vec<i32> = (0..MAX_M).map(|tok| d32((tok * 5 + 3) % MAX_POS)).collect();
+
+            // Window-only topk_idxs (every valid entry < WINDOW_SIZE, plus causal -1 masked slots).
+            let mut topk_idxs = vec![-1i32; MAX_M * TOPK_WIN];
+            for tok in 0..MAX_M {
+                let valid_len = if tok < 16 { 12 + tok * 5 } else { TOPK_WIN - (tok % 7) };
+                for slot in 0..valid_len.min(TOPK_WIN) {
+                    topk_idxs[tok * TOPK_WIN + slot] = d32((tok * 3 + slot) % WINDOW_SIZE);
+                }
+            }
+
+            let d_q = DeviceBuf::from_slice(&q_bf16, &stream).expect("upload win q");
+            let d_win = DeviceBuf::from_slice(&win_kv_bf16, &stream).expect("upload win_kv");
+            let d_slots = DeviceBuf::from_slice(&seq_slots, &stream).expect("upload win slots");
+            let d_sink = DeviceBuf::from_slice(&attn_sink, &stream).expect("upload win sink");
+            let d_topk = DeviceBuf::from_slice(&topk_idxs, &stream).expect("upload win topk");
+            let d_cs = DeviceBuf::from_slice(&cos_sin, &stream).expect("upload win cs");
+            let d_pos = DeviceBuf::from_slice(&pos_ids, &stream).expect("upload win pos");
+            let mut d_o_bf16 =
+                DeviceBuf::<u16>::alloc(MAX_M * N_HEADS * HEAD_DIM).expect("alloc win o_bf16");
+            let mut d_o_nvfp4 =
+                DeviceBuf::<u16>::alloc(MAX_M * N_HEADS * HEAD_DIM).expect("alloc win o_nvfp4");
+
+            for &m in &[33usize, 48, 64] {
+                check_cuda(
+                    // SAFETY: all device buffers sized for `MAX_M = 64 >= m`, `comp_kv_base = null`.
+                    unsafe {
+                        ffi::ds_sparse_mla_attn_rope_dual_bf16(
+                            d_q.as_ptr(),
+                            d_win.as_ptr(),
+                            std::ptr::null(),
+                            d_slots.as_ptr(),
+                            d_sink.as_ptr(),
+                            d_topk.as_ptr(),
+                            d_cs.as_ptr(),
+                            d_pos.as_ptr(),
+                            d_o_bf16.as_mut_ptr(),
+                            d32(m),
+                            d32(N_HEADS),
+                            d32(HEAD_DIM),
+                            d32(ROPE_DIM),
+                            d32(WINDOW_SIZE),
+                            0,
+                            d32(TOPK_WIN),
+                            softmax_scale,
+                            stream.raw(),
+                        )
+                    },
+                    "w4_mla_win_dual_bf16",
+                )
+                .expect("launch w4 mla window-only dual_bf16");
+
+                check_cuda(
+                    // SAFETY: null `comp_kv_fp4_base` cleanly delegates to window-only SplitKV BF16.
+                    unsafe {
+                        ffi::ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
+                            d_q.as_ptr(),
+                            d_win.as_ptr(),
+                            std::ptr::null(),
+                            std::ptr::null(),
+                            d_slots.as_ptr(),
+                            d_sink.as_ptr(),
+                            d_topk.as_ptr(),
+                            d_cs.as_ptr(),
+                            d_pos.as_ptr(),
+                            d_o_nvfp4.as_mut_ptr(),
+                            d32(m),
+                            d32(N_HEADS),
+                            d32(HEAD_DIM),
+                            d32(ROPE_DIM),
+                            d32(WINDOW_SIZE),
+                            0,
+                            d32(TOPK_WIN),
+                            softmax_scale,
+                            stream.raw(),
+                        )
+                    },
+                    "w4_mla_win_dual_nvfp4_bf16",
+                )
+                .expect("launch w4 mla window-only dual_nvfp4_bf16");
+
+                let elems = m * N_HEADS * HEAD_DIM;
+                let mut got_bf16 = vec![0u16; elems];
+                let mut got_nvfp4 = vec![0u16; elems];
+                d_o_bf16
+                    .copy_prefix_to_host(&mut got_bf16, &stream)
+                    .expect("d2h win bf16");
+                d_o_nvfp4
+                    .copy_prefix_to_host(&mut got_nvfp4, &stream)
+                    .expect("d2h win nvfp4");
+                stream.sync().expect("sync w4 mla window-only");
+
+                assert_eq!(
+                    got_nvfp4, got_bf16,
+                    "W4 window-only dual_nvfp4_bf16(null) diverged from dual_bf16(null) at m={m}"
+                );
+
+                let mla_ref = MlaDualNvfp4Ref {
+                    q_bf16: &q_bf16[..elems],
+                    win_kv_bf16: &win_kv_bf16,
+                    comp_kv_deq: &[],
+                    seq_slots: &seq_slots[..m],
+                    attn_sink: &attn_sink,
+                    topk_idxs: &topk_idxs[..m * TOPK_WIN],
+                    cos_sin: &cos_sin,
+                    pos_ids: &pos_ids[..m],
+                    n_heads: N_HEADS,
+                    window_size: WINDOW_SIZE,
+                    max_comp_len: 0,
+                    topk: TOPK_WIN,
+                    softmax_scale,
+                };
+                let mut min_cos = f64::INFINITY;
+                let mut max_err = 0.0f32;
+                for &tok in &[0usize, 1, 15, 16, 31, 32, m - 2, m - 1] {
+                    for head in 0..N_HEADS {
+                        let ref_row = mla_dual_nvfp4_cpu_ref_row(&mla_ref, tok, head);
+                        let off = (tok * N_HEADS + head) * HEAD_DIM;
+                        let mut got_row = [0.0f32; HEAD_DIM];
+                        for (dst, &bits) in got_row.iter_mut().zip(&got_bf16[off..off + HEAD_DIM]) {
+                            let val = bf16::from_bits(bits).to_f32();
+                            assert!(
+                                val.is_finite(),
+                                "W4 window-only MLA non-finite at m={m} tok={tok} head={head}"
+                            );
+                            *dst = val;
+                        }
+                        let (cos, err) = verify_mla_row_metrics(&got_row, &ref_row);
+                        min_cos = min_cos.min(cos);
+                        max_err = max_err.max(err);
+                    }
+                }
+                assert!(
+                    min_cos >= 0.9999 && max_err <= 2e-2,
+                    "W4 window-only MLA parity failed at m={m}: min_cos={min_cos:.6} max_err={max_err:.3e}"
+                );
+
+                if m == 64 {
+                    let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                        check_cuda(
+                            // SAFETY: persistent device buffers live across capture and replays.
+                            unsafe {
+                                ffi::ds_sparse_mla_attn_rope_dual_bf16(
+                                    d_q.as_ptr(),
+                                    d_win.as_ptr(),
+                                    std::ptr::null(),
+                                    d_slots.as_ptr(),
+                                    d_sink.as_ptr(),
+                                    d_topk.as_ptr(),
+                                    d_cs.as_ptr(),
+                                    d_pos.as_ptr(),
+                                    d_o_bf16.as_mut_ptr(),
+                                    d32(m),
+                                    d32(N_HEADS),
+                                    d32(HEAD_DIM),
+                                    d32(ROPE_DIM),
+                                    d32(WINDOW_SIZE),
+                                    0,
+                                    d32(TOPK_WIN),
+                                    softmax_scale,
+                                    s_cur.raw(),
+                                )
+                            },
+                            "w4_mla_win_graph",
+                        )
+                    })
+                    .expect("capture w4 mla window-only graph");
+                    for rep in 0..2usize {
+                        graph.launch(&stream).expect("replay w4 mla window-only graph");
+                        let mut rep_o = vec![0u16; elems];
+                        d_o_bf16
+                            .copy_prefix_to_host(&mut rep_o, &stream)
+                            .expect("d2h rep win o");
+                        stream.sync().expect("sync w4 mla win replay");
+                        assert_eq!(
+                            rep_o, got_bf16,
+                            "W4 window-only MLA graph replay {rep} diverged at m=64"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2. `ds_moe_grouped_mxfp4_forward` at `m = 48, 64`, `topk = 6`, `inter_dim = 576`,
+        //    `hidden_dim = 5120`, `n_loaded_experts = 384`, forcing `num_u > 128` so BOTH
+        //    `g1` (`min(max_groups, 128)`) and `g2_p` (`min(max_groups, 96)`) execute multiple
+        //    persistent `g_idx` loop iterations on BOTH `direct_partials` and `sub_out_f32 != null`.
+        {
+            const HIDDEN: usize = 5120;
+            const INTER_DIM: usize = 576;
+            const TOPK: usize = 6;
+            const N_LOADED_EXPERTS: usize = 384;
+            const N_POOL: usize = 16;
+            const MAX_M: usize = 64;
+            const SWIGLU_LIMIT: f32 = 7.0;
+            const GROUP_WS_LEN: usize = 1 + 2 * 384 + 384 * 16;
+
+            let mut rng: u64 = 0x5741_5645_3403_0020;
+            let a_bf16: Vec<u16> = (0..MAX_M * HIDDEN)
+                .map(|_| bf16::from_f32(vis_rng_gauss(&mut rng) * 0.35).to_bits())
+                .collect();
+            let d_a = DeviceBuf::from_slice(&a_bf16, &stream).expect("upload moe a_bf16");
+
+            // Routing produces 6 distinct experts per token in 0..384:
+            //   sk=0,1: hot experts 0,1 (count=16 per part -> 3/4 groups -> TC path)
+            //   sk=2:   medium experts 2..11 (count=4..7 -> TC path)
+            //   sk=3..5: unique experts 12+tok, 80+tok, 150+tok (count=1 -> BW path)
+            // Total num_u = 160 (>128) at m=48 and 210 (>192) at m=64!
+            let mut moe_indices = vec![0i32; MAX_M * TOPK];
+            let mut moe_weights = vec![0.0f32; MAX_M * TOPK];
+            for tok in 0..MAX_M {
+                let picks: [usize; TOPK] = [0, 1, 2 + (tok % 10), 12 + tok, 80 + tok, 150 + tok];
+                let mut raw = [0.0f32; TOPK];
+                let mut sum = 0.0f32;
+                for (sk, dst) in raw.iter_mut().enumerate() {
+                    *dst = 0.3 + 0.1 * sh(sk) + 0.02 * sh(tok % 7);
+                    sum += *dst;
+                }
+                for sk in 0..TOPK {
+                    moe_indices[tok * TOPK + sk] = d32(picks[sk]);
+                    moe_weights[tok * TOPK + sk] = raw[sk] / sum;
+                }
+            }
+            let d_idx = DeviceBuf::from_slice(&moe_indices, &stream).expect("upload moe_idx");
+            let d_wts = DeviceBuf::from_slice(&moe_weights, &stream).expect("upload moe_wts");
+            let mut d_gws = DeviceBuf::<i32>::alloc(GROUP_WS_LEN).expect("alloc moe group_ws");
+            let mut d_act =
+                DeviceBuf::<u16>::alloc(MAX_M * TOPK * INTER_DIM).expect("alloc moe act");
+            let mut d_sub_f32 =
+                DeviceBuf::<f32>::alloc(MAX_M * HIDDEN).expect("alloc moe sub_out_f32");
+            let mut d_partials =
+                DeviceBuf::<f32>::alloc(MAX_M * TOPK * HIDDEN).expect("alloc moe partials");
+            let mut d_dst_add =
+                DeviceBuf::<u16>::alloc(MAX_M * HIDDEN).expect("alloc moe dst_add_bf16");
+
+            let w13_bytes = INTER_DIM * (HIDDEN / 2);
+            let s13_bytes = INTER_DIM * (HIDDEN / 32);
+            let w2_bytes = HIDDEN * (INTER_DIM / 2);
+            let s2_bytes = HIDDEN * (INTER_DIM / 32);
+            let inv_k = 1.0f32 / sh(HIDDEN).sqrt();
+            let inv_inter = 1.0f32 / sh(INTER_DIM).sqrt();
+
+            let mut w1_bufs = Vec::with_capacity(N_POOL);
+            let mut s1_bufs = Vec::with_capacity(N_POOL);
+            let mut w3_bufs = Vec::with_capacity(N_POOL);
+            let mut s3_bufs = Vec::with_capacity(N_POOL);
+            let mut w2_bufs = Vec::with_capacity(N_POOL);
+            let mut s2_bufs = Vec::with_capacity(N_POOL);
+            let mut w1_deq = Vec::with_capacity(N_POOL);
+            let mut w3_deq = Vec::with_capacity(N_POOL);
+            let mut w2_deq = Vec::with_capacity(N_POOL);
+            let mut row_tmp = vec![0u16; HIDDEN];
+            let mut w2_row_tmp = vec![0u16; INTER_DIM];
+
+            for _ in 0..N_POOL {
+                let mut w1_fp4 = Vec::with_capacity(w13_bytes);
+                let mut w1_scales = Vec::with_capacity(s13_bytes);
+                let mut w1_vals = Vec::with_capacity(INTER_DIM * HIDDEN);
+                let mut w3_fp4 = Vec::with_capacity(w13_bytes);
+                let mut w3_scales = Vec::with_capacity(s13_bytes);
+                let mut w3_vals = Vec::with_capacity(INTER_DIM * HIDDEN);
+                for _ in 0..INTER_DIM {
+                    for slot in &mut row_tmp {
+                        *slot = bf16::from_f32(vis_rng_gauss(&mut rng) * inv_k).to_bits();
+                    }
+                    let (fp4, sf) = ref_quant_mxfp4_bf16_row(&row_tmp);
+                    w1_vals.extend_from_slice(&ref_dequant_mxfp4_row(&fp4, &sf));
+                    w1_fp4.extend_from_slice(&fp4);
+                    w1_scales.extend_from_slice(&sf);
+
+                    for slot in &mut row_tmp {
+                        *slot = bf16::from_f32(vis_rng_gauss(&mut rng) * inv_k).to_bits();
+                    }
+                    let (fp4, sf) = ref_quant_mxfp4_bf16_row(&row_tmp);
+                    w3_vals.extend_from_slice(&ref_dequant_mxfp4_row(&fp4, &sf));
+                    w3_fp4.extend_from_slice(&fp4);
+                    w3_scales.extend_from_slice(&sf);
+                }
+                let mut w2_fp4 = Vec::with_capacity(w2_bytes);
+                let mut w2_scales = Vec::with_capacity(s2_bytes);
+                let mut w2_vals = Vec::with_capacity(HIDDEN * INTER_DIM);
+                for _ in 0..HIDDEN {
+                    for slot in &mut w2_row_tmp {
+                        *slot = bf16::from_f32(vis_rng_gauss(&mut rng) * inv_inter).to_bits();
+                    }
+                    let (fp4, sf) = ref_quant_mxfp4_bf16_row(&w2_row_tmp);
+                    w2_vals.extend_from_slice(&ref_dequant_mxfp4_row(&fp4, &sf));
+                    w2_fp4.extend_from_slice(&fp4);
+                    w2_scales.extend_from_slice(&sf);
+                }
+                w1_bufs.push(DeviceBuf::from_slice(&w1_fp4, &stream).expect("upload pool w1"));
+                s1_bufs.push(DeviceBuf::from_slice(&w1_scales, &stream).expect("upload pool s1"));
+                w3_bufs.push(DeviceBuf::from_slice(&w3_fp4, &stream).expect("upload pool w3"));
+                s3_bufs.push(DeviceBuf::from_slice(&w3_scales, &stream).expect("upload pool s3"));
+                w2_bufs.push(DeviceBuf::from_slice(&w2_fp4, &stream).expect("upload pool w2"));
+                s2_bufs.push(DeviceBuf::from_slice(&w2_scales, &stream).expect("upload pool s2"));
+                w1_deq.push(w1_vals);
+                w3_deq.push(w3_vals);
+                w2_deq.push(w2_vals);
+                stream.sync().expect("sync pool expert upload");
+            }
+
+            let ptrs_host: Vec<ffi::DsMxfp4ExpertPtrs> = (0..N_LOADED_EXPERTS)
+                .map(|exp_idx| {
+                    let pool_i = exp_idx % N_POOL;
+                    ffi::DsMxfp4ExpertPtrs {
+                        w1: w1_bufs[pool_i].as_ptr(),
+                        w1_scale: s1_bufs[pool_i].as_ptr(),
+                        w2: w2_bufs[pool_i].as_ptr(),
+                        w2_scale: s2_bufs[pool_i].as_ptr(),
+                        w3: w3_bufs[pool_i].as_ptr(),
+                        w3_scale: s3_bufs[pool_i].as_ptr(),
+                        is_hbm: i32::from(exp_idx % 5 != 4),
+                    }
+                })
+                .collect();
+            let d_experts = DeviceBuf::from_slice(&ptrs_host, &stream).expect("upload 384 experts");
+
+            let clamped_swiglu_cpu = |gate_v: f32, up_v: f32| -> f32 {
+                let gc = gate_v.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+                let uc = up_v.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT);
+                let sig = 1.0f32 / (1.0f32 + (-gc).exp());
+                (gc * sig) * uc
+            };
+            let cpu_slot_out = |tok: usize, sk: usize| -> Vec<f32> {
+                let pool_i = uz(moe_indices[tok * TOPK + sk]) % N_POOL;
+                let rw = moe_weights[tok * TOPK + sk];
+                let a_row = &a_bf16[tok * HIDDEN..(tok + 1) * HIDDEN];
+                let mut act = vec![0.0f32; INTER_DIM];
+                for inter_i in 0..INTER_DIM {
+                    let mut gate_acc = 0.0f64;
+                    let mut up_acc = 0.0f64;
+                    let w1_r = &w1_deq[pool_i][inter_i * HIDDEN..(inter_i + 1) * HIDDEN];
+                    let w3_r = &w3_deq[pool_i][inter_i * HIDDEN..(inter_i + 1) * HIDDEN];
+                    for ((&ab, &w1v), &w3v) in a_row.iter().zip(w1_r).zip(w3_r) {
+                        let af = f64::from(bf16::from_bits(ab).to_f32());
+                        gate_acc += af * f64::from(w1v);
+                        up_acc += af * f64::from(w3v);
+                    }
+                    act[inter_i] = clamped_swiglu_cpu(nar32(gate_acc), nar32(up_acc)) * rw;
+                }
+                let mut out = vec![0.0f32; HIDDEN];
+                for (out_i, dst) in out.iter_mut().enumerate() {
+                    let w2_r = &w2_deq[pool_i][out_i * INTER_DIM..(out_i + 1) * INTER_DIM];
+                    let mut acc = 0.0f64;
+                    for (&av, &wv) in act.iter().zip(w2_r) {
+                        acc += f64::from(av) * f64::from(wv);
+                    }
+                    *dst = nar32(acc);
+                }
+                out
+            };
+
+            for &m in &[48usize, 64] {
+                // (a) `direct_partials` path (`sub_out_f32 = null`, `dst_add_bf16 = null`)
+                check_cuda(
+                    // SAFETY: all device buffers sized for `MAX_M = 64 >= m`, `N_LOADED_EXPERTS = 384`.
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            d_a.as_ptr(),
+                            d_experts.as_ptr(),
+                            d_idx.as_ptr(),
+                            d_wts.as_ptr(),
+                            d_act.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d_partials.as_mut_ptr(),
+                            d_gws.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d32(m),
+                            d32(TOPK),
+                            d32(N_LOADED_EXPERTS),
+                            d32(HIDDEN),
+                            d32(INTER_DIM),
+                            SWIGLU_LIMIT,
+                            stream.raw(),
+                        )
+                    },
+                    "w4_moe_direct_partials",
+                )
+                .expect("launch w4 moe direct_partials");
+
+                let mut gws_head = [0i32; 1];
+                d_gws
+                    .copy_prefix_to_host(&mut gws_head, &stream)
+                    .expect("d2h num_u");
+                let mut got_p = vec![0.0f32; m * TOPK * HIDDEN];
+                d_partials
+                    .copy_prefix_to_host(&mut got_p, &stream)
+                    .expect("d2h moe partials");
+                stream.sync().expect("sync w4 moe direct_partials");
+
+                let num_u = uz(gws_head[0]);
+                let expected_num_u = 2 * m.div_ceil(16) + 10 + 3 * m;
+                assert_eq!(
+                    num_u, expected_num_u,
+                    "W4 MoE num_u mismatch at m={m}: got={num_u} exp={expected_num_u}"
+                );
+                assert!(
+                    num_u > 128,
+                    "W4 MoE must force num_u > 128 so both g1 (128) and g2_p (96) run persistent waves (got {num_u} at m={m})"
+                );
+
+                let check_toks = [0usize, 15, 31, 32, m - 1];
+                for &tok in &check_toks {
+                    for sk in 0..TOPK {
+                        let exp = cpu_slot_out(tok, sk);
+                        let got = &got_p[(tok * TOPK + sk) * HIDDEN..(tok * TOPK + sk + 1) * HIDDEN];
+                        let (cos, max_abs) = verify_mla_row_metrics(got, &exp);
+                        assert!(
+                            cos > 0.9999 && max_abs < 2e-3,
+                            "W4 MoE direct_partials mismatch m={m} tok={tok} sk={sk}: cos={cos:.6} max_abs={max_abs:.3e}"
+                        );
+                    }
+                }
+
+                // (b) `sub_out_f32 != null` + `dst_add_bf16 != null` atomic path
+                d_dst_add.zero_async(&stream).expect("zero moe dst_add");
+                check_cuda(
+                    // SAFETY: all device buffers sized for `MAX_M = 64 >= m`, `N_LOADED_EXPERTS = 384`.
+                    unsafe {
+                        ffi::ds_moe_grouped_mxfp4_forward(
+                            d_a.as_ptr(),
+                            d_experts.as_ptr(),
+                            d_idx.as_ptr(),
+                            d_wts.as_ptr(),
+                            d_act.as_mut_ptr(),
+                            d_sub_f32.as_mut_ptr(),
+                            std::ptr::null_mut(),
+                            d_gws.as_mut_ptr(),
+                            d_dst_add.as_mut_ptr(),
+                            d32(m),
+                            d32(TOPK),
+                            d32(N_LOADED_EXPERTS),
+                            d32(HIDDEN),
+                            d32(INTER_DIM),
+                            SWIGLU_LIMIT,
+                            stream.raw(),
+                        )
+                    },
+                    "w4_moe_atomic_sub_out",
+                )
+                .expect("launch w4 moe atomic");
+
+                let mut got_sub = vec![0.0f32; m * HIDDEN];
+                let mut got_dst = vec![0u16; m * HIDDEN];
+                d_sub_f32
+                    .copy_prefix_to_host(&mut got_sub, &stream)
+                    .expect("d2h moe sub_out");
+                d_dst_add
+                    .copy_prefix_to_host(&mut got_dst, &stream)
+                    .expect("d2h moe dst_add");
+                stream.sync().expect("sync w4 moe atomic");
+
+                for &tok in &check_toks {
+                    let mut sum_p = vec![0.0f32; HIDDEN];
+                    for sk in 0..TOPK {
+                        let p_row =
+                            &got_p[(tok * TOPK + sk) * HIDDEN..(tok * TOPK + sk + 1) * HIDDEN];
+                        for (dst, &val) in sum_p.iter_mut().zip(p_row) {
+                            *dst += val;
+                        }
+                    }
+                    let sub_row = &got_sub[tok * HIDDEN..(tok + 1) * HIDDEN];
+                    let (cos_sub, max_abs_sub) = verify_mla_row_metrics(sub_row, &sum_p);
+                    assert!(
+                        cos_sub > 0.999_99 && max_abs_sub < 1e-3,
+                        "W4 MoE sub_out_f32 vs direct sum mismatch m={m} tok={tok}: cos={cos_sub:.6} max_abs={max_abs_sub:.3e}"
+                    );
+                    let dst_f32: Vec<f32> = got_dst[tok * HIDDEN..(tok + 1) * HIDDEN]
+                        .iter()
+                        .map(|&bits| bf16::from_bits(bits).to_f32())
+                        .collect();
+                    let (cos_dst, max_abs_dst) = verify_mla_row_metrics(&dst_f32, sub_row);
+                    assert!(
+                        cos_dst > 0.9999 && max_abs_dst < 2e-2,
+                        "W4 MoE dst_add_bf16 vs sub_out_f32 mismatch m={m} tok={tok}: cos={cos_dst:.6} max_abs={max_abs_dst:.3e}"
+                    );
+                }
+
+                // (c) 2x CUDA-Graph replay bit-exactness on `direct_partials` path
+                let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                    check_cuda(
+                        // SAFETY: persistent device buffers live across capture and replays.
+                        unsafe {
+                            ffi::ds_moe_grouped_mxfp4_forward(
+                                d_a.as_ptr(),
+                                d_experts.as_ptr(),
+                                d_idx.as_ptr(),
+                                d_wts.as_ptr(),
+                                d_act.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                d_partials.as_mut_ptr(),
+                                d_gws.as_mut_ptr(),
+                                std::ptr::null_mut(),
+                                d32(m),
+                                d32(TOPK),
+                                d32(N_LOADED_EXPERTS),
+                                d32(HIDDEN),
+                                d32(INTER_DIM),
+                                SWIGLU_LIMIT,
+                                s_cur.raw(),
+                            )
+                        },
+                        "w4_moe_graph",
+                    )
+                })
+                .expect("capture w4 moe graph");
+
+                for rep in 0..2usize {
+                    graph.launch(&stream).expect("replay w4 moe graph");
+                    let mut rep_p = vec![0.0f32; m * TOPK * HIDDEN];
+                    d_partials
+                        .copy_prefix_to_host(&mut rep_p, &stream)
+                        .expect("d2h rep moe partials");
+                    stream.sync().expect("sync w4 moe graph replay");
+                    for idx in 0..rep_p.len() {
+                        assert_eq!(
+                            rep_p[idx].to_bits(),
+                            got_p[idx].to_bits(),
+                            "W4 MoE graph replay {rep} diverged at m={m} idx={idx}"
+                        );
+                    }
+                }
+            }
+            stream.sync().expect("sync before dropping w4 moe bufs");
+        }
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "verifies Phase 2 MB_MAX_ROWS=192 staged save_meta->transpose->batch_reuse pipeline across B=48/64 at T=1.0/p=1.0 & T=0.6/p=0.95 vs standalone k_f32, overlapping k_reuse k=3,4 at base=6, and negative bounds guards"
+    )]
+    #[test]
+    fn test_wave4_mb192_reject_sample_b48_b64_t10_p10_parity() {
+        // VOCAB = 4096 triggers the multi-block MB_MAX_ROWS=192 path (`vocab >= 4096`) while
+        // keeping `chunk = ceil(4096 / tail_blks) <= MB_THREADS (256)` for nb=16 (tail_blks=16),
+        // nb=8 (tail_blks=23), and standalone k_f32 (tail_blks=188), guaranteeing 100% bit-exact
+        // ascending-index CDF order on every stream.
+        const VOCAB: usize = 4096;
+
+        let dev = Gb300Device::init().expect("init CUDA device");
+        let stream = dev.create_stream().expect("create stream");
+
+        let mut rng: u64 = 0x5741_5645_3404_0001;
+        let next_u = |state: &mut u64| -> f32 {
+            *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = *state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            u64_sh(z >> 40) / u32_sh(1u32 << 24)
+        };
+
+        let make_peaked_row = |state: &mut u64, shift: usize, drift: f32| -> Vec<f32> {
+            let mut row: Vec<f32> = (0..VOCAB)
+                .map(|_| -4.0 + 0.8 * vis_rng_gauss(state))
+                .collect();
+            for peak in 0..16usize {
+                let tok = (shift * 37 + peak * 193) % VOCAB;
+                row[tok] = 4.5 - 0.25 * sh(peak) + drift * vis_rng_gauss(state);
+            }
+            row
+        };
+
+        // 1. Full Phase 2 MB_MAX_ROWS = 192 batched pipeline:
+        //    `ds_sample_top_p_save_meta_f32` (save_meta_base = 128 + step_j * nb)
+        //    -> `ds_dspark_stash_draft_meta_transpose(64, 128, nb, ks)`
+        //    -> `ds_dspark_reject_sample_batch_reuse_f32(..., draft_meta_base = 64)`
+        //    verified bit-exact per stream against standalone `ds_dspark_reject_sample_k_f32`.
+        let batch_cases: &[(usize, usize, f32, f32)] = &[
+            (16, 2, 1.0, 1.0),   // total_rows = 48
+            (16, 2, 0.6, 0.95),  // total_rows = 48
+            (16, 3, 1.0, 1.0),   // total_rows = 64
+            (16, 3, 0.6, 0.95),  // total_rows = 64
+            (8, 5, 1.0, 1.0),    // total_rows = 48
+        ];
+
+        for (case_idx, &(nb, ks, temp, top_p)) in batch_cases.iter().enumerate() {
+            let stride = ks + 1;
+            let mut draft_stream_h = vec![0.0f32; nb * ks * VOCAB];
+            let mut draft_step_h = vec![0.0f32; ks * nb * VOCAB];
+            let mut target_stream_h = vec![0.0f32; nb * stride * VOCAB];
+
+            for stream_i in 0..nb {
+                for step_j in 0..ks {
+                    let base_row = make_peaked_row(&mut rng, case_idx * 17 + stream_i * 5 + step_j, 0.2);
+                    draft_stream_h[(stream_i * ks + step_j) * VOCAB..(stream_i * ks + step_j + 1) * VOCAB]
+                        .copy_from_slice(&base_row);
+                    draft_step_h[(step_j * nb + stream_i) * VOCAB..(step_j * nb + stream_i + 1) * VOCAB]
+                        .copy_from_slice(&base_row);
+
+                    // Mix near-identical target rows (accept drafts) and perturbed rows (trigger residual resampling).
+                    let perturb_scale = if (stream_i + step_j) % 3 == 0 { 0.15 } else { 1.4 };
+                    let t_dst = &mut target_stream_h
+                        [(stream_i * stride + step_j) * VOCAB..(stream_i * stride + step_j + 1) * VOCAB];
+                    for (dst, &bv) in t_dst.iter_mut().zip(&base_row) {
+                        *dst = bv + perturb_scale * vis_rng_gauss(&mut rng);
+                    }
+                }
+                let bonus_row = make_peaked_row(&mut rng, case_idx * 23 + stream_i * 7 + 11, 0.4);
+                target_stream_h
+                    [(stream_i * stride + ks) * VOCAB..(stream_i * stride + ks + 1) * VOCAB]
+                    .copy_from_slice(&bonus_row);
+            }
+
+            let temps_h = vec![temp; nb];
+            let top_ps_h = vec![top_p; nb];
+            let draft_rng_h: Vec<f32> = (0..ks * nb).map(|_| next_u(&mut rng)).collect();
+            let mut params_h = vec![0.0f32; nb * 8];
+            for stream_i in 0..nb {
+                params_h[stream_i * 8] = temp;
+                params_h[stream_i * 8 + 1] = top_p;
+                for slot in 0..5 {
+                    params_h[stream_i * 8 + 2 + slot] = next_u(&mut rng);
+                }
+                params_h[stream_i * 8 + 7] = next_u(&mut rng);
+            }
+
+            let d_draft_step =
+                DeviceBuf::from_slice(&draft_step_h, &stream).expect("upload draft_step");
+            let d_draft_stream =
+                DeviceBuf::from_slice(&draft_stream_h, &stream).expect("upload draft_stream");
+            let d_target_stream =
+                DeviceBuf::from_slice(&target_stream_h, &stream).expect("upload target_stream");
+            let d_temps = DeviceBuf::from_slice(&temps_h, &stream).expect("upload temps");
+            let d_top_ps = DeviceBuf::from_slice(&top_ps_h, &stream).expect("upload top_ps");
+            let d_draft_rng =
+                DeviceBuf::from_slice(&draft_rng_h, &stream).expect("upload draft_rng");
+            let d_params = DeviceBuf::from_slice(&params_h, &stream).expect("upload params");
+            let mut d_draft_ids_step =
+                DeviceBuf::<u32>::alloc(ks * nb).expect("alloc draft_ids_step");
+            let mut d_batch_toks = DeviceBuf::<u32>::alloc(nb * 6).expect("alloc batch out_tokens");
+            let mut d_batch_cnt = DeviceBuf::<u32>::alloc(nb).expect("alloc batch out_count");
+
+            for step_j in 0..ks {
+                // SAFETY: `step_j * nb * VOCAB` lies within `d_draft_step`.
+                let logits_p = unsafe { d_draft_step.as_ptr().add(step_j * nb * VOCAB) };
+                // SAFETY: `step_j * nb` lies within `d_draft_rng`.
+                let rng_p = unsafe { d_draft_rng.as_ptr().add(step_j * nb) };
+                // SAFETY: `step_j * nb` lies within `d_draft_ids_step`.
+                let out_p = unsafe { d_draft_ids_step.as_mut_ptr().add(step_j * nb) };
+                check_cuda(
+                    // SAFETY: all device buffers sized for `nb, VOCAB=4096`; `128 + step_j * nb <= 192 - nb`.
+                    unsafe {
+                        ffi::ds_sample_top_p_save_meta_f32(
+                            logits_p,
+                            std::ptr::null(),
+                            d_temps.as_ptr(),
+                            d_top_ps.as_ptr(),
+                            rng_p,
+                            out_p,
+                            d32(nb),
+                            d32(VOCAB),
+                            d32(128 + step_j * nb),
+                            stream.raw(),
+                        )
+                    },
+                    "w4_save_meta_stage128",
+                )
+                .expect("launch w4 save_meta at 128+");
+            }
+
+            let mut draft_ids_step_h = vec![0u32; ks * nb];
+            d_draft_ids_step
+                .copy_to_host(&mut draft_ids_step_h, &stream)
+                .expect("d2h draft_ids_step");
+            stream.sync().expect("sync w4 draft staging");
+
+            let mut draft_ids_stream_h = vec![0u32; nb * ks];
+            for stream_i in 0..nb {
+                for step_j in 0..ks {
+                    let tok_id = draft_ids_step_h[step_j * nb + stream_i];
+                    assert!(
+                        z32(tok_id) < VOCAB,
+                        "W4 sampled draft token out of range: tok={tok_id} (nb={nb} ks={ks})"
+                    );
+                    draft_ids_stream_h[stream_i * ks + step_j] = tok_id;
+                }
+            }
+            let d_draft_ids_stream = DeviceBuf::from_slice(&draft_ids_stream_h, &stream)
+                .expect("upload draft_ids_stream");
+
+            check_cuda(
+                // SAFETY: transposes `ws->meta[128..128+nb*ks]` -> `[64..64+nb*ks]` within `MB_MAX_ROWS=192`.
+                unsafe {
+                    ffi::ds_dspark_stash_draft_meta_transpose(
+                        64,
+                        128,
+                        d32(nb),
+                        d32(ks),
+                        stream.raw(),
+                    )
+                },
+                "w4_stash_meta_transpose",
+            )
+            .expect("launch w4 transpose 128->64");
+
+            check_cuda(
+                // SAFETY: all device buffers sized for `nb, ks, VOCAB=4096`; reuses `ws->meta[64..+nb*ks]`.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                        d_target_stream.as_ptr(),
+                        d_draft_stream.as_ptr(),
+                        d_draft_ids_stream.as_ptr(),
+                        d_params.as_ptr(),
+                        d_batch_toks.as_mut_ptr(),
+                        d_batch_cnt.as_mut_ptr(),
+                        d32(nb),
+                        d32(ks),
+                        64,
+                        d32(VOCAB),
+                        stream.raw(),
+                    )
+                },
+                "w4_reject_batch_reuse",
+            )
+            .expect("launch w4 reject_batch_reuse");
+
+            let mut got_batch_toks = vec![0u32; nb * 6];
+            let mut got_batch_cnt = vec![0u32; nb];
+            d_batch_toks
+                .copy_to_host(&mut got_batch_toks, &stream)
+                .expect("d2h batch toks");
+            d_batch_cnt
+                .copy_to_host(&mut got_batch_cnt, &stream)
+                .expect("d2h batch cnt");
+            stream.sync().expect("sync w4 batch_reuse");
+
+            // Capture + 2x CUDA Graph replay on the peak `total_rows = 64` T=1.0/p=1.0 case.
+            if nb == 16 && ks == 3 && (temp - 1.0).abs() < 1e-6 && (top_p - 1.0).abs() < 1e-6 {
+                let graph = CudaGraphExec::capture(&stream, |s_cur| {
+                    for step_j in 0..ks {
+                        // SAFETY: `step_j * nb * VOCAB` lies within `d_draft_step`.
+                        let logits_p = unsafe { d_draft_step.as_ptr().add(step_j * nb * VOCAB) };
+                        // SAFETY: `step_j * nb` lies within `d_draft_rng`.
+                        let rng_p = unsafe { d_draft_rng.as_ptr().add(step_j * nb) };
+                        // SAFETY: `step_j * nb` lies within `d_draft_ids_step`.
+                        let out_p = unsafe { d_draft_ids_step.as_mut_ptr().add(step_j * nb) };
+                        check_cuda(
+                            // SAFETY: persistent device buffers live across graph capture and replays.
+                            unsafe {
+                                ffi::ds_sample_top_p_save_meta_f32(
+                                    logits_p,
+                                    std::ptr::null(),
+                                    d_temps.as_ptr(),
+                                    d_top_ps.as_ptr(),
+                                    rng_p,
+                                    out_p,
+                                    d32(nb),
+                                    d32(VOCAB),
+                                    d32(128 + step_j * nb),
+                                    s_cur.raw(),
+                                )
+                            },
+                            "w4_mb192_graph_save",
+                        )?;
+                    }
+                    check_cuda(
+                        // SAFETY: transposes `128..176` -> `64..112` inside graph.
+                        unsafe {
+                            ffi::ds_dspark_stash_draft_meta_transpose(
+                                64,
+                                128,
+                                d32(nb),
+                                d32(ks),
+                                s_cur.raw(),
+                            )
+                        },
+                        "w4_mb192_graph_transpose",
+                    )?;
+                    check_cuda(
+                        // SAFETY: persistent device buffers live across graph capture and replays.
+                        unsafe {
+                            ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                                d_target_stream.as_ptr(),
+                                d_draft_stream.as_ptr(),
+                                d_draft_ids_stream.as_ptr(),
+                                d_params.as_ptr(),
+                                d_batch_toks.as_mut_ptr(),
+                                d_batch_cnt.as_mut_ptr(),
+                                d32(nb),
+                                d32(ks),
+                                64,
+                                d32(VOCAB),
+                                s_cur.raw(),
+                            )
+                        },
+                        "w4_mb192_graph_reject",
+                    )
+                })
+                .expect("capture w4 mb192 pipeline graph");
+
+                for rep in 0..2usize {
+                    graph.launch(&stream).expect("replay w4 mb192 graph");
+                    let mut rep_toks = vec![0u32; nb * 6];
+                    let mut rep_cnt = vec![0u32; nb];
+                    d_batch_toks
+                        .copy_to_host(&mut rep_toks, &stream)
+                        .expect("d2h rep mb192 toks");
+                    d_batch_cnt
+                        .copy_to_host(&mut rep_cnt, &stream)
+                        .expect("d2h rep mb192 cnt");
+                    stream.sync().expect("sync w4 mb192 graph replay");
+                    assert_eq!(
+                        rep_cnt, got_batch_cnt,
+                        "W4 mb192 graph replay {rep} out_count diverged"
+                    );
+                    for stream_i in 0..nb {
+                        let cnt = z32(rep_cnt[stream_i]);
+                        assert_eq!(
+                            &rep_toks[stream_i * 6..stream_i * 6 + cnt],
+                            &got_batch_toks[stream_i * 6..stream_i * 6 + cnt],
+                            "W4 mb192 graph replay {rep} out_tokens diverged on stream {stream_i}"
+                        );
+                    }
+                }
+            }
+
+            // Standalone non-reuse reference `ds_dspark_reject_sample_k_f32` on EVERY stream.
+            let mut d_ref_toks = DeviceBuf::<u32>::alloc(6).expect("alloc ref_toks");
+            let mut d_ref_cnt = DeviceBuf::<u32>::alloc(1).expect("alloc ref_cnt");
+            for stream_i in 0..nb {
+                // SAFETY: `stream_i * stride * VOCAB` lies inside `d_target_stream`.
+                let t_ptr = unsafe { d_target_stream.as_ptr().add(stream_i * stride * VOCAB) };
+                // SAFETY: `stream_i * ks * VOCAB` lies inside `d_draft_stream`.
+                let d_ptr = unsafe { d_draft_stream.as_ptr().add(stream_i * ks * VOCAB) };
+                // SAFETY: `stream_i * ks` lies inside `d_draft_ids_stream`.
+                let id_ptr = unsafe { d_draft_ids_stream.as_ptr().add(stream_i * ks) };
+                // SAFETY: `stream_i * 8` lies inside `d_params`.
+                let p_ptr = unsafe { d_params.as_ptr().add(stream_i * 8) };
+                check_cuda(
+                    // SAFETY: all per-stream slices are in bounds for `ks, VOCAB=4096`.
+                    unsafe {
+                        ffi::ds_dspark_reject_sample_k_f32(
+                            t_ptr,
+                            d_ptr,
+                            id_ptr,
+                            p_ptr,
+                            d_ref_toks.as_mut_ptr(),
+                            d_ref_cnt.as_mut_ptr(),
+                            d32(ks),
+                            d32(VOCAB),
+                            stream.raw(),
+                        )
+                    },
+                    "w4_ref_reject_k",
+                )
+                .expect("launch standalone ref ds_dspark_reject_sample_k_f32");
+
+                let mut ref_toks_h = [0u32; 6];
+                let mut ref_cnt_h = [0u32; 1];
+                d_ref_toks
+                    .copy_to_host(&mut ref_toks_h, &stream)
+                    .expect("d2h ref_toks");
+                d_ref_cnt
+                    .copy_to_host(&mut ref_cnt_h, &stream)
+                    .expect("d2h ref_cnt");
+                stream.sync().expect("sync standalone ref");
+
+                let exp_cnt = z32(ref_cnt_h[0]);
+                assert!(
+                    (1..=stride).contains(&exp_cnt),
+                    "W4 standalone ref count out of range: {exp_cnt} (nb={nb} ks={ks})"
+                );
+                assert_eq!(
+                    got_batch_cnt[stream_i], ref_cnt_h[0],
+                    "W4 batch_reuse out_count mismatch vs k_f32 (nb={nb} ks={ks} T={temp} p={top_p} stream={stream_i})"
+                );
+                assert_eq!(
+                    &got_batch_toks[stream_i * 6..stream_i * 6 + exp_cnt],
+                    &ref_toks_h[..exp_cnt],
+                    "W4 batch_reuse out_tokens mismatch vs k_f32 (nb={nb} ks={ks} T={temp} p={top_p} stream={stream_i})"
+                );
+            }
+        }
+
+        // 2. Overlapping register-buffered copy in `ds_dspark_reject_sample_k_reuse_f32`:
+        //    `k_drafts = 3` (copies 6..9 -> 4..7, overlaps slot 6) and
+        //    `k_drafts = 4` (copies 6..10 -> 5..9, overlaps slots 6, 7, 8).
+        for &(k_drafts, temp, top_p) in &[
+            (3usize, 1.0f32, 1.0f32),
+            (3, 0.6, 0.95),
+            (4, 1.0, 1.0),
+            (4, 0.6, 0.95),
+        ] {
+            let stride = k_drafts + 1;
+            let mut draft_h = vec![0.0f32; k_drafts * VOCAB];
+            let mut target_h = vec![0.0f32; stride * VOCAB];
+            for step_j in 0..k_drafts {
+                let row = make_peaked_row(&mut rng, 300 + k_drafts * 13 + step_j, 0.25);
+                draft_h[step_j * VOCAB..(step_j + 1) * VOCAB].copy_from_slice(&row);
+                let perturb = if step_j + 1 == k_drafts { 1.3 } else { 0.1 };
+                for (dst, &bv) in target_h[step_j * VOCAB..(step_j + 1) * VOCAB]
+                    .iter_mut()
+                    .zip(&row)
+                {
+                    *dst = bv + perturb * vis_rng_gauss(&mut rng);
+                }
+            }
+            let bonus = make_peaked_row(&mut rng, 400 + k_drafts * 19, 0.35);
+            target_h[k_drafts * VOCAB..(k_drafts + 1) * VOCAB].copy_from_slice(&bonus);
+
+            let params_h: [f32; 8] = [
+                temp,
+                top_p,
+                next_u(&mut rng),
+                next_u(&mut rng),
+                next_u(&mut rng),
+                next_u(&mut rng),
+                next_u(&mut rng),
+                next_u(&mut rng),
+            ];
+            let rng_h: Vec<f32> = (0..k_drafts).map(|_| next_u(&mut rng)).collect();
+
+            let d_draft = DeviceBuf::from_slice(&draft_h, &stream).expect("upload k_reuse draft");
+            let d_target =
+                DeviceBuf::from_slice(&target_h, &stream).expect("upload k_reuse target");
+            let d_temp = DeviceBuf::from_slice(&[temp], &stream).expect("upload temp");
+            let d_top_p = DeviceBuf::from_slice(&[top_p], &stream).expect("upload top_p");
+            let d_rng = DeviceBuf::from_slice(&rng_h, &stream).expect("upload rng");
+            let d_params = DeviceBuf::from_slice(&params_h, &stream).expect("upload params");
+            let mut d_ids = DeviceBuf::<u32>::alloc(k_drafts).expect("alloc k_reuse ids");
+            let mut d_reuse_toks = DeviceBuf::<u32>::alloc(6).expect("alloc reuse toks");
+            let mut d_reuse_cnt = DeviceBuf::<u32>::alloc(1).expect("alloc reuse cnt");
+            let mut d_ref_toks = DeviceBuf::<u32>::alloc(6).expect("alloc ref toks");
+            let mut d_ref_cnt = DeviceBuf::<u32>::alloc(1).expect("alloc ref cnt");
+
+            for step_j in 0..k_drafts {
+                // SAFETY: `step_j * VOCAB` lies inside `d_draft`.
+                let logits_p = unsafe { d_draft.as_ptr().add(step_j * VOCAB) };
+                // SAFETY: `step_j` lies inside `d_rng`.
+                let rng_p = unsafe { d_rng.as_ptr().add(step_j) };
+                // SAFETY: `step_j` lies inside `d_ids`.
+                let out_p = unsafe { d_ids.as_mut_ptr().add(step_j) };
+                check_cuda(
+                    // SAFETY: saves draft `DsDistMeta` into `ws->meta[6 + step_j]`.
+                    unsafe {
+                        ffi::ds_sample_top_p_save_meta_f32(
+                            logits_p,
+                            std::ptr::null(),
+                            d_temp.as_ptr(),
+                            d_top_p.as_ptr(),
+                            rng_p,
+                            out_p,
+                            1,
+                            d32(VOCAB),
+                            d32(6 + step_j),
+                            stream.raw(),
+                        )
+                    },
+                    "w4_k_reuse_save_meta",
+                )
+                .expect("save meta for overlapping k_reuse");
+            }
+
+            check_cuda(
+                // SAFETY: `draft_meta_base = 6 >= k_drafts + 1` exercises overlapping register-buffered copy.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_k_reuse_f32(
+                        d_target.as_ptr(),
+                        d_draft.as_ptr(),
+                        d_ids.as_ptr(),
+                        d_params.as_ptr(),
+                        d_reuse_toks.as_mut_ptr(),
+                        d_reuse_cnt.as_mut_ptr(),
+                        d32(k_drafts),
+                        6,
+                        d32(VOCAB),
+                        stream.raw(),
+                    )
+                },
+                "w4_k_reuse_overlap",
+            )
+            .expect("launch overlapping k_reuse");
+
+            check_cuda(
+                // SAFETY: standalone non-reuse reference on identical inputs.
+                unsafe {
+                    ffi::ds_dspark_reject_sample_k_f32(
+                        d_target.as_ptr(),
+                        d_draft.as_ptr(),
+                        d_ids.as_ptr(),
+                        d_params.as_ptr(),
+                        d_ref_toks.as_mut_ptr(),
+                        d_ref_cnt.as_mut_ptr(),
+                        d32(k_drafts),
+                        d32(VOCAB),
+                        stream.raw(),
+                    )
+                },
+                "w4_k_reuse_ref",
+            )
+            .expect("launch k_reuse standalone ref");
+
+            let mut reuse_toks_h = [0u32; 6];
+            let mut reuse_cnt_h = [0u32; 1];
+            let mut ref_toks_h = [0u32; 6];
+            let mut ref_cnt_h = [0u32; 1];
+            d_reuse_toks
+                .copy_to_host(&mut reuse_toks_h, &stream)
+                .expect("d2h reuse toks");
+            d_reuse_cnt
+                .copy_to_host(&mut reuse_cnt_h, &stream)
+                .expect("d2h reuse cnt");
+            d_ref_toks
+                .copy_to_host(&mut ref_toks_h, &stream)
+                .expect("d2h ref toks");
+            d_ref_cnt
+                .copy_to_host(&mut ref_cnt_h, &stream)
+                .expect("d2h ref cnt");
+            stream.sync().expect("sync overlapping k_reuse");
+
+            let cnt = z32(ref_cnt_h[0]);
+            assert_eq!(
+                reuse_cnt_h[0], ref_cnt_h[0],
+                "W4 overlapping k_reuse count mismatch at k={k_drafts} T={temp} p={top_p}"
+            );
+            assert_eq!(
+                &reuse_toks_h[..cnt],
+                &ref_toks_h[..cnt],
+                "W4 overlapping k_reuse tokens mismatch at k={k_drafts} T={temp} p={top_p}"
+            );
+        }
+
+        // 3. Negative guard rejections (must fail cleanly on host without launching kernels).
+        let d_guard_logits = DeviceBuf::<f32>::alloc(16).expect("alloc guard logits");
+        let d_guard_ids = DeviceBuf::<u32>::alloc(16).expect("alloc guard ids");
+        let mut d_guard_out = DeviceBuf::<u32>::alloc(16).expect("alloc guard out");
+
+        for &k_bad in &[3i32, 4i32] {
+            // SAFETY: testing explicit host guard `draft_meta_base == k_drafts < k_drafts + 1`.
+            let rc_overlap = unsafe {
+                ffi::ds_dspark_reject_sample_k_reuse_f32(
+                    d_guard_logits.as_ptr(),
+                    d_guard_logits.as_ptr(),
+                    d_guard_ids.as_ptr(),
+                    d_guard_logits.as_ptr(),
+                    d_guard_out.as_mut_ptr(),
+                    d_guard_out.as_mut_ptr(),
+                    k_bad,
+                    k_bad,
+                    d32(VOCAB),
+                    stream.raw(),
+                )
+            };
+            assert_ne!(
+                rc_overlap, 0,
+                "k_reuse must reject draft_meta_base == k_drafts ({k_bad})"
+            );
+
+            // SAFETY: testing explicit host guard `draft_meta_base > MB_MAX_ROWS - k_drafts`.
+            let rc_oob = unsafe {
+                ffi::ds_dspark_reject_sample_k_reuse_f32(
+                    d_guard_logits.as_ptr(),
+                    d_guard_logits.as_ptr(),
+                    d_guard_ids.as_ptr(),
+                    d_guard_logits.as_ptr(),
+                    d_guard_out.as_mut_ptr(),
+                    d_guard_out.as_mut_ptr(),
+                    k_bad,
+                    193 - k_bad,
+                    d32(VOCAB),
+                    stream.raw(),
+                )
+            };
+            assert_ne!(
+                rc_oob, 0,
+                "k_reuse must reject draft_meta_base + k_drafts > 192 (k={k_bad})"
+            );
+        }
+
+        // SAFETY: testing explicit host guard `dst_base + count > 192` in transpose.
+        let rc_tr_dst = unsafe {
+            ffi::ds_dspark_stash_draft_meta_transpose(160, 128, 16, 3, stream.raw())
+        };
+        assert_ne!(
+            rc_tr_dst, 0,
+            "stash_draft_meta_transpose must reject dst_base + nb*ks > 192"
+        );
+
+        // SAFETY: testing explicit host guard `src_base + count > 192` in transpose.
+        let rc_tr_src = unsafe {
+            ffi::ds_dspark_stash_draft_meta_transpose(64, 160, 16, 3, stream.raw())
+        };
+        assert_ne!(
+            rc_tr_src, 0,
+            "stash_draft_meta_transpose must reject src_base + nb*ks > 192"
+        );
+
+        // SAFETY: testing explicit host guard `dst_base + count > 192` in stash_from.
+        let rc_from_dst =
+            unsafe { ffi::ds_dspark_stash_draft_meta_from(180, 64, 16, stream.raw()) };
+        assert_ne!(
+            rc_from_dst, 0,
+            "stash_draft_meta_from must reject dst_base + count > 192"
+        );
+
+        // SAFETY: testing explicit host guard `draft_meta_base < total_rows` in batch_reuse.
+        let rc_batch_lo = unsafe {
+            ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                d_guard_logits.as_ptr(),
+                d_guard_logits.as_ptr(),
+                d_guard_ids.as_ptr(),
+                d_guard_logits.as_ptr(),
+                d_guard_out.as_mut_ptr(),
+                d_guard_out.as_mut_ptr(),
+                16,
+                3,
+                63,
+                d32(VOCAB),
+                stream.raw(),
+            )
+        };
+        assert_ne!(
+            rc_batch_lo, 0,
+            "batch_reuse must reject draft_meta_base < total_rows (63 < 64)"
+        );
+
+        // SAFETY: testing explicit host guard `draft_meta_base + nb*k_drafts > 192` in batch_reuse.
+        let rc_batch_hi = unsafe {
+            ffi::ds_dspark_reject_sample_batch_reuse_f32(
+                d_guard_logits.as_ptr(),
+                d_guard_logits.as_ptr(),
+                d_guard_ids.as_ptr(),
+                d_guard_logits.as_ptr(),
+                d_guard_out.as_mut_ptr(),
+                d_guard_out.as_mut_ptr(),
+                16,
+                3,
+                145,
+                d32(VOCAB),
+                stream.raw(),
+            )
+        };
+        assert_ne!(
+            rc_batch_hi, 0,
+            "batch_reuse must reject draft_meta_base + nb*k_drafts > 192 (145 + 48 = 193)"
+        );
+
+        // SAFETY: testing explicit host guard `save_meta_base + nb > 192` in sample_top_p_save_meta.
+        let rc_save_hi = unsafe {
+            ffi::ds_sample_top_p_save_meta_f32(
+                d_guard_logits.as_ptr(),
+                std::ptr::null(),
+                d_guard_logits.as_ptr(),
+                d_guard_logits.as_ptr(),
+                d_guard_logits.as_ptr(),
+                d_guard_out.as_mut_ptr(),
+                16,
+                d32(VOCAB),
+                177,
+                stream.raw(),
+            )
+        };
+        assert_ne!(
+            rc_save_hi, 0,
+            "sample_top_p_save_meta must reject save_meta_base + nb > 192 (177 + 16 = 193)"
+        );
+
+        stream
+            .sync()
+            .expect("stream must remain healthy after host guard rejections");
     }
 }

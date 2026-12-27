@@ -21,7 +21,7 @@ use parking_lot::{Condvar, Mutex};
 use super::{Gb300ModelRunner, PrefixSnapshot, TpConfig, engram_gpu, uva_store_release};
 
 /// Maximum batch size routed through the zero-allocation inline mailbox slot.
-pub(super) const INLINE_STEP_CAP: usize = 32;
+pub(super) const INLINE_STEP_CAP: usize = 64;
 
 /// Maximum concurrent streams routed through the zero-allocation inline `DSpark` batch slot.
 const INLINE_DSPARK_CAP: usize = 16;

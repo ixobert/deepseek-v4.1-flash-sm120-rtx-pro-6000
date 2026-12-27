@@ -10,9 +10,9 @@ use super::{
     INDEX_K_FP4_BYTES_PER_POS, INDEX_K_SF_BYTES_PER_POS, IdleWarmupTask, Instant, KvDtype,
     MAX_PREFIX_SNAPSHOTS, MAX_PREFIX_WIN_BLOCKS_PER_SNAP, PREFIX_WIN_BLOCK, PendingWinBlock,
     PrefixSnapshot, Result, WINDOW_RING_CAP, WindowBlock, alloc_u8_uninit_cap_thp,
-    alloc_u16_uninit_cap_thp, bail, check_cuda, ds41, ffi, par_copy_u16, prefix_cache_max_bytes,
-    ptr_usize, should_capture_win_block, size_f32, size_f64, tp4, trim_glibc_heap,
-    u16_copy_alloc_thp,
+    alloc_u16_uninit_cap_thp, bail, check_cuda, ds41, ensure, ffi, par_copy_u16,
+    prefix_cache_max_bytes, ptr_usize, should_capture_win_block, size_f32, size_f64, tp4,
+    trim_glibc_heap, u16_copy_alloc_thp,
 };
 
 /// Exact resident host RAM bytes of `cache` plus a candidate snapshot, deduplicating shared
@@ -317,7 +317,7 @@ impl Gb300ModelRunner {
         pool.next_bank = bank_idx ^ 1;
 
         let n_layers = self.layers.len();
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
         let ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
         // Block 0, 2, 4... live in ring slots [0..128); block 1, 3, 5... live in [128..256).
@@ -331,7 +331,7 @@ impl Gb300ModelRunner {
             .window_kv
             .as_ptr().cast_mut();
         for lid in 0..n_layers {
-            let src_off = (lid * max_b + seq_slot) * ring_elems + ring_half_off;
+            let src_off = (lid * max_kv_slots + seq_slot) * ring_elems + ring_half_off;
             let dst_off = lid * blk_elems;
             check_cuda(
                 #[expect(
@@ -361,7 +361,7 @@ impl Gb300ModelRunner {
                 .mtp_window_kv
                 .as_ptr().cast_mut();
             for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * ring_elems + ring_half_off;
+                let src_off = (m_lid * max_kv_slots + seq_slot) * ring_elems + ring_half_off;
                 let dst_off = m_lid * blk_elems;
                 check_cuda(
                     #[expect(
@@ -455,7 +455,11 @@ impl Gb300ModelRunner {
         // Ensure all asynchronously captured WindowBlocks and GPU ATS KV writes are visible to Grace CPU.
         self.flush_pending_win_blocks()?;
         let n_layers = self.layers.len();
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
+        ensure!(
+            seq_slot < max_kv_slots,
+            "save_prefix_snapshot seq_slot ({seq_slot}) out of bounds [0, {max_kv_slots})"
+        );
         let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let s = self.stream.raw();
 
@@ -472,7 +476,7 @@ impl Gb300ModelRunner {
             .as_mut_ptr();
 
         for lid in 0..n_layers {
-            let src_off = (lid * max_b + seq_slot) * win_elems;
+            let src_off = (lid * max_kv_slots + seq_slot) * win_elems;
             let dst_off = lid * win_elems;
             check_cuda(
                 #[expect(
@@ -512,8 +516,9 @@ impl Gb300ModelRunner {
             usize::MAX
         };
         if has_mtp {
-            let dsp = self.dspark.as_ref().expect("dspark loaded for the snapshot path");            for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                let src_off = (m_lid * max_b + seq_slot) * win_elems;
+            let dsp = self.dspark.as_ref().expect("dspark loaded for the snapshot path");
+            for m_lid in 0..ds41::NUM_MTP_LAYERS {
+                let src_off = (m_lid * max_kv_slots + seq_slot) * win_elems;
                 let dst_off = win_total + m_lid * win_elems;
                 check_cuda(
                     #[expect(
@@ -1160,6 +1165,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "prefix restore copies window KV, MTP window KV, compressor state, and compressed KV/indexer slabs in one stream pass"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pre-existing internal prefix-restore flags; preserved for caller parity"
+    )]
     fn restore_prefix_snapshot_apply_inner(
         &mut self,
         seq_slot: usize,
@@ -1170,7 +1179,17 @@ impl Gb300ModelRunner {
         donor_comp_slot: Option<usize>,
     ) -> Result<bool> {
         let n_layers = self.layers.len();
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
+        ensure!(
+            seq_slot < max_kv_slots,
+            "restore_prefix_snapshot seq_slot ({seq_slot}) out of bounds [0, {max_kv_slots})"
+        );
+        if let Some(donor) = donor_comp_slot {
+            ensure!(
+                donor < max_kv_slots,
+                "restore_prefix_snapshot donor_comp_slot ({donor}) out of bounds [0, {max_kv_slots})"
+            );
+        }
         let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let blk_elems = PREFIX_WIN_BLOCK * ds41::HEAD_DIM;
         let s = self.stream.raw();
@@ -1222,7 +1241,7 @@ impl Gb300ModelRunner {
 
         if use_tail_ring {
             for lid in 0..n_layers {
-                let dst_off = (lid * max_b + seq_slot) * win_elems;
+                let dst_off = (lid * max_kv_slots + seq_slot) * win_elems;
                 let src_off = lid * win_elems;
                 check_cuda(
                     #[expect(
@@ -1244,7 +1263,7 @@ impl Gb300ModelRunner {
             if dspark_restored
                 && let Some(ref mut dsp) = self.dspark {
                     for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                        let dst_off = (m_lid * max_b + seq_slot) * win_elems;
+                        let dst_off = (m_lid * max_kv_slots + seq_slot) * win_elems;
                         let src_off = win_total + m_lid * win_elems;
                         check_cuda(
                             #[expect(
@@ -1299,7 +1318,7 @@ impl Gb300ModelRunner {
                         std::slice::from_raw_parts_mut(bounce_mut_ptr.add(b_off), copy_elems)
                     };
                     b_dst.copy_from_slice(&blk.window_kv[src_off..src_off + copy_elems]);
-                    let dst_off = (lid * max_b + seq_slot) * win_elems
+                    let dst_off = (lid * max_kv_slots + seq_slot) * win_elems
                         + dst_ring_off * ds41::HEAD_DIM;
                     check_cuda(
                         #[expect(
@@ -1327,7 +1346,7 @@ impl Gb300ModelRunner {
                             std::slice::from_raw_parts_mut(bounce_mut_ptr.add(b_off), copy_elems)
                         };
                         b_dst.copy_from_slice(&mtp_buf[src_off..src_off + copy_elems]);
-                        let dst_off = (m_lid * max_b + seq_slot) * win_elems
+                        let dst_off = (m_lid * max_kv_slots + seq_slot) * win_elems
                             + dst_ring_off * ds41::HEAD_DIM;
                         check_cuda(
                             #[expect(
@@ -1761,6 +1780,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "D2D prefix broadcast copies window KV, MTP window KV, compressor state, and compressed KV/indexer slabs in one stream pass"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pre-existing internal D2D prefix-clone flags; preserved for caller parity"
+    )]
     fn clone_slot_prefix_d2d_apply_inner(
         &mut self,
         src_slot: usize,
@@ -1771,20 +1794,28 @@ impl Gb300ModelRunner {
         skip_comp_mask: u64,
     ) -> Result<()> {
         let n_layers = self.layers.len();
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
+        ensure!(
+            src_slot < max_kv_slots,
+            "clone_slot_prefix_d2d src_slot ({src_slot}) out of bounds [0, {max_kv_slots})"
+        );
         let win_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let st_elems = COMP_STATE_RING * ds41::HEAD_DIM;
         let s = self.stream.raw();
         let mut did_copy = false;
 
         for &dst_slot in dst_slots {
+            ensure!(
+                dst_slot < max_kv_slots,
+                "clone_slot_prefix_d2d dst_slot ({dst_slot}) out of bounds [0, {max_kv_slots})"
+            );
             if dst_slot == src_slot {
                 continue;
             }
             did_copy = true;
             for lid in 0..n_layers {
-                let src_off = (lid * max_b + src_slot) * win_elems;
-                let dst_off = (lid * max_b + dst_slot) * win_elems;
+                let src_off = (lid * max_kv_slots + src_slot) * win_elems;
+                let dst_off = (lid * max_kv_slots + dst_slot) * win_elems;
                 check_cuda(
                     // SAFETY: `src_off` and `dst_off` are distinct live slot slices within `window_kv`.
                     unsafe {
@@ -1800,8 +1831,8 @@ impl Gb300ModelRunner {
             }
             if copy_mtp && let Some(ref mut dsp) = self.dspark {
                 for m_lid in 0..ds41::NUM_MTP_LAYERS {
-                    let src_off = (m_lid * max_b + src_slot) * win_elems;
-                    let dst_off = (m_lid * max_b + dst_slot) * win_elems;
+                    let src_off = (m_lid * max_kv_slots + src_slot) * win_elems;
+                    let dst_off = (m_lid * max_kv_slots + dst_slot) * win_elems;
                     check_cuda(
                         // SAFETY: `src_off` and `dst_off` are distinct live slot slices within `dsp.window_kv`.
                         unsafe {
@@ -2421,7 +2452,7 @@ impl Gb300ModelRunner {
                         .push_back(IdleWarmupTask::DsparkSeed(sb));
                 }
             }
-            for &nb in &[2usize, 3, 4, 5, 6, 7, 8, 10, 16] {
+            for &nb in &[2usize, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16] {
                 if let Some(ks) = super::dspark_batch_k_drafts(nb, self.scratch.max_batch)
                     && nb <= dsp.max_draft_streams_for(ks)
                     && nb * super::dspark_batch_block_size(ks) <= self.scratch.max_batch
@@ -2520,7 +2551,7 @@ impl Gb300ModelRunner {
         // In native FP4 mode, zero the 8K prefault window of all 4 FP4/SF buffers across active
         // slots so stale quantized payloads/scales never linger across clean resets.
         if !self.is_probe_mode && self.scratch.kv_dtype == KvDtype::Fp4 {
-            let n_slots = count_i32(self.max_active_slots.min(self.scratch.max_batch));
+            let n_slots = count_i32(self.max_active_slots.min(self.scratch.max_kv_slots));
             if n_slots > 0 {
                 for src in 0..4 {
                     let ratio = if src < 3 { 2 } else { 1 };
@@ -2551,7 +2582,7 @@ impl Gb300ModelRunner {
                     for (ptr, bpp, tag) in fp4_targets {
                         check_cuda(
                             // SAFETY: `ptr` points into a live `UvaAtsBuf<u8>` sized for
-                            // `max_batch * clen * bpp` bytes (`n_slots <= max_batch`,
+                            // `max_kv_slots * clen * bpp` bytes (`n_slots <= max_kv_slots`,
                             // `pf_comp <= clen`), queued in stream order on `self.stream`.
                             unsafe {
                                 ffi::ds_zero_u8_strided(

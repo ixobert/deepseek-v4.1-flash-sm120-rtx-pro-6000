@@ -160,6 +160,7 @@
             &temps64,
             &top_ps64,
             MAX_RUNNER_TOKENS,
+            MAX_RUNNER_TOKENS,
             GB300_ACTUAL_MAX_CONTEXT_TOKENS,
         )
         .expect("n_tokens=64 with max_batch=64 must pass");
@@ -173,19 +174,13 @@
 
         // n_tokens == 0 rejected
         assert!(
-            validate_forward_real_step_inputs(
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                &[],
-                8,
-                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
-            )
-            .is_err()
+            validate_forward_real_step_inputs(&[], &[], &[], &[], &[], &[], 8, 8, GB300_ACTUAL_MAX_CONTEXT_TOKENS).is_err(),
+            "empty forward_real_step must be rejected"
         );
-        assert!(validate_forward_step_inputs(&[], &[], 8, GB300_ACTUAL_MAX_CONTEXT_TOKENS).is_err());
+        assert!(
+            validate_forward_step_inputs(&[], &[], 8, GB300_ACTUAL_MAX_CONTEXT_TOKENS).is_err(),
+            "empty forward_step must be rejected"
+        );
 
         // n_tokens == 65 rejected even if max_batch >= 65
         let tids65 = vec![1u32; MAX_RUNNER_TOKENS + 1];
@@ -195,66 +190,117 @@
         let temps65 = vec![0.0f32; MAX_RUNNER_TOKENS + 1];
         let top_ps65 = vec![1.0f32; MAX_RUNNER_TOKENS + 1];
         let err65 = validate_forward_real_step_inputs(
-            &tids65,
-            &pos65,
-            &slots65,
-            &hist65,
-            &temps65,
-            &top_ps65,
-            128,
-            GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            &tids65, &pos65, &slots65, &hist65, &temps65, &top_ps65, 128, 128, GB300_ACTUAL_MAX_CONTEXT_TOKENS,
         )
         .unwrap_err();
-        assert!(err65.to_string().contains("64"));
         assert!(
-            validate_forward_step_inputs(&tids65, &pos65, 128, GB300_ACTUAL_MAX_CONTEXT_TOKENS)
-                .is_err()
+            err65.to_string().contains("64"),
+            "error for n_tokens=65 must mention MAX_RUNNER_TOKENS=64"
+        );
+        assert!(
+            validate_forward_step_inputs(&tids65, &pos65, 128, GB300_ACTUAL_MAX_CONTEXT_TOKENS).is_err(),
+            "forward_step n_tokens=65 must be rejected"
         );
 
         // n_tokens > max_batch rejected
         assert!(
             validate_forward_real_step_inputs(
-                &[1, 2, 3],
-                &[0, 0, 0],
-                &[0, 1, 0],
-                &[[2; 3]; 3],
-                &[0.0; 3],
-                &[1.0; 3],
-                2,
-                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                &[1, 2, 3], &[0, 0, 0], &[0, 1, 0], &[[2; 3]; 3], &[0.0; 3], &[1.0; 3], 2, 2, GB300_ACTUAL_MAX_CONTEXT_TOKENS,
             )
-            .is_err()
+            .is_err(),
+            "n_tokens > max_batch must be rejected"
         );
 
-        // seq_slot < 0 or seq_slot >= max_batch rejected
+        // seq_slot < 0 or seq_slot >= max_kv_slots rejected
+        for bad_slot in [-1i32, 4] {
+            assert!(
+                validate_forward_real_step_inputs(
+                    &[1], &[0], &[bad_slot], &[[2; 3]], &[0.0], &[1.0], 4, 4, GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+                )
+                .is_err(),
+                "out-of-bounds seq_slot={bad_slot} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn max_kv_slots_decoupled_from_max_batch_enforces_independent_bounds() {
+        // Specialist mode: max_kv_slots = 16 paired with verify_max_batch = 48 or 64.
+        // Batched DSpark C=16 verify sends 48 (k=2) or 64 (k=3) tokens across slots 0..16.
+        for verify_max_batch in [48usize, 64] {
+            let tids = vec![1u32; verify_max_batch];
+            let pos: Vec<i32> = (0..count_i32(verify_max_batch)).collect();
+            let slots: Vec<i32> = (0..verify_max_batch)
+                .map(|i| count_i32(i % 16))
+                .collect();
+            let hists = vec![[2i64; 3]; verify_max_batch];
+            let temps = vec![0.0f32; verify_max_batch];
+            let top_ps = vec![1.0f32; verify_max_batch];
+            validate_forward_real_step_inputs(
+                &tids,
+                &pos,
+                &slots,
+                &hists,
+                &temps,
+                &top_ps,
+                verify_max_batch,
+                16,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .expect("verify_max_batch tokens over slots 0..16 must pass when max_kv_slots=16");
+
+            // Idle warmup DecodeGraph(wb) uses seq_slot=0 for all wb tokens (wb > max_kv_slots).
+            let zero_slots = vec![0i32; verify_max_batch];
+            validate_forward_real_step_inputs(
+                &tids,
+                &pos,
+                &zero_slots,
+                &hists,
+                &temps,
+                &top_ps,
+                verify_max_batch,
+                16,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .expect("warmup DecodeGraph(wb) with all seq_slots=0 must pass when wb > max_kv_slots");
+
+            // Any seq_slot >= max_kv_slots (even when < max_batch!) MUST be rejected before CUDA.
+            let mut oob_slots = slots;
+            oob_slots[verify_max_batch - 1] = 16;
+            let err = validate_forward_real_step_inputs(
+                &tids,
+                &pos,
+                &oob_slots,
+                &hists,
+                &temps,
+                &top_ps,
+                verify_max_batch,
+                16,
+                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("[0, 16)"),
+                "OOB seq_slot=16 with max_kv_slots=16 and max_batch={verify_max_batch} must report [0, 16), got: {err}"
+            );
+        }
+
+        // n_tokens=49 > max_batch=48 must still reject even with valid slot 0.
         assert!(
             validate_forward_real_step_inputs(
-                &[1],
-                &[0],
-                &[-1],
-                &[[2; 3]],
-                &[0.0],
-                &[1.0],
-                4,
+                &[1u32; 49],
+                &[0i32; 49],
+                &[0i32; 49],
+                &[[2i64; 3]; 49],
+                &[0.0f32; 49],
+                &[1.0f32; 49],
+                48,
+                16,
                 GB300_ACTUAL_MAX_CONTEXT_TOKENS,
             )
-            .is_err()
+            .is_err(),
+            "n_tokens=49 must be rejected when max_batch=48"
         );
-        assert!(
-            validate_forward_real_step_inputs(
-                &[1],
-                &[0],
-                &[4],
-                &[[2; 3]],
-                &[0.0],
-                &[1.0],
-                4,
-                GB300_ACTUAL_MAX_CONTEXT_TOKENS,
-            )
-            .is_err()
-        );
-
-
     }
 
     #[test]
@@ -269,6 +315,7 @@
             &[0.0],
             &[1.0],
             4,
+            4,
             GB300_ACTUAL_MAX_CONTEXT_TOKENS,
         )
         .expect("pos=1_048_575 must pass");
@@ -281,9 +328,11 @@
                 &[0.0],
                 &[1.0],
                 4,
+                4,
                 GB300_ACTUAL_MAX_CONTEXT_TOKENS,
             )
-            .is_err()
+            .is_err(),
+            "pos == max_seq_len must be rejected"
         );
         assert!(
             validate_forward_real_step_inputs(
@@ -294,9 +343,11 @@
                 &[0.0],
                 &[1.0],
                 4,
+                4,
                 GB300_ACTUAL_MAX_CONTEXT_TOKENS,
             )
-            .is_err()
+            .is_err(),
+            "negative pos must be rejected"
         );
 
         // token_id >= VOCAB_SIZE (including u32::MAX sentinel) rejected before CUDA
@@ -308,7 +359,8 @@
                     4,
                     GB300_ACTUAL_MAX_CONTEXT_TOKENS,
                 )
-                .is_err()
+                .is_err(),
+                "forward_step out-of-vocab token must be rejected"
             );
             assert!(
                 validate_forward_real_step_inputs(
@@ -319,9 +371,11 @@
                     &[0.0],
                     &[1.0],
                     4,
+                    4,
                     GB300_ACTUAL_MAX_CONTEXT_TOKENS,
                 )
-                .is_err()
+                .is_err(),
+                "forward_real_step out-of-vocab token must be rejected"
             );
         }
     }
@@ -625,100 +679,80 @@
             );
         }
 
-        // Exhaustive invariant verification across all realistic max_batch values.
-        for max_batch in [1usize, 8, 12, 16, 20, 24, 32, 64] {
+        // Exhaustive invariant verification across all realistic max_batch values and k-caps.
+        for max_batch in [1usize, 8, 12, 16, 20, 24, 32, 40, 48, 56, 64] {
             let (max_draft_b, max_draft_streams) = dspark_draft_limits(max_batch);
             for nb in 0..=64 {
-                if let Some(k) = dspark_batch_k_drafts(nb, max_batch) {
-                    assert!(
-                        (2..=DSPARK_BATCH_MAX_STREAMS).contains(&nb),
-                        "nb={nb} out of supported stream range"
-                    );
-                    assert!(
-                        (1..=5).contains(&k),
-                        "k={k} out of DSpark block size range"
-                    );
-                    assert!(
-                        nb * (k + 1) <= max_batch,
-                        "verify batch overflow: nb={nb} k={k} max_batch={max_batch}"
-                    );
-                    assert!(
-                        nb * k <= DSPARK_BATCH_MAX_DRAFT_LOGITS,
-                        "draft_logits_batch overflow: nb={nb} k={k}"
-                    );
-                    // Stashed batch draft meta sits in ws->meta[64..96].
-                    assert!(
-                        64 + nb * k <= 96,
-                        "stashed meta overlaps active chunk meta: nb={nb} k={k}"
-                    );
-                    // Active batched-prob chunk meta sits in ws->meta[96..128].
-                    let max_s = dspark_max_draft_streams_for(max_draft_b, max_draft_streams, k);
-                    let chunk_nb = nb.min(max_s);
-                    assert!(
-                        96 + chunk_nb * k <= 128,
-                        "active chunk meta exceeds MB_MAX_ROWS=128: chunk_nb={chunk_nb} k={k}"
-                    );
-                    let block = dspark_batch_block_size(k);
-                    assert!(
-                        chunk_nb * block <= max_draft_b && chunk_nb * block <= max_batch,
-                        "draft chunk overflow: chunk_nb={chunk_nb} block={block} max_draft_b={max_draft_b} max_batch={max_batch}"
-                    );
+                if let Some(base_k) = dspark_batch_k_drafts(nb, max_batch) {
+                    for k_cap in 1..=5 {
+                        let k = base_k.min(k_cap);
+                        assert!((2..=DSPARK_BATCH_MAX_STREAMS).contains(&nb), "nb={nb} out of supported stream range");
+                        assert!((1..=5).contains(&k), "k={k} out of DSpark block size range");
+                        assert!(nb * (k + 1) <= max_batch, "verify batch overflow: nb={nb} k={k} max_batch={max_batch}");
+                        assert!(nb * k <= DSPARK_BATCH_MAX_DRAFT_LOGITS, "draft_logits_batch overflow: nb={nb} k={k}");
+                        // Stashed stream-major draft meta sits in ws->meta[64..128).
+                        assert!(64 + nb * k <= 128, "stashed meta overlaps step-major staging: nb={nb} k={k}");
+                        // Active step-major batched-prob chunk meta sits in ws->meta[128..192).
+                        let max_s = dspark_max_draft_streams_for(max_draft_b, max_draft_streams, k);
+                        assert_eq!(nb.div_ceil(max_s), 1, "single-chunk launch violated: max_batch={max_batch} nb={nb} k={k} max_s={max_s}");
+                        let chunk_nb = nb.min(max_s);
+                        assert!(128 + chunk_nb * k <= 192, "active chunk meta exceeds MB_MAX_ROWS=192: chunk_nb={chunk_nb} k={k}");
+                        let block = dspark_batch_block_size(k);
+                        assert!(chunk_nb * block <= max_draft_b && chunk_nb * block <= max_batch, "draft chunk overflow: chunk_nb={chunk_nb} block={block} max_draft_b={max_draft_b} max_batch={max_batch}");
+                    }
                 }
             }
         }
 
         // Tiered KV VRAM caps in BF16 mode (`1×512K + 3×256K` fits Rank 0 headroom).
-        assert_eq!(
-            slot_kv_vram_max_toks(0, 262_144, 524_288, KvDtype::Bf16),
-            524_288,
-            "slot 0 must get full 512K GDDR7 KV cap by default in BF16"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(0, 1_048_576, 524_288, KvDtype::Bf16),
-            1_048_576,
-            "slot 0 must floor at base_max_toks when DS_KV_VRAM_MAX_TOKS=1M"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(3, 262_144, 524_288, KvDtype::Bf16),
-            262_144,
-            "slot 3 must get full 262K GDDR7 KV cap for c4_256k"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(4, 262_144, 524_288, KvDtype::Bf16),
-            131_072,
-            "slot 4 must cap at 128K GDDR7 KV for c8_128k"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(7, 262_144, 524_288, KvDtype::Bf16),
-            131_072,
-            "slot 7 must cap at 128K GDDR7 KV for c8_128k"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(8, 262_144, 524_288, KvDtype::Bf16),
-            32_768,
-            "slot 8 must cap at 32K GDDR7 KV"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(31, 262_144, 524_288, KvDtype::Bf16),
-            32_768,
-            "slot 31 must cap at 32K GDDR7 KV"
-        );
-        assert_eq!(
-            slot_kv_vram_max_toks(32, 262_144, 524_288, KvDtype::Bf16),
-            16_384,
-            "overflow slot 32 must cap at 16K GDDR7 KV"
-        );
+        assert_eq!(slot_kv_vram_max_toks(0, 262_144, 524_288, KvDtype::Bf16), 524_288, "slot 0 must get full 512K GDDR7 KV cap by default in BF16");
+        assert_eq!(slot_kv_vram_max_toks(0, 1_048_576, 524_288, KvDtype::Bf16), 1_048_576, "slot 0 must floor at base_max_toks when DS_KV_VRAM_MAX_TOKS=1M");
+        assert_eq!(slot_kv_vram_max_toks(3, 262_144, 524_288, KvDtype::Bf16), 262_144, "slot 3 must get full 262K GDDR7 KV cap for c4_256k");
+        assert_eq!(slot_kv_vram_max_toks(4, 262_144, 524_288, KvDtype::Bf16), 131_072, "slot 4 must cap at 128K GDDR7 KV for c8_128k");
+        assert_eq!(slot_kv_vram_max_toks(7, 262_144, 524_288, KvDtype::Bf16), 131_072, "slot 7 must cap at 128K GDDR7 KV for c8_128k");
+        assert_eq!(slot_kv_vram_max_toks(8, 262_144, 524_288, KvDtype::Bf16), 32_768, "slot 8 must cap at 32K GDDR7 KV");
+        assert_eq!(slot_kv_vram_max_toks(31, 262_144, 524_288, KvDtype::Bf16), 32_768, "slot 31 must cap at 32K GDDR7 KV");
+        assert_eq!(slot_kv_vram_max_toks(32, 262_144, 524_288, KvDtype::Bf16), 16_384, "overflow slot 32 must cap at 16K GDDR7 KV");
         let max_c32_live_bytes: usize = (0..32)
-            .map(|s| {
-                slot_kv_vram_max_toks(s, 262_144, 524_288, KvDtype::Bf16)
-                    * KvDtype::Bf16.bytes_per_raw_tok()
-            })
+            .map(|s| slot_kv_vram_max_toks(s, 262_144, 524_288, KvDtype::Bf16) * KvDtype::Bf16.bytes_per_raw_tok())
             .sum();
         assert_eq!(
             max_c32_live_bytes,
             8_388_608_000,
             "worst-case 32-slot live GDDR7 KV in BF16 (1x512K + 3x256K + 4x128K + 24x32K) must be exactly 7.81 GiB/GPU"
         );
+    }
+
+    #[test]
+    fn dspark_batch_k_drafts_verify48_and_64_schedules() {
+        use super::dspark_batch_k_drafts;
+
+        // Exact verify=48 schedule (C=2..5 k=5, C=6 k=4, C=7..11 k=3, C=12..16 k=2).
+        for nb in 2..=5 {
+            assert_eq!(dspark_batch_k_drafts(nb, 48), Some(5), "nb={nb} at verify=48 must use k=5");
+        }
+        assert_eq!(dspark_batch_k_drafts(6, 48), Some(4), "nb=6 at verify=48 must use k=4");
+        for nb in 7..=11 {
+            assert_eq!(dspark_batch_k_drafts(nb, 48), Some(3), "nb={nb} at verify=48 must use k=3");
+        }
+        for nb in 12..=16 {
+            assert_eq!(dspark_batch_k_drafts(nb, 48), Some(2), "nb={nb} at verify=48 must use k=2");
+        }
+        for nb in 17..=48 {
+            assert_eq!(dspark_batch_k_drafts(nb, 48), None, "nb={nb} at verify=48 must use plain decode");
+        }
+
+        // Exact verify=64 schedule (C=2..5 k=5, C=6 k=4, C=7..16 k=3).
+        for nb in 2..=5 {
+            assert_eq!(dspark_batch_k_drafts(nb, 64), Some(5), "nb={nb} at verify=64 must use k=5");
+        }
+        assert_eq!(dspark_batch_k_drafts(6, 64), Some(4), "nb=6 at verify=64 must use k=4");
+        for nb in 7..=16 {
+            assert_eq!(dspark_batch_k_drafts(nb, 64), Some(3), "nb={nb} at verify=64 must use k=3");
+        }
+        for nb in 17..=64 {
+            assert_eq!(dspark_batch_k_drafts(nb, 64), None, "nb={nb} at verify=64 must use plain decode");
+        }
     }
 
     #[test]

@@ -428,7 +428,8 @@ pub(crate) fn validate_forward_step_inputs(
 #[expect(
     clippy::too_many_arguments,
     reason = "the paged-KV step needs its row shape, positions, KV table and stream in one call site, and a struct would add a hot-path allocation"
-)]pub(crate) fn validate_forward_real_step_inputs(
+)]
+pub(crate) fn validate_forward_real_step_inputs(
     token_ids: &[u32],
     pos_ids: &[i32],
     seq_slots: &[i32],
@@ -436,6 +437,7 @@ pub(crate) fn validate_forward_step_inputs(
     temperatures: &[f32],
     top_ps: &[f32],
     max_batch: usize,
+    max_kv_slots: usize,
     max_seq_len: usize,
 ) -> Result<()> {
     let n_tokens = token_ids.len();
@@ -485,8 +487,8 @@ pub(crate) fn validate_forward_step_inputs(
     }
     for (i, &slot) in seq_slots.iter().enumerate() {
         ensure!(
-            slot >= 0 && idx_usize(slot) < max_batch,
-            "runner forward_real_step seq_slots[{i}] ({slot}) out of bounds [0, {max_batch})"
+            slot >= 0 && idx_usize(slot) < max_kv_slots,
+            "runner forward_real_step seq_slots[{i}] ({slot}) out of bounds [0, {max_kv_slots})"
         );
     }
     for (i, &pos) in pos_ids.iter().enumerate() {
@@ -865,8 +867,11 @@ pub struct LayerWeights {
 /// Reusable GPU activation scratch buffers (allocated once at startup -> zero runtime `cudaMalloc`!).
 #[derive(Debug)]
 pub struct ScratchBuffers {
-    /// Packd batch rows the scratch buffers were sized for.
+    /// Packed per-step token rows the activation/verify scratch buffers were sized for.
     pub max_batch: usize,
+    /// Concurrent KV slots (`1..=max_batch`) the per-slot KV slabs (`window_kv`, `compress_kv*`,
+    /// `index_k*`, `comp_*_state`) were sized for.
+    pub max_kv_slots: usize,
     /// `[B, 4, 5120]`
     pub h_hc: DeviceBuf<u16>,
     /// `[B, 4, 5120]`
@@ -917,7 +922,7 @@ pub struct ScratchBuffers {
     pub moe_group_ws: DeviceBuf<i32>,
     /// `[B, 5120]`
     pub expert_out: DeviceBuf<u16>,
-    /// `[num_layers, max_batch, 128, 512]`
+    /// `[num_layers, max_kv_slots, 256, 512]`
     pub window_kv: DeviceBuf<u16>,
     /// `[B, vocab]`
     pub logits: DeviceBuf<f32>,
@@ -995,23 +1000,23 @@ pub struct ScratchBuffers {
     pub cand_blocks: DeviceBuf<i32>,
     /// Active compressed KV & Lightning Indexer storage dtype (`Bf16` vs official `Fp4`).
     pub kv_dtype: KvDtype,
-    /// 4 KV sources in ATS Grace UVA (`Bf16` mode): [B, `max_comp_len`[src], 512]
+    /// 4 KV sources in ATS Grace UVA (`Bf16` mode): `[max_kv_slots, max_comp_len[src], 512]`
     pub compress_kv: Vec<UvaAtsBuf<u16>>,
-    /// 4 NVFP4 KV sources in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 256]
+    /// 4 NVFP4 KV sources in ATS Grace UVA (`Fp4` mode): `[max_kv_slots, max_comp_len[src], 256]`
     pub compress_kv_fp4: Vec<UvaAtsBuf<u8>>,
-    /// 4 NVFP4 KV scale factors in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 32] (E4M3 per 16)
+    /// 4 NVFP4 KV scale factors in ATS Grace UVA (`Fp4` mode): `[max_kv_slots, max_comp_len[src], 32]` (E4M3 per 16)
     pub compress_kv_sf: Vec<UvaAtsBuf<u8>>,
     /// `[524288, 524288, 524288, 1048576]`
     pub compress_max_lens: [usize; 4],
-    /// 4 owners in ATS Grace UVA (`Bf16` mode): [B, `max_comp_len`[src], 128]
+    /// 4 owners in ATS Grace UVA (`Bf16` mode): `[max_kv_slots, max_comp_len[src], 128]`
     pub index_k: Vec<UvaAtsBuf<u16>>,
-    /// 4 MXFP4 owners in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 64]
+    /// 4 MXFP4 owners in ATS Grace UVA (`Fp4` mode): `[max_kv_slots, max_comp_len[src], 64]`
     pub index_k_fp4: Vec<UvaAtsBuf<u8>>,
-    /// 4 MXFP4 owner scale factors in ATS Grace UVA (`Fp4` mode): [B, `max_comp_len`[src], 4] (UE8M0 per 32)
+    /// 4 MXFP4 owner scale factors in ATS Grace UVA (`Fp4` mode): `[max_kv_slots, max_comp_len[src], 4]` (UE8M0 per 32)
     pub index_k_sf: Vec<UvaAtsBuf<u8>>,
-    /// 3 ratio=2 sources: `[B, 32, 512]`
+    /// 3 ratio=2 sources: `[max_kv_slots, 32, 512]`
     pub comp_kv_state: Vec<DeviceBuf<f32>>,
-    /// 3 ratio=2 sources: `[B, 32, 512]`
+    /// 3 ratio=2 sources: `[max_kv_slots, 32, 512]`
     pub comp_sc_state: Vec<DeviceBuf<f32>>,
 }
 
@@ -1025,17 +1030,23 @@ impl ScratchBuffers {
     ///
     /// # Errors
     ///
-    /// Fails when `max_batch` leaves `1..=MAX_RUNNER_TOKENS`, and propagates the `HBM3e`/`Uva`
-    /// allocator error of any buffer that cannot be sized.
+    /// Fails when `max_batch` leaves `1..=MAX_RUNNER_TOKENS` or `max_kv_slots` leaves
+    /// `1..=max_batch`, and propagates the `HBM3e`/`Uva` allocator error of any buffer that cannot
+    /// be sized.
     pub fn alloc(
         num_layers: usize,
         max_batch: usize,
+        max_kv_slots: usize,
         vocab_size: usize,
         kv_dtype: KvDtype,
     ) -> Result<Self> {
         ensure!(
             max_batch > 0 && max_batch <= MAX_RUNNER_TOKENS,
             "ScratchBuffers::alloc max_batch ({max_batch}) must be in 1..={MAX_RUNNER_TOKENS}"
+        );
+        ensure!(
+            max_kv_slots > 0 && max_kv_slots <= max_batch,
+            "ScratchBuffers::alloc max_kv_slots ({max_kv_slots}) must be in 1..={max_batch}"
         );
         let d = ds41::HIDDEN_SIZE;
         let hc = ds41::HC_MULT;
@@ -1062,27 +1073,31 @@ impl ScratchBuffers {
             for (src, &clen) in compress_max_lens.iter().enumerate() {
                 match kv_dtype {
                     KvDtype::Bf16 => {
-                        compress_kv.push(UvaAtsBuf::alloc(max_batch * clen * ds41::HEAD_DIM)?);
-                        index_k.push(UvaAtsBuf::alloc(max_batch * clen * ds41::INDEX_HEAD_DIM)?);
+                        compress_kv.push(UvaAtsBuf::alloc(max_kv_slots * clen * ds41::HEAD_DIM)?);
+                        index_k.push(UvaAtsBuf::alloc(max_kv_slots * clen * ds41::INDEX_HEAD_DIM)?);
                     }
                     KvDtype::Fp4 => {
                         compress_kv_fp4.push(UvaAtsBuf::alloc(
-                            max_batch * clen * COMP_KV_FP4_BYTES_PER_POS,
+                            max_kv_slots * clen * COMP_KV_FP4_BYTES_PER_POS,
                         )?);
                         compress_kv_sf.push(UvaAtsBuf::alloc(
-                            max_batch * clen * COMP_KV_SF_BYTES_PER_POS,
+                            max_kv_slots * clen * COMP_KV_SF_BYTES_PER_POS,
                         )?);
                         index_k_fp4.push(UvaAtsBuf::alloc(
-                            max_batch * clen * INDEX_K_FP4_BYTES_PER_POS,
+                            max_kv_slots * clen * INDEX_K_FP4_BYTES_PER_POS,
                         )?);
                         index_k_sf.push(UvaAtsBuf::alloc(
-                            max_batch * clen * INDEX_K_SF_BYTES_PER_POS,
+                            max_kv_slots * clen * INDEX_K_SF_BYTES_PER_POS,
                         )?);
                     }
                 }
                 if src < 3 {
-                    comp_kv_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
-                    comp_sc_state.push(DeviceBuf::alloc(max_batch * COMP_STATE_RING * ds41::HEAD_DIM)?);
+                    comp_kv_state.push(DeviceBuf::alloc(
+                        max_kv_slots * COMP_STATE_RING * ds41::HEAD_DIM,
+                    )?);
+                    comp_sc_state.push(DeviceBuf::alloc(
+                        max_kv_slots * COMP_STATE_RING * ds41::HEAD_DIM,
+                    )?);
                 }
             }
         }
@@ -1094,6 +1109,7 @@ impl ScratchBuffers {
 
         Ok(Self {
             max_batch,
+            max_kv_slots,
             h_hc: DeviceBuf::alloc(max_batch * hc * d)?,
             h_hc_alt: DeviceBuf::alloc(max_batch * hc * d)?,
             h_flat: DeviceBuf::alloc(max_batch * d)?,
@@ -1120,7 +1136,7 @@ impl ScratchBuffers {
             moe_group_ws: DeviceBuf::alloc(8192)?,
             expert_out: DeviceBuf::alloc(max_batch * d)?,
             window_kv: DeviceBuf::alloc(
-                num_layers * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,
+                num_layers * max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM,
             )?,
             logits: DeviceBuf::alloc(max_batch * vocab_size)?,
             local_logits: DeviceBuf::alloc(max_batch * vocab_size.div_ceil(2))?,
@@ -2049,7 +2065,7 @@ pub struct DsparkState {
     pub main_x: DeviceBuf<u16>,
     /// [`max_batch`, 512] `BF16`
     pub main_kv_raw: DeviceBuf<u16>,
-    /// [3, `max_batch`, 256, 512] `BF16`
+    /// `[3, max_kv_slots, 256, 512]` `BF16`
     pub window_kv: DeviceBuf<u16>,
     /// `[max_draft_b, 512]` `BF16`
     pub self_kv: DeviceBuf<u16>,
@@ -2083,10 +2099,10 @@ pub struct DsparkState {
     pub d_out_ids: UvaPinnedBuf<u32>,
     /// Persistent Markov-augmented draft logits `[5, vocab]` (2.47 MiB HBM) for B=1 rejection sampling.
     pub draft_logits: DeviceBuf<f32>,
-    /// Multi-stream batched draft logits `[25, vocab]` (12.3 MiB HBM) for B=2..=16
-    /// (max `nb * k_drafts` = 5x5 = 25).
+    /// Multi-stream batched draft logits `[DSPARK_BATCH_MAX_DRAFT_LOGITS, vocab]` (`48` rows =
+    /// 23.7 MiB HBM) for `B=2..=16` up to `verify_max_batch = 64` (max `nb * k_drafts` = `16 * 3 = 48`).
     pub draft_logits_batch: DeviceBuf<f32>,
-    /// `[25]`
+    /// `[DSPARK_BATCH_MAX_DRAFT_LOGITS]`
     pub d_batch_draft_ids: UvaPinnedBuf<u32>,
     /// `[max_draft_streams]`
     pub d_prob_temp: UvaPinnedBuf<f32>,
@@ -2937,9 +2953,9 @@ pub struct Gb300ModelRunner {
     pub loaded_uva_experts: usize,
     /// Physical GDDR7 KV cache pool capacity expressed in `KV_BLOCK_TOKENS` (16-token) blocks.
     pub kv_vram_capacity_blocks: usize,
-    /// Number of active KV slots admitted by the scheduler (`<= scratch.max_batch`).
-    /// When `--max-num-seqs 16` is paired with 32-token DSpark verify scratch (`max_batch = 32`),
-    /// only slots `0..max_active_slots` are prefaulted in GDDR7 and counted toward KV capacity.
+    /// Number of active KV slots admitted by the scheduler (`== scratch.max_kv_slots <= scratch.max_batch`).
+    /// When `--max-num-seqs 16` is paired with 48/64-token `DSpark` verify scratch (`max_batch = 48/64`),
+    /// only `max_active_slots` KV slots are allocated and prefaulted in GDDR7.
     pub max_active_slots: usize,
 }
 
@@ -2957,14 +2973,16 @@ const HOT_KV_SLOTS: usize = 12;
 /// (`~3.3 GiB` free on rank 0, zero `+1.2s` UVM page re-faults on `c4_256k`), while immediately
 /// discarding idle UVM KV tails if sustained pressure ever pushes free GDDR7 below `3.0 GiB`.
 const UVM_KV_DISCARD_FREE_VRAM_WATERMARK_BYTES: usize = 3 * 1024 * 1024 * 1024;
-/// Maximum concurrent decode streams supported by batched DSpark (`B = 2..=16`).
+/// Maximum concurrent decode streams supported by batched `DSpark` (`B = 2..=16`).
 pub const DSPARK_BATCH_MAX_STREAMS: usize = 16;
-/// Maximum total stashed draft logit rows across one batched DSpark step (`5 * 5 = 25`).
-pub const DSPARK_BATCH_MAX_DRAFT_LOGITS: usize = 25;
-/// Maximum total draft tokens (`nb * block`) per single batched `DSpark` launch (`B <= 32` fused
-/// router+Sinkhorn megakernel, fused TP=4 P2P `AllReduce`+HC, zero-atomic `MoE`, and 32-row active
-/// `ws->meta[96..128]` window).
-pub(super) const DSPARK_BATCH_MAX_TOKENS: usize = 32;
+/// Maximum total stashed draft logit rows across one batched `DSpark` step (`48`, exact fit for
+/// `C=16, k=3` inside the `[64..128)` stashed draft and `[128..192)` step-major staging windows
+/// of `MB_MAX_ROWS = 192`).
+pub const DSPARK_BATCH_MAX_DRAFT_LOGITS: usize = 48;
+/// Maximum total draft tokens (`nb * block`) per single batched `DSpark` launch (`B <= 64` fused
+/// router+Sinkhorn megakernel, fused TP=4 P2P `AllReduce`+HC, zero-atomic `MoE`, and 64-row active
+/// `ws->meta[128..192]` window).
+pub(super) const DSPARK_BATCH_MAX_TOKENS: usize = 64;
 
 /// Compact `DSpark` draft block size for batched multi-stream drafting (`dspark_draft_batch_*`):
 /// clamps `k_steps` to `1..=DSPARK_BLOCK_SIZE` and returns `(ks + 1).min(DSPARK_BLOCK_SIZE)`
@@ -3030,12 +3048,12 @@ pub(super) const fn dspark_max_draft_streams_for(
     if cap < 1 { 1 } else { cap }
 }
 
-/// Default runtime cap on batched DSpark streams (`B = 2..=16`). With the lifted `B <= 32`
-/// megakernel, step-major `nb*ks` DSpark LM head compaction, batched Markov/rejection sampling,
-/// and TP=4 sharded DSpark MTP layers, `k = 1` batched DSpark beats plain decode all the way to C=16!
+/// Default runtime cap on batched `DSpark` streams (`B = 2..=16`). With the lifted `B <= 64`
+/// megakernel, step-major `nb*ks` `DSpark` LM head compaction, batched Markov/rejection sampling,
+/// and TP=4 sharded `DSpark` MTP layers, batched `DSpark` covers all of `C = 1..=16`!
 pub const DEFAULT_DSPARK_BATCH_MAX_STREAMS: usize = 16;
 
-/// Runtime cap on batched DSpark streams (`DS_DSPARK_BATCH_MAX_STREAMS`, default `10`,
+/// Runtime cap on batched `DSpark` streams (`DS_DSPARK_BATCH_MAX_STREAMS`, default `16`,
 /// clamped to `1..=DSPARK_BATCH_MAX_STREAMS`) for lossless A/B benchmarking.
 #[inline]
 #[must_use]
@@ -3048,12 +3066,15 @@ pub fn configured_dspark_batch_max_streams() -> usize {
         })
 }
 
-/// Optimal lossless draft depth `k_drafts` for batched DSpark across `nb` concurrent decode
-/// streams given `max_batch`, tuned around the `B <= 16` router+sinkhorn megakernel cliff and
-/// `B <= 32` zero-atomic `bf_stream` MoE path:
-/// - At `max_batch >= 32`: `2 -> 5` (`B=12`), `3 -> 4` (`B=15`), `4 -> 3` (`B=16`),
-///   `5 -> 5` (`B=30`), `6 -> 4` (`B=30`), `7..=8 -> 3` (`B=28..32`), `9..=10 -> 2` (`B=27..30`),
-///   `11..=16 -> 1` (`B=22..32`, keeping 100% of `C = 1..16` inside batched DSpark).
+/// Optimal lossless draft depth `k_drafts` for batched `DSpark` across `nb` concurrent decode
+/// streams given `max_batch`, empirically tuned on 3-trial `T=1.0, top_p=1.0` `effective_tok_per_ms`
+/// across the `B <= 64` fused router+Sinkhorn megakernel and GDDR7-saturated `sm120_decode` `MoE` path:
+/// - At `max_batch >= 64`: `2..=5 -> 5` (`B=12..30`), `6 -> 4` (`B=30`),
+///   `7..=16 -> 3` (`B=28..64`, keeping `C=8` at optimal `B=32` while tripling `C=16` from `k=1` to `k=3`).
+/// - At `48 <= max_batch < 64`: `2..=5 -> 5` (`B=12..30`), `6 -> 4` (`B=30`),
+///   `7..=11 -> 3` (`B=28..44`), `12..=16 -> 2` (`B=36..48`).
+/// - At `32 <= max_batch < 48`: `2..=5 -> 5` (`B=12..30`), `6 -> 4` (`B=30`),
+///   `7..=8 -> 3` (`B=28..32`), `9..=10 -> 2` (`B=27..30`), `11..=16 -> 1` (`B=22..32`).
 /// - At `16 <= max_batch < 32` (`total_toks <= 16`):
 ///   `2 -> 5`, `3 -> 4`, `4 -> 3`, `5 -> 2`, `6 -> 1`.
 #[inline]
@@ -3062,12 +3083,24 @@ pub const fn dspark_batch_k_drafts(nb: usize, max_batch: usize) -> Option<usize>
     if nb < 2 {
         return None;
     }
-    if max_batch >= 32 {
+    if max_batch >= 64 {
         match nb {
-            2 => Some(5),
-            3 => Some(5),
-            4 => Some(5),
-            5 => Some(5),
+            2..=5 => Some(5),
+            6 => Some(4),
+            7..=DSPARK_BATCH_MAX_STREAMS => Some(3),
+            _ => None,
+        }
+    } else if max_batch >= 48 {
+        match nb {
+            2..=5 => Some(5),
+            6 => Some(4),
+            7..=11 => Some(3),
+            12..=DSPARK_BATCH_MAX_STREAMS => Some(2),
+            _ => None,
+        }
+    } else if max_batch >= 32 {
+        match nb {
+            2..=5 => Some(5),
             6 => Some(4),
             7..=8 => Some(3),
             9..=10 => Some(2),
@@ -4346,10 +4379,15 @@ impl DsparkState {
     fn load(
         store: &SafetensorsStore,
         max_batch: usize,
+        max_kv_slots: usize,
         tp: TpConfig,
         moe_shard_mode: MoeShardMode,
         stream: &CudaStream,
     ) -> Result<Self> {
+        ensure!(
+            max_kv_slots > 0 && max_kv_slots <= max_batch,
+            "DsparkState::load max_kv_slots ({max_kv_slots}) must be in 1..={max_batch}"
+        );
         let main_proj = load_fp8_hbm(store, "mtp.0.main_proj", stream)?;
         let main_norm = load_u16_hbm(store, "mtp.0.main_norm.weight", stream)?;
         let final_norm = load_u16_hbm(store, "mtp.2.norm.weight", stream)?;
@@ -4647,7 +4685,7 @@ impl DsparkState {
         }
 
         let mut window_kv = DeviceBuf::alloc(
-            ds41::NUM_MTP_LAYERS * max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM,
+            ds41::NUM_MTP_LAYERS * max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM,
         )?;
         window_kv.zero_async(stream)?;
 
@@ -4826,7 +4864,7 @@ impl Gb300ModelRunner {
             &stream,
         )?;
         let kv_dtype = configured_kv_dtype();
-        let mut scratch = ScratchBuffers::alloc(1, max_batch, 1024, kv_dtype)?;
+        let mut scratch = ScratchBuffers::alloc(1, max_batch, max_batch, 1024, kv_dtype)?;
         // Pre-seed h_hc & identity pre_mix & window indices once on GPU (CUDA Graph friendly!)
         let seed_h: Vec<u16> = (0..max_batch * ds41::HC_MULT * ds41::HIDDEN_SIZE)
             .map(|i| bf16::from_f32((size_f32(i % 31) - 15.0) * 0.05).to_bits())
@@ -5108,6 +5146,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pre-existing internal rank-shard loader flag; preserved for caller parity"
+    )]
     pub(super) fn load_full_rank_shard(
         store: &SafetensorsStore,
         owned_store: Option<Arc<SafetensorsStore>>,
@@ -5268,7 +5310,14 @@ impl Gb300ModelRunner {
         } else {
             "Loading DSpark-5 MTP draft head (3 layers + EP=4 experts)"
         });
-        let dspark = match DsparkState::load(store, max_batch, tp, moe_shard_mode, &stream) {
+        let dspark = match DsparkState::load(
+            store,
+            max_batch,
+            active_slots,
+            tp,
+            moe_shard_mode,
+            &stream,
+        ) {
             Ok(ds) => {
                 info!(rank = tp.rank, "Loaded native DSpark-5 (3-layer MTP) draft engine");
                 Some(ds)
@@ -5311,8 +5360,13 @@ impl Gb300ModelRunner {
 
         on_phase("Allocating MLA KV caches & SM103 scratch buffers");
         let kv_dtype = configured_kv_dtype();
-        let mut scratch =
-            ScratchBuffers::alloc(ds41::NUM_HIDDEN_LAYERS, max_batch, ds41::VOCAB_SIZE, kv_dtype)?;
+        let mut scratch = ScratchBuffers::alloc(
+            ds41::NUM_HIDDEN_LAYERS,
+            max_batch,
+            active_slots,
+            ds41::VOCAB_SIZE,
+            kv_dtype,
+        )?;
         let mut init_pre = Vec::with_capacity(max_batch * ds41::HC_MULT);
         let mut win_idxs = Vec::with_capacity(max_batch * 8);
         for _ in 0..max_batch {
@@ -5349,13 +5403,9 @@ impl Gb300ModelRunner {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .unwrap_or(default_slot0_vram_max_toks);
-        let slot_vram_max_toks: Vec<usize> = (0..max_batch)
+        let slot_vram_max_toks: Vec<usize> = (0..active_slots)
             .map(|slot| {
-                if slot < active_slots {
-                    slot_kv_vram_max_toks(slot, kv_vram_max_toks, kv_slot0_vram_max_toks, kv_dtype)
-                } else {
-                    0
-                }
+                slot_kv_vram_max_toks(slot, kv_vram_max_toks, kv_slot0_vram_max_toks, kv_dtype)
             })
             .collect();
         for src in 0..4 {
@@ -5417,7 +5467,7 @@ impl Gb300ModelRunner {
                     for (ptr, bpp, tag) in fp4_targets {
                         check_cuda(
                             // SAFETY: `ptr` points into a live `UvaAtsBuf<u8>` sized for
-                            // `max_batch * clen * bpp` bytes (`active_slots <= max_batch`,
+                            // `max_kv_slots * clen * bpp` bytes (`active_slots == max_kv_slots`,
                             // `pf_comp <= clen`), queued on `stream`.
                             unsafe {
                                 ffi::ds_zero_u8_strided(
@@ -5434,9 +5484,8 @@ impl Gb300ModelRunner {
                 }
             }
         }
-        // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every active slot to host RAM
-        // (and the entire range `[0 .. max_seq_len)` for unused verify-only slots `active_slots..max_batch`).
-        // Combined with LRU watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
+        // Bind overflow KV tail `[slot_vram_max .. max_seq_len)` of every active KV slot (`0..active_slots`)
+        // to host RAM. Combined with LRU watermark-gated `cudaMemDiscardBatchAsync` on slot retirement, this keeps
         // hot long-context turns resident without UVM page re-faults while bounding GDDR7 pressure.
         let mut bound_overflow_bytes = 0usize;
         for src in 0..4 {
@@ -5772,13 +5821,13 @@ impl Gb300ModelRunner {
             prefix_cache: Vec::new(),
             prefix_cache_clock: 0,
             next_snap_id: 0,
-            slot_live_kv_prefix: vec![None; max_batch],
-            slot_win_blocks: vec![Vec::new(); max_batch],
-            slot_win_valid_from: vec![0; max_batch],
-            slot_mtp_valid_range: vec![(usize::MAX, 0); max_batch],
-            slot_kv_high_water: vec![0; max_batch],
+            slot_live_kv_prefix: vec![None; active_slots],
+            slot_win_blocks: vec![Vec::new(); active_slots],
+            slot_win_valid_from: vec![0; active_slots],
+            slot_mtp_valid_range: vec![(usize::MAX, 0); active_slots],
+            slot_kv_high_water: vec![0; active_slots],
             slot_vram_max_toks,
-            slot_last_active_tick: vec![0; max_batch],
+            slot_last_active_tick: vec![0; active_slots],
             slot_activity_clock: 0,
             pending_discarded_vram_bytes: 0,
             pending_discarded_vram_at: None,
@@ -6439,7 +6488,7 @@ impl Gb300ModelRunner {
         let mut spans: Vec<(*mut std::ffi::c_void, usize)> =
             Vec::with_capacity(slots.len() * spans_per_slot);
         for &(seq_slot, high_water) in slots {
-            if seq_slot >= self.scratch.max_batch || high_water <= GPU_PREFAULT_TOKS {
+            if seq_slot >= self.scratch.max_kv_slots || high_water <= GPU_PREFAULT_TOKS {
                 continue;
             }
             for src in 0..4 {
@@ -7296,12 +7345,29 @@ mod dspark_option1_tests {
         assert_eq!(dspark_max_draft_streams_for(b8, s8, 4), 1, "max_batch=8 k=4 -> 1 stream");
         assert_eq!(dspark_max_draft_streams_for(b8, s8, 5), 1, "max_batch=8 k=5 -> 1 stream");
 
+        let (b48, s48) = dspark_draft_limits(48);
+        assert_eq!(
+            (b48, s48),
+            (48, 16),
+            "max_batch=48 must yield max_draft_b=48, max_draft_streams=16"
+        );
+        assert_eq!(dspark_max_draft_streams_for(b48, s48, 1), 16, "max_batch=48 k=1 -> 16 streams");
+        assert_eq!(dspark_max_draft_streams_for(b48, s48, 2), 16, "max_batch=48 k=2 -> 16 streams");
+        assert_eq!(dspark_max_draft_streams_for(b48, s48, 3), 12, "max_batch=48 k=3 -> 12 streams");
+        assert_eq!(dspark_max_draft_streams_for(b48, s48, 4), 9, "max_batch=48 k=4 -> 9 streams");
+        assert_eq!(dspark_max_draft_streams_for(b48, s48, 5), 9, "max_batch=48 k=5 -> 9 streams");
+
         let (b64, s64) = dspark_draft_limits(64);
         assert_eq!(
             (b64, s64),
-            (32, 16),
-            "max_batch=64 must cap draft tokens at 32 (fused B<=32 path)"
+            (64, 16),
+            "max_batch=64 must yield max_draft_b=64, max_draft_streams=16 (fused B<=64 path)"
         );
+        assert_eq!(dspark_max_draft_streams_for(b64, s64, 1), 16, "max_batch=64 k=1 -> 16 streams");
+        assert_eq!(dspark_max_draft_streams_for(b64, s64, 2), 16, "max_batch=64 k=2 -> 16 streams");
+        assert_eq!(dspark_max_draft_streams_for(b64, s64, 3), 16, "max_batch=64 k=3 -> 16 streams");
+        assert_eq!(dspark_max_draft_streams_for(b64, s64, 4), 12, "max_batch=64 k=4 -> 12 streams");
+        assert_eq!(dspark_max_draft_streams_for(b64, s64, 5), 12, "max_batch=64 k=5 -> 12 streams");
         let (b1, s1) = dspark_draft_limits(1);
         assert_eq!(
             (b1, s1),
@@ -7312,7 +7378,7 @@ mod dspark_option1_tests {
 
     #[test]
     fn test_dspark_option1_single_chunk_all_schedules() {
-        for max_batch in [16usize, 32, 64] {
+        for max_batch in [16usize, 32, 48, 64] {
             let (max_draft_b, max_draft_streams) = dspark_draft_limits(max_batch);
             let upper = if max_batch >= 32 {
                 DSPARK_BATCH_MAX_STREAMS
@@ -7330,13 +7396,19 @@ mod dspark_option1_tests {
                     "max_batch={max_batch} nb={nb} ks={ks} must launch in 1 chunk (max_s={max_s})"
                 );
                 assert!(
+                    nb * (ks + 1) <= max_batch,
+                    "verify rows overflow: nb={nb} ks={ks} max_batch={max_batch}"
+                );
+                assert!(
                     nb * block <= max_draft_b
                         && nb * block <= DSPARK_BATCH_MAX_TOKENS
                         && nb * block <= max_batch,
                     "draft rows overflow: nb={nb} block={block} max_draft_b={max_draft_b} max_batch={max_batch}"
                 );
                 assert!(
-                    nb * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS && 96 + nb * ks <= 128,
+                    nb * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS
+                        && 64 + nb * ks <= 128
+                        && 128 + nb * ks <= 192,
                     "draft logits/meta overflow: nb={nb} ks={ks}"
                 );
             }

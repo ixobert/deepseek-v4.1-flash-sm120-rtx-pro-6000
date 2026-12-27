@@ -2714,23 +2714,64 @@ __global__ void build_dspark_topk_idxs_batch_kernel(
 
 // DSpark Markov head: logits[v] += dot(markov_embed[prev_tok], markov_head[v]) + fused stage1 argmax!
 static constexpr int DSPARK_AM_BLOCKS = 752; // Exact 4 CTAs/SM x 188 SMs on RTX PRO 6000 SM120!
-static float* g_dspark_am_val_arr[DS_MAX_DEVS] = {};
-static uint32_t* g_dspark_am_idx_arr[DS_MAX_DEVS] = {};
-static uint32_t* g_dspark_am_done_arr[DS_MAX_DEVS] = {};
+static std::atomic<float*> g_dspark_am_val_arr[DS_MAX_DEVS] = {};
+static std::atomic<uint32_t*> g_dspark_am_idx_arr[DS_MAX_DEVS] = {};
+static std::atomic<uint32_t*> g_dspark_am_done_arr[DS_MAX_DEVS] = {};
+static std::mutex g_dspark_am_mu[DS_MAX_DEVS];
 
-static inline void ensure_dspark_am(float** val, uint32_t** idx, uint32_t** done) {
+static inline cudaError_t ensure_dspark_am(
+    cudaStream_t st, float** val, uint32_t** idx, uint32_t** done) {
     int d = ds_cur_dev();
-    if (!g_dspark_am_val_arr[d]) {
-        cudaMalloc(&g_dspark_am_val_arr[d], 16 * DSPARK_AM_BLOCKS * sizeof(float));
-        cudaMalloc(&g_dspark_am_idx_arr[d], 16 * DSPARK_AM_BLOCKS * sizeof(uint32_t));
+    if (d < 0 || d >= DS_MAX_DEVS) return cudaErrorInvalidDevice;
+    uint32_t* d_ptr = g_dspark_am_done_arr[d].load(std::memory_order_acquire);
+    if (d_ptr != nullptr) {
+        *val = g_dspark_am_val_arr[d].load(std::memory_order_relaxed);
+        *idx = g_dspark_am_idx_arr[d].load(std::memory_order_relaxed);
+        *done = d_ptr;
+        return cudaSuccess;
     }
-    if (!g_dspark_am_done_arr[d]) {
-        cudaMalloc(&g_dspark_am_done_arr[d], sizeof(uint32_t));
-        cudaMemset(g_dspark_am_done_arr[d], 0, sizeof(uint32_t));
+    std::lock_guard<std::mutex> lock(g_dspark_am_mu[d]);
+    d_ptr = g_dspark_am_done_arr[d].load(std::memory_order_relaxed);
+    if (d_ptr == nullptr) {
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        cudaError_t cap_err = cudaStreamIsCapturing(st, &cap);
+        if (cap_err != cudaSuccess) return cap_err;
+        if (cap != cudaStreamCaptureStatusNone) {
+            return cudaErrorStreamCaptureUnsupported;
+        }
+        float* v_ptr = nullptr;
+        uint32_t* i_ptr = nullptr;
+        uint32_t* dn_ptr = nullptr;
+        cudaError_t err = cudaMalloc(&v_ptr, 16 * DSPARK_AM_BLOCKS * sizeof(float));
+        if (err != cudaSuccess) return err;
+        err = cudaMalloc(&i_ptr, 16 * DSPARK_AM_BLOCKS * sizeof(uint32_t));
+        if (err != cudaSuccess) {
+            cudaFree(v_ptr);
+            return err;
+        }
+        err = cudaMalloc(&dn_ptr, sizeof(uint32_t));
+        if (err != cudaSuccess) {
+            cudaFree(i_ptr);
+            cudaFree(v_ptr);
+            return err;
+        }
+        err = cudaMemsetAsync(dn_ptr, 0, sizeof(uint32_t), st);
+        if (err == cudaSuccess) err = cudaStreamSynchronize(st);
+        if (err != cudaSuccess) {
+            cudaFree(dn_ptr);
+            cudaFree(i_ptr);
+            cudaFree(v_ptr);
+            return err;
+        }
+        g_dspark_am_val_arr[d].store(v_ptr, std::memory_order_relaxed);
+        g_dspark_am_idx_arr[d].store(i_ptr, std::memory_order_relaxed);
+        g_dspark_am_done_arr[d].store(dn_ptr, std::memory_order_release);
+        d_ptr = dn_ptr;
     }
-    *val = g_dspark_am_val_arr[d];
-    *idx = g_dspark_am_idx_arr[d];
-    *done = g_dspark_am_done_arr[d];
+    *val = g_dspark_am_val_arr[d].load(std::memory_order_relaxed);
+    *idx = g_dspark_am_idx_arr[d].load(std::memory_order_relaxed);
+    *done = d_ptr;
+    return cudaSuccess;
 }
 
 // Zero-CE-blocking Compute-Engine expert table + HBM mask patcher (~1.5us over ATS UVA).
@@ -9093,7 +9134,8 @@ int ds_dspark_markov_add_argmax_f32(
     float* am_val = nullptr;
     uint32_t* am_idx = nullptr;
     uint32_t* am_done = nullptr;
-    ensure_dspark_am(&am_val, &am_idx, &am_done);
+    cudaError_t am_err = ensure_dspark_am(st, &am_val, &am_idx, &am_done);
+    if (am_err != cudaSuccess) return static_cast<int>(am_err);
     dspark_markov_add_argmax_s1_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
         logits_row, m_embed, m_head, prev_tok_ptr, am_val, am_idx,
         am_done, out_tok_ptr, vocab, rank);
@@ -9119,7 +9161,8 @@ int ds_dspark_markov_pruned_argmax_f32(
     float* am_val = nullptr;
     uint32_t* am_idx = nullptr;
     uint32_t* am_done = nullptr;
-    ensure_dspark_am(&am_val, &am_idx, &am_done);
+    cudaError_t am_err = ensure_dspark_am(st, &am_val, &am_idx, &am_done);
+    if (am_err != cudaSuccess) return static_cast<int>(am_err);
     dspark_markov_pruned_argmax_kernel<false><<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
         logits_row, m_embed, m_head, m_head_norm, prev_tok_ptr, base_v0_ptr,
         am_val, am_idx, am_done, nullptr, out_tok_ptr, vocab, vocab, 0u);
@@ -9147,7 +9190,8 @@ int ds_dspark_markov_pruned_argmax_val_idx_f32(
     float* am_val = nullptr;
     uint32_t* am_idx = nullptr;
     uint32_t* am_done = nullptr;
-    ensure_dspark_am(&am_val, &am_idx, &am_done);
+    cudaError_t am_err = ensure_dspark_am(st, &am_val, &am_idx, &am_done);
+    if (am_err != cudaSuccess) return static_cast<int>(am_err);
     dspark_markov_pruned_argmax_kernel<true><<<DSPARK_PRUNED_BLOCKS, 256, 0, st>>>(
         logits_row, m_embed, m_head, m_head_norm, prev_tok_ptr, base_v0_ptr,
         am_val, am_idx, am_done, out_val_ptr, out_tok_ptr, local_vocab, full_vocab, vocab_offset);
@@ -9802,7 +9846,8 @@ static inline DsDistMeta* get_dspark_reject_meta() {
 // dspark_reject_sample at T>0) by spreading V=129,280 across 64 CTAs (16,384
 // threads -> only 8 expf() calls per thread!) while staying 100% CUDA-Graph safe.
 
-constexpr int MB_MAX_ROWS = 128;
+// Row layout: [0..64) target verify, [64..128) stream-major stashed draft, [128..192) step-major draft staging.
+constexpr int MB_MAX_ROWS = 192;
 constexpr int MB_MAX_BLKS = 188;
 constexpr int MB_THREADS  = 256;
 constexpr int MB_WARPS    = MB_THREADS / 32;
@@ -9830,33 +9875,32 @@ struct MbSampleWorkspace {
     int                rej_invalid_arr[16];
 };
 
-static MbSampleWorkspace* g_mb_ws_arr[DS_MAX_DEVS] = {};
+static std::atomic<MbSampleWorkspace*> g_mb_ws_arr[DS_MAX_DEVS] = {};
+static std::mutex g_mb_ws_mu[DS_MAX_DEVS];
 
 static inline cudaError_t ensure_mb_ws(cudaStream_t st, MbSampleWorkspace** out) {
     int d = ds_cur_dev();
     if (d < 0 || d >= DS_MAX_DEVS) return cudaErrorInvalidDevice;
-    if (!g_mb_ws_arr[d]) {
+    MbSampleWorkspace* ptr = g_mb_ws_arr[d].load(std::memory_order_acquire);
+    if (ptr != nullptr) {
+        *out = ptr;
+        return cudaSuccess;
+    }
+    std::lock_guard<std::mutex> lock(g_mb_ws_mu[d]);
+    ptr = g_mb_ws_arr[d].load(std::memory_order_relaxed);
+    if (ptr == nullptr) {
         cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
         cudaError_t cap_err = cudaStreamIsCapturing(st, &cap);
         if (cap_err != cudaSuccess) return cap_err;
         if (cap != cudaStreamCaptureStatusNone) {
             return cudaErrorStreamCaptureUnsupported;
         }
-        MbSampleWorkspace* ptr = nullptr;
         cudaError_t alloc_err = cudaMalloc(&ptr, sizeof(MbSampleWorkspace));
         if (alloc_err != cudaSuccess) return alloc_err;
-        g_mb_ws_arr[d] = ptr;
+        g_mb_ws_arr[d].store(ptr, std::memory_order_release);
     }
-    *out = g_mb_ws_arr[d];
+    *out = ptr;
     return cudaSuccess;
-}
-
-static inline MbSampleWorkspace* get_mb_ws() {
-    int d = ds_cur_dev();
-    if (!g_mb_ws_arr[d]) {
-        cudaMalloc(&g_mb_ws_arr[d], sizeof(MbSampleWorkspace));
-    }
-    return g_mb_ws_arr[d];
 }
 
 __device__ __forceinline__ unsigned long long mb_warp_sum_u64(unsigned long long v) {
@@ -11615,10 +11659,17 @@ __global__ void mb_stash_meta_transpose_kernel(
     int ks) {
     int idx = threadIdx.x;
     int total = nb * ks;
+    DsDistMeta v{};
+    int dst_idx = 0;
     if (idx < total) {
         int s = idx / ks;
         int j = idx - s * ks;
-        ws->meta[dst_base + s * ks + j] = ws->meta[src_base + j * nb + s];
+        dst_idx = dst_base + s * ks + j;
+        v = ws->meta[src_base + j * nb + s];
+    }
+    __syncthreads();
+    if (idx < total) {
+        ws->meta[dst_idx] = v;
     }
 }
 
@@ -11656,6 +11707,9 @@ extern "C" int ds_dspark_markov_add_sample_batch_save_meta_f32(
     int save_meta_base,
     ds_stream_t stream) {
     if (nb <= 0 || nb > 16 || vocab <= 0) return static_cast<int>(cudaErrorInvalidValue);
+    if (save_meta_base >= 0 && (save_meta_base < nb || save_meta_base > MB_MAX_ROWS - nb)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     auto st = static_cast<cudaStream_t>(stream);
     if (rank == 256 && vocab >= 4096) {
         MbSampleWorkspace* ws = nullptr;
@@ -11664,7 +11718,8 @@ extern "C" int ds_dspark_markov_add_sample_batch_save_meta_f32(
         float* am_val = nullptr;
         uint32_t* am_idx = nullptr;
         uint32_t* am_done = nullptr;
-        ensure_dspark_am(&am_val, &am_idx, &am_done);
+        cudaError_t am_err = ensure_dspark_am(st, &am_val, &am_idx, &am_done);
+        if (am_err != cudaSuccess) return static_cast<int>(am_err);
         if (nb <= 8) {
             dspark_markov_add_max_zero_batch_kernel<8><<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
                 logits_step, m_embed, m_head, prev_toks, temps,
@@ -11746,7 +11801,7 @@ extern "C" int ds_sample_top_p_save_meta_f32(
         || rng_u == nullptr || out_ids == nullptr) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
-    if (save_meta_base >= 0 && (save_meta_base < nb || save_meta_base + nb > MB_MAX_ROWS)) {
+    if (save_meta_base >= 0 && (save_meta_base < nb || save_meta_base > MB_MAX_ROWS - nb)) {
         return static_cast<int>(cudaErrorInvalidValue);
     }
     auto st = static_cast<cudaStream_t>(stream);
@@ -11780,14 +11835,18 @@ extern "C" int ds_dspark_stash_draft_meta_transpose(
     int nb,
     int ks,
     ds_stream_t stream) {
+    if (nb <= 0 || nb > 64 || ks <= 0 || ks > 64) return 1;
     int count = nb * ks;
     if (dst_base < 0 || src_base < 0 || count <= 0 || count > 64
-        || dst_base + count > MB_MAX_ROWS || src_base + count > MB_MAX_ROWS) {
+        || dst_base > MB_MAX_ROWS - count || src_base > MB_MAX_ROWS - count) {
         return 1;
     }
-    MbSampleWorkspace* ws = get_mb_ws();
+    auto st = static_cast<cudaStream_t>(stream);
+    MbSampleWorkspace* ws = nullptr;
+    cudaError_t ws_err = ensure_mb_ws(st, &ws);
+    if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
     int threads = (count <= 32) ? 32 : 64;
-    mb_stash_meta_transpose_kernel<<<1, threads, 0, static_cast<cudaStream_t>(stream)>>>(
+    mb_stash_meta_transpose_kernel<<<1, threads, 0, st>>>(
         ws, dst_base, src_base, nb, ks);
     return static_cast<int>(cudaGetLastError());
 }
@@ -11807,12 +11866,14 @@ extern "C" int ds_dspark_reject_sample_batch_reuse_f32(
     if (nb <= 0 || nb > 16 || k_drafts < 1 || k_drafts > 5) return 1;
     int stride = k_drafts + 1;
     int total_rows = nb * stride;
-    if (total_rows > 64 || draft_meta_base < total_rows || draft_meta_base + nb * k_drafts > MB_MAX_ROWS) {
+    if (total_rows > 64 || draft_meta_base < total_rows || draft_meta_base > MB_MAX_ROWS - nb * k_drafts) {
         return 1;
     }
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         int n_blks = min(MB_MAX_BLKS, max(8, 188 / total_rows));
         dim3 g(n_blks, total_rows);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(target_logits, nullptr, total_rows, ws, n_blks, vocab);
@@ -11862,7 +11923,9 @@ extern "C" int ds_sample_top_p_f32(
     if (m <= 0 || vocab <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (m <= MB_MAX_ROWS && vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         int n_blks = (m == 1) ? 64 : (m <= 4 ? 32 : 16);
         dim3 g(n_blks, m);
         mb_max_s1_kernel<<<g, MB_THREADS, 0, st>>>(logits, nullptr, m, ws, n_blks, vocab);
@@ -11893,6 +11956,9 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
     int rank,
     int save_meta_slot,
     ds_stream_t stream) {
+    if (save_meta_slot >= 0 && (save_meta_slot < 1 || save_meta_slot >= MB_MAX_ROWS)) {
+        return static_cast<int>(cudaErrorInvalidValue);
+    }
     auto st = static_cast<cudaStream_t>(stream);
     if (rank == 256 && vocab >= 4096) {
         MbSampleWorkspace* ws = nullptr;
@@ -11901,7 +11967,8 @@ extern "C" int ds_dspark_markov_add_sample_save_meta_f32(
         float* am_val = nullptr;
         uint32_t* am_idx = nullptr;
         uint32_t* am_done = nullptr;
-        ensure_dspark_am(&am_val, &am_idx, &am_done);
+        cudaError_t am_err = ensure_dspark_am(st, &am_val, &am_idx, &am_done);
+        if (am_err != cudaSuccess) return static_cast<int>(am_err);
         dspark_markov_add_max_zero_kernel<<<DSPARK_AM_BLOCKS, 256, 0, st>>>(
             logits_row, m_embed, m_head, prev_tok_ptr, temp_ptr,
             am_val, am_idx, am_done, ws, vocab);
@@ -11953,7 +12020,9 @@ extern "C" int ds_dspark_reject_sample_k_f32(
     if (k_drafts < 1 || k_drafts > 5) return 1;
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         int n_rows = 2 * k_drafts + 1;
         int n_blks = min(MB_MAX_BLKS, max(16, 188 / n_rows));
         dim3 g(n_blks, n_rows);
@@ -11990,8 +12059,13 @@ __global__ void mb_copy_draft_meta_kernel(
     int src_base,
     int k_drafts) {
     int i = threadIdx.x;
+    DsDistMeta v{};
     if (i < k_drafts) {
-        ws->meta[dst_base + i] = ws->meta[src_base + i];
+        v = ws->meta[src_base + i];
+    }
+    __syncthreads();
+    if (i < k_drafts) {
+        ws->meta[dst_base + i] = v;
     }
 }
 
@@ -12001,11 +12075,13 @@ extern "C" int ds_dspark_stash_draft_meta_from(
     int count,
     ds_stream_t stream) {
     if (dst_base < 0 || src_base < 0 || count <= 0 || count > 64
-        || dst_base + count > MB_MAX_ROWS || src_base + count > MB_MAX_ROWS) {
+        || dst_base > MB_MAX_ROWS - count || src_base > MB_MAX_ROWS - count) {
         return 1;
     }
-    MbSampleWorkspace* ws = get_mb_ws();
     auto st = static_cast<cudaStream_t>(stream);
+    MbSampleWorkspace* ws = nullptr;
+    cudaError_t ws_err = ensure_mb_ws(st, &ws);
+    if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
     int threads = (count <= 32) ? 32 : 64;
     mb_copy_draft_meta_kernel<<<1, threads, 0, st>>>(ws, dst_base, src_base, count);
     return static_cast<int>(cudaGetLastError());
@@ -12029,10 +12105,12 @@ extern "C" int ds_dspark_reject_sample_k_reuse_f32(
     int draft_meta_base,
     int vocab,
     ds_stream_t stream) {
-    if (k_drafts < 1 || k_drafts > 5) return 1;
+    if (k_drafts < 1 || k_drafts > 5 || draft_meta_base < k_drafts + 1 || draft_meta_base > MB_MAX_ROWS - k_drafts) return 1;
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         int n_rows = k_drafts + 1;
         int n_blks = min(MB_MAX_BLKS, max(16, 188 / n_rows));
         dim3 g(n_blks, n_rows);
@@ -12112,7 +12190,9 @@ extern "C" int ds_dspark_reject_sample_b6_reuse_f32(
     ds_stream_t stream) {
     auto st = static_cast<cudaStream_t>(stream);
     if (vocab >= 4096) {
-        MbSampleWorkspace* ws = get_mb_ws();
+        MbSampleWorkspace* ws = nullptr;
+        cudaError_t ws_err = ensure_mb_ws(st, &ws);
+        if (ws_err != cudaSuccess) return static_cast<int>(ws_err);
         int n_rows = 6;
         int n_blks = 31; // 6 * 31 = 186 CTAs = 1 full wave on 188 SM120 SMs!
         dim3 g(n_blks, n_rows);

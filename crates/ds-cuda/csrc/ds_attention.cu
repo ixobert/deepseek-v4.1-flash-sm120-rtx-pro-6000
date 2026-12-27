@@ -7,7 +7,7 @@
 
 extern "C" void ds_cublaslt_get_main_act_ptrs(uint8_t** out_fp8, uint8_t** out_sf);
 
-static constexpr int MLA_MAX_TOTAL_SPLITS = 128;
+static constexpr int MLA_MAX_TOTAL_SPLITS = 256;
 
 struct MlaSplitWs {
     float* o;    // [MLA_MAX_TOTAL_SPLITS, 64, 512]
@@ -2911,7 +2911,7 @@ __global__ void __launch_bounds__(512, 1) sparse_mla_tc_causal_window_4h_kernel(
     }
 }
 
-// Single-Pass Fused Multi-Head-Group SM103 Tensor Core FlashMLA (for m > 32, or m == 32 && n_heads > 16,
+// Single-Pass Fused Multi-Head-Group SM103 Tensor Core FlashMLA (for m > 64, or m >= 32 && n_heads > 16,
 // or cold-capture fallback; arbitrary M up to 1M!).
 // Eliminates split_o HBM traffic, Stage-2 merge kernel launch, and the MLA_MAX_TOTAL_SPLITS cap while
 // sharing each KV tile across WG_PER_CTA * 16 heads (16 / 32 / 64 heads per CTA) with 2- or 4-stage
@@ -3790,19 +3790,28 @@ sparse_mla_tc_fused_kv32_kernel(
 static inline int choose_mla_splits(int m, int n_heads, int topk) {
     int n_tiles = max(1, (topk + 15) >> 4);
     int n_hgrp = max(1, n_heads >> 4);
-    int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, m));
-    int want_sp = (128 + m * n_hgrp - 1) / (m * n_hgrp);
-    if (n_tiles == 40) {
-        if (m == 1) {
-            want_sp = 20; // exact 2 tiles/CTA, 4x-aligned Stage-2 merge
-        } else if (m == 2) {
-            // TP=4 (n_hgrp=1): sp=20 -> 40 CTAs x 2 tiles/CTA + 4x merge fast path.
-            // TP=1 (n_hgrp=4): sp=10 -> 80 CTAs x 4 tiles/CTA (exact divisor of 40).
-            want_sp = (n_hgrp == 1) ? 20 : 10;
-        } else if (m <= 6 && n_hgrp == 1 && max_sp >= 20) {
-            // TP=4 m=3..6: exact sp=20 (60..120 CTAs, 1 wave on 188-SM SM120, 2 tiles/CTA,
-            // zero empty splits, hits Stage-2 4x-unrolled float4 merge fast path).
-            want_sp = 20;
+    int cap_splits = (m <= 32) ? 128 : MLA_MAX_TOTAL_SPLITS;
+    int max_sp = min(32, cap_splits / max(1, m));
+    int want_sp;
+    if (m > 32 && n_hgrp == 1) {
+        // TP=4 verify batches (m = 33..64, n_heads == 16): sp = 4 gives 132..256 CTAs
+        // (<= 1 occupancy wave at 2 CTAs/SM = 376 slots on SM120), exact 10 tiles/CTA on
+        // topk=640 and 2 tiles/CTA on topk=128, and hits Stage-2's 4x-unrolled float4 merge.
+        want_sp = 4;
+    } else {
+        want_sp = (128 + m * n_hgrp - 1) / (m * n_hgrp);
+        if (n_tiles == 40) {
+            if (m == 1) {
+                want_sp = 20; // exact 2 tiles/CTA, 4x-aligned Stage-2 merge
+            } else if (m == 2) {
+                // TP=4 (n_hgrp=1): sp=20 -> 40 CTAs x 2 tiles/CTA + 4x merge fast path.
+                // TP=1 (n_hgrp=4): sp=10 -> 80 CTAs x 4 tiles/CTA (exact divisor of 40).
+                want_sp = (n_hgrp == 1) ? 20 : 10;
+            } else if (m <= 6 && n_hgrp == 1 && max_sp >= 20) {
+                // TP=4 m=3..6: exact sp=20 (60..120 CTAs, 1 wave on 188-SM SM120, 2 tiles/CTA,
+                // zero empty splits, hits Stage-2 4x-unrolled float4 merge fast path).
+                want_sp = 20;
+            }
         }
     }
     int sp = max(1, min(n_tiles, min(max_sp, want_sp)));
@@ -4516,11 +4525,11 @@ int ds_sparse_mla_attn_bf16(
     if (m <= 0 || n_heads <= 0) return 0;
     auto st = static_cast<cudaStream_t>(stream);
     if (head_dim == 512 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
-        // On TP=4 (n_heads == 16), m == 32 fits cleanly in MLA_MAX_TOTAL_SPLITS = 128 at sp = 4
-        // (128 CTAs = 1 wave vs 32 CTAs in fused, plus ~2.6us GDDR7-backed Stage-2 merge -> -1.2ms!).
+        // On TP=4 (n_heads == 16), m <= 64 fits cleanly in MLA_MAX_TOTAL_SPLITS = 256 at sp = 4
+        // (132..256 CTAs <= 1 wave vs m CTAs in fused, plus GDDR7-backed 4x float4 Stage-2 merge).
         float* split_o = nullptr;
         float2* split_ml = nullptr;
-        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
+        if (m > 64 || (m >= 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<false, false, false>(
                 q_bf16, kv_bf16, nullptr, nullptr, attn_sink, topk_idxs, nullptr, nullptr,
                 o_bf16, nullptr, nullptr, m, n_heads, 0, 1, 0, 0, topk, softmax_scale, st);
@@ -4636,7 +4645,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (comp_kv_base == nullptr && topk <= 128 && m >= 64) {
+        if (comp_kv_base == nullptr && topk <= 128 && (m > 64 || (m == 64 && n_heads > 16))) {
             dim3 g(n_heads, (m + 15) / 16);
             sparse_mla_tc_causal_window_kernel<true, false><<<g, 128, 0, st>>>(
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
@@ -4645,7 +4654,7 @@ int ds_sparse_mla_attn_rope_dual_bf16(
         }
         float* split_o = nullptr;
         float2* split_ml = nullptr;
-        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
+        if (m > 64 || (m >= 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, false, true>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len, topk, softmax_scale, st);
@@ -4715,7 +4724,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, topk, softmax_scale);
             return static_cast<int>(cudaGetLastError());
         }
-        if (comp_kv_base == nullptr && topk <= 128 && m >= 64) {
+        if (comp_kv_base == nullptr && topk <= 128 && (m > 64 || (m == 64 && n_heads > 16))) {
             dim3 g(n_heads, (m + 15) / 16);
             sparse_mla_tc_causal_window_kernel<true, true><<<g, 128, 0, st>>>(
                 q_bf16, win_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
@@ -4724,7 +4733,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
         }
         float* split_o = nullptr;
         float2* split_ml = nullptr;
-        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
+        if (m > 64 || (m >= 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, true, true>(
                 q_bf16, win_kv_base, comp_kv_base, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len, topk, softmax_scale, st);
@@ -4736,7 +4745,7 @@ int ds_sparse_mla_attn_rope_dual_mxfp8(
             if (n_heads == 64 && sub_m <= 8 && comp_kv_base != nullptr && n_tiles >= 8) {
                 // 64-head shared-KV Stage 1: loads each KV tile ONCE across all 64 heads (4x less KV
                 // HBM + >32k Grace-C2C traffic!) with 120 CTAs (sp=20, 2 tiles/CTA) at B=6!
-                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
+                int max_sp = min(32, 128 / max(1, sub_m));
                 sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
                 int tiles_per_sp = (n_tiles + sp - 1) / sp;
                 sp = max(1, (n_tiles + tiles_per_sp - 1) / tiles_per_sp);
@@ -4819,7 +4828,7 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_bf16(
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
         float* split_o = nullptr;
         float2* split_ml = nullptr;
-        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
+        if (m > 64 || (m >= 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, false, true, true>(
                 q_bf16, win_kv_base, comp_as_u16, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 o_bf16, nullptr, nullptr, m, n_heads, rope_dim, 1, window_size, max_comp_len,
@@ -4888,7 +4897,7 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
     if (head_dim == 512 && rope_dim == 64 && (n_heads & 15) == 0 && n_heads <= 64 && topk >= 32) {
         float* split_o = nullptr;
         float2* split_ml = nullptr;
-        if (m > 32 || (m == 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
+        if (m > 64 || (m >= 32 && n_heads > 16) || !try_get_mla_split_ws(st, &split_o, &split_ml)) {
             return launch_mla_fused_dispatch<true, true, true, true>(
                 q_bf16, win_kv_base, comp_as_u16, seq_slots, attn_sink, topk_idxs, cos_sin, pos_ids,
                 nullptr, dst_fp8, dst_sf, m, n_heads, rope_dim, o_groups, window_size, max_comp_len,
@@ -4899,7 +4908,7 @@ int ds_sparse_mla_attn_rope_dual_nvfp4_mxfp8(
             int n_tiles = (topk + 15) >> 4;
             int sp;
             if (n_heads == 64 && sub_m <= 8 && n_tiles >= 8) {
-                int max_sp = min(32, MLA_MAX_TOTAL_SPLITS / max(1, sub_m));
+                int max_sp = min(32, 128 / max(1, sub_m));
                 sp = max(1, min(n_tiles, min(max_sp, (160 + sub_m - 1) / sub_m)));
                 int tiles_per_sp = (n_tiles + sp - 1) / sp;
                 sp = max(1, (n_tiles + tiles_per_sp - 1) / tiles_per_sp);

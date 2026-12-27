@@ -163,7 +163,7 @@ fn prefill_profile_stages() -> bool {
 /// One sequence's final short-suffix (`1..=128` tokens) item for packed multi-sequence prefill.
 #[derive(Debug, Clone, Copy)]
 pub struct PackedPrefillItem<'a> {
-    /// Active KV slot index (`0..max_batch`).
+    /// Active KV slot index (`0..max_kv_slots`).
     pub seq_slot: i32,
     /// Starting prompt position (previous KV `[0..start_pos)` already resident in `seq_slot`).
     pub start_pos: usize,
@@ -409,9 +409,9 @@ impl Gb300ModelRunner {
     ) -> Result<(u32, [i64; 3])> {
         let res = (|| -> Result<(u32, [i64; 3])> {
         ensure!(
-            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_batch,
+            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_kv_slots,
             "prefill seq_slot ({seq_slot}) out of bounds [0, {})",
-            self.scratch.max_batch
+            self.scratch.max_kv_slots
         );
         ensure!(
             self.prefill_scratch.is_some(),
@@ -834,9 +834,9 @@ impl Gb300ModelRunner {
         };
         let k = tokens.len();
         ensure!(
-            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_batch,
+            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_kv_slots,
             "prefill seq_slot ({seq_slot}) out of bounds [0, {})",
-            self.scratch.max_batch
+            self.scratch.max_kv_slots
         );
         let seq_slot_u = idx_usize(seq_slot);
         ensure!(
@@ -1113,7 +1113,7 @@ impl Gb300ModelRunner {
         let h_b = prefill.h_hc_alt.as_ptr().cast_mut();
         let pm_a = prefill.pre_mix.as_ptr().cast_mut();
         let pm_b = prefill.next_pre_mix.as_ptr().cast_mut();
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
         let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
         let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
@@ -1329,7 +1329,7 @@ impl Gb300ModelRunner {
                 }
 
                 let win_slot_ptr_for = |lid: usize| -> *mut u16 {
-                    let off = (lid * max_b + seq_slot_u) * win_ring_elems;
+                    let off = (lid * max_kv_slots + seq_slot_u) * win_ring_elems;
                     // SAFETY: fixed offset within `scratch.window_kv`.
                     unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(off) }
                 };
@@ -2951,7 +2951,7 @@ impl Gb300ModelRunner {
             }
 
             // Stage prior 128-token sliding window into 2560-slot per-layer prefill ring ONCE per layer.
-            let win_slot_off = (lid * max_b + seq_slot_u) * win_ring_elems;
+            let win_slot_off = (lid * max_kv_slots + seq_slot_u) * win_ring_elems;
             let win_slot_ptr =
                 // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                 unsafe { self.scratch.window_kv.as_ptr().cast_mut().add(win_slot_off) };
@@ -3352,7 +3352,7 @@ impl Gb300ModelRunner {
                                     }
                                 }
                                 KvDtype::Fp4 => {
-                                    // SAFETY: live UVM FP4/SF KV slabs sized for `max_batch` / `max_comp_len` on `s`.
+                                    // SAFETY: live UVM FP4/SF KV slabs sized for `max_kv_slots` / `max_comp_len` on `s`.
                                     unsafe {
                                         ffi::ds_indexer_append_k_and_rope_latent_fp4(
                                             prefill.idx_k_raw_f32.as_ptr(),
@@ -4425,7 +4425,7 @@ impl Gb300ModelRunner {
         let s = self.stream.raw();
         let d_u = ds41::HIDDEN_SIZE;
         let d = count_i32(d_u);
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
         let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
 
         // 3. Final-token-only LM head (skipped completely on intermediate chunks!)
@@ -4551,7 +4551,7 @@ impl Gb300ModelRunner {
                     so += sub_m;
                 }
                 for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let mtp_slot_off = (m_lid * max_b + seq_slot_u) * win_ring_elems;
+                    let mtp_slot_off = (m_lid * max_kv_slots + seq_slot_u) * win_ring_elems;
                     let mtp_slot_ptr =
                         // SAFETY: the slab base plus this fixed offset stays inside the slab allocated for it.
                         unsafe { dsp.window_kv.as_ptr().cast_mut().add(mtp_slot_off) };
@@ -4891,17 +4891,14 @@ impl Gb300ModelRunner {
         Ok((emitted, after_hists[consumed - 1], n_accepted, [draft_us, verify_us, 0]))
     }
 
-    /// Batched multi-stream exact `DSpark` speculative decode for `B in 2..=6`:
-    ///   - `B = 2`: `k = 5` drafts/seq (`12` verify tokens in `real_graphs[&12]`)
-    ///   - `B = 3`: `k = 4` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
-    ///   - `B = 4`: `k = 3` drafts/seq (`16` verify tokens in `real_graphs[&16]`)
-    ///   - `B = 5`: `k = 2` drafts/seq (`15` verify tokens in `real_graphs[&15]`)
-    ///   - `B = 6`: `k = 1` draft/seq  (`12` verify tokens in `real_graphs[&12]`)
+    /// Batched multi-stream exact `DSpark` speculative decode for `B in 2..=16` according to
+    /// [`super::dspark_batch_k_drafts`] (scaling across `max_batch = 16/32/48/64`).
     ///
     /// Preserves exact greedy (`T <= 1e-4`) and exact probabilistic rejection (`T > 1e-4`) per stream!
     ///
     /// # Errors
-    ///    /// Propagates the devic, allocator, or shape error of the operation described above.
+    ///
+    /// Propagates the devic, allocator, or shape error of the operation described above.
     #[expect(
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
@@ -5267,9 +5264,10 @@ impl Gb300ModelRunner {
                 ds41::SLIDING_WINDOW
             );
             ensure!(
-                it.seq_slot >= 0 && idx_usize(it.seq_slot) < self.scratch.max_batch,
-                "packed prefill seq_slot={} out of bounds",
-                it.seq_slot
+                it.seq_slot >= 0 && idx_usize(it.seq_slot) < self.scratch.max_kv_slots,
+                "packed prefill seq_slot={} out of bounds [0, {})",
+                it.seq_slot,
+                self.scratch.max_kv_slots
             );
             let slot_u = idx_usize(it.seq_slot);
             ensure!(
@@ -5546,7 +5544,7 @@ impl Gb300ModelRunner {
         let h_b = prefill.h_hc_alt.as_ptr().cast_mut();
         let pm_a = prefill.pre_mix.as_ptr().cast_mut();
         let pm_b = prefill.next_pre_mix.as_ptr().cast_mut();
-        let max_b = self.scratch.max_batch;
+        let max_kv_slots = self.scratch.max_kv_slots;
         let win_ring_elems = WINDOW_RING_CAP * ds41::HEAD_DIM;
         let topk_row = ds41::SLIDING_WINDOW + ds41::INDEX_TOPK;
         let idx_q_row = ds41::INDEX_N_HEADS * ds41::INDEX_HEAD_DIM;
@@ -5702,13 +5700,13 @@ impl Gb300ModelRunner {
             }
 
             // Directly address per-slot 256-slot `window_kv[lid]` (zero wraparound because each seq has len <= 128!).
-            // SAFETY: `lid * max_b * win_ring_elems` is the exact start of layer `lid`'s slot ring slab.
+            // SAFETY: `lid * max_kv_slots * win_ring_elems` is the exact start of layer `lid`'s slot ring slab.
             let win_layer_ptr = unsafe {
                 self.scratch
                     .window_kv
                     .as_ptr()
                     .cast_mut()
-                    .add(lid * max_b * win_ring_elems)
+                    .add(lid * max_kv_slots * win_ring_elems)
             };
             let (comp_bf16_ptr, comp_fp4_ptr, comp_sf_ptr, max_comp, topk) =
                 if let Some(src) = layer.kv_src_idx {
@@ -6706,7 +6704,7 @@ impl Gb300ModelRunner {
                     dsp.window_kv
                         .as_ptr()
                         .cast_mut()
-                        .add(m_lid * max_b * win_ring_elems)
+                        .add(m_lid * max_kv_slots * win_ring_elems)
                 };
                 let mut so = 0usize;
                 while so < k {

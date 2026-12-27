@@ -128,6 +128,16 @@ impl Gb300ModelRunner {
         if self.dspark.is_none() || n_tokens == 0 {
             return Ok(());
         }
+        ensure!(
+            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_kv_slots,
+            "dspark_seed_kv seq_slot ({seq_slot}) out of bounds [0, {})",
+            self.scratch.max_kv_slots
+        );
+        ensure!(
+            n_tokens <= self.scratch.max_batch,
+            "dspark_seed_kv n_tokens ({n_tokens}) exceeds max_batch ({})",
+            self.scratch.max_batch
+        );
         if let Some(ref followers) = self.tp_followers {
             followers.send_all(|| tp4::TpCmd::DsparkSeedKv {
                 seq_slot,
@@ -346,7 +356,7 @@ impl Gb300ModelRunner {
         let local_heads = ds41::NUM_ATTENTION_HEADS / self.tp.world_size;
         let local_o_groups = ds41::O_GROUPS / self.tp.world_size;
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
-            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+            let win_off = m_lid * self.scratch.max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM;
             let mega_lid = count_i32(ds41::NUM_HIDDEN_LAYERS + m_lid);
 
             check_cuda(
@@ -423,7 +433,7 @@ impl Gb300ModelRunner {
             self.ev_join_kv.wait_on(stream)?;
             self.ev_fork_shared.record(stream)?;
             self.ev_fork_shared.wait_on(&self.aux_stream)?;
-            // SAFETY: `win_off` walks the `[3, max_batch, 256, 512]` window KVs of the drafted rows,
+            // SAFETY: `win_off` walks the `[3, max_kv_slots, 256, 512]` window KVs of the drafted rows,
             // so the offset stays inside this layer's allocation.
             let window_kv_ptr = unsafe { dsp.window_kv.as_ptr().add(win_off) };
             check_cuda(
@@ -455,8 +465,8 @@ impl Gb300ModelRunner {
                 "dspark_mla",
             )?;
             check_cuda(
-                if b <= 32 {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 32`).
+                if b <= 64 {
+                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 64`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                             h_a,
@@ -474,7 +484,7 @@ impl Gb300ModelRunner {
                         )
                     }
                 } else {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_bf16` runs on `aux_stream` over live runner buffers (`b > 32`).
+                    // SAFETY: `ds_hc_mixes_sinkhorn_bf16` runs on `aux_stream` over live runner buffers (`b > 64`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_bf16(
                             h_a,
@@ -534,7 +544,7 @@ impl Gb300ModelRunner {
                 },
                 "dspark_wo_b",
             )?;
-            if self.tp.world_size == 4 && (1..=32).contains(&b) {
+            if self.tp.world_size == 4 && (1..=64).contains(&b) {
                 self.ev_join_attn.wait_on(stream)?;
                 // Fused TP=4 P2P AllReduce + hc_post_attn + hc_pre_ffn_norm (+ moe_f16 + act_fp8_aux!).
                 check_cuda(
@@ -659,8 +669,8 @@ impl Gb300ModelRunner {
                 "dspark_shared_w2_aux",
             )?;
             check_cuda(
-                if b <= 32 {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 32`).
+                if b <= 64 {
+                    // SAFETY: `ds_hc_mixes_sinkhorn_fused_bf16` runs on `aux_stream` over live runner buffers (`b <= 64`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                             h_b,
@@ -678,7 +688,7 @@ impl Gb300ModelRunner {
                         )
                     }
                 } else {
-                    // SAFETY: `ds_hc_mixes_sinkhorn_bf16` runs on `aux_stream` over live runner buffers (`b > 32`).
+                    // SAFETY: `ds_hc_mixes_sinkhorn_bf16` runs on `aux_stream` over live runner buffers (`b > 64`).
                     unsafe {
                         ffi::ds_hc_mixes_sinkhorn_bf16(
                             h_b,
@@ -702,7 +712,7 @@ impl Gb300ModelRunner {
             )?;
             self.ev_join_ffn.record(&self.aux_stream)?;
 
-            let use_dspark_router_mega = (2..=32).contains(&b);
+            let use_dspark_router_mega = (2..=64).contains(&b);
             if use_dspark_router_mega {
                 check_cuda(
                     // SAFETY: `ds_dspark_router_megakernel` runs on the step stream over buffers whose
@@ -761,7 +771,7 @@ impl Gb300ModelRunner {
                 )?;
             }
             check_cuda(
-                // SAFETY: for `b <= 32` (`nb <= 16`, `b = nb * block <= 32`), `dspark_hc_post_attn_pre_ffn`
+                // SAFETY: for `b <= 64` (`nb <= 16`, `b = nb * block <= 64`), `dspark_hc_post_attn_pre_ffn`
                 // already wrote `a_f16` (`out_extra=3`) and `ds_dspark_router_megakernel` already
                 // grouped routes into `moe_group_ws`; pass local EP expert count for tight CTA grid!
                 unsafe {
@@ -784,7 +794,7 @@ impl Gb300ModelRunner {
                         },
                         self.scratch.moe_weights.as_ptr(),
                         self.scratch.moe_act.as_ptr().cast_mut(),
-                        if b <= 32 {
+                        if b <= 64 {
                             std::ptr::null_mut()
                         } else {
                             self.scratch.sub_out_f32.as_ptr().cast_mut()
@@ -811,7 +821,7 @@ impl Gb300ModelRunner {
                 dsp.layers[m_lid + 1].attn_norm.as_ptr()
             };
             let out_extra = if is_last { 0 } else { 2 };
-            if self.tp.world_size == 4 && (1..=32).contains(&b) {
+            if self.tp.world_size == 4 && (1..=64).contains(&b) {
                 check_cuda(
                     // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + TP-sharded / EP-owned DSpark partials +
                     // P2P AllReduce + `hc_post_ffn` + next-layer/final `RMSNorm` in 1 launch!
@@ -840,7 +850,7 @@ impl Gb300ModelRunner {
                 )?;
             } else {
                 if self.tp.world_size > 1 {
-                    if b <= 32 {
+                    if b <= 64 {
                         check_cuda(
                             // SAFETY: fuses TP=4 partial `shared_w2` (`sub_out`) + TP-sharded / EP-owned DSpark partials
                             // into ONE BF16 P2P AllReduce (2x less PCIe traffic & 3x fewer barriers at B=5!).
@@ -892,7 +902,7 @@ impl Gb300ModelRunner {
 
                 let (hc_f32_ptr, hc_add_mode, hc_topk_p) = if self.tp.world_size > 1 {
                     (std::ptr::null_mut(), 0, 0)
-                } else if b <= 32 {
+                } else if b <= 64 {
                     (
                         self.scratch.moe_w2_partial_f32.as_ptr().cast_mut(),
                         2,
@@ -989,7 +999,7 @@ impl Gb300ModelRunner {
                         let out_toks = unsafe { dsp.d_out_ids.as_ptr().cast_mut().add((step_j + 1) * nb) };
                         // SAFETY: `step_j * nb < ks_clamped * nb <= max_draft_b`.
                         let rng_u = unsafe { dsp.d_prob_rng_u.as_ptr().add(step_j * nb) };
-                        let save_meta_base = if nb == 1 { 6 + step_j } else { 96 + step_j * nb };
+                        let save_meta_base = if nb == 1 { 6 + step_j } else { 128 + step_j * nb };
                         check_cuda(
                             // SAFETY: TP-sharded Markov bigram add over `[nb, local_vocab]` reads only this rank's
                             // 16.5 MB `markov_head` shard (4x less GDDR7 traffic, 100% bit-exact FP32 math).
@@ -1186,7 +1196,7 @@ impl Gb300ModelRunner {
                                     count_i32(nb),
                                     count_i32(ds41::VOCAB_SIZE),
                                     count_i32(ds41::DSPARK_MARKOV_RANK),
-                                    count_i32(96 + step_j * nb),
+                                    count_i32(128 + step_j * nb),
                                     s,
                                 )
                             },
@@ -1332,6 +1342,21 @@ impl Gb300ModelRunner {
         );
     }
 
+    /// Validate that `seq_slot` lies inside `[0, max_kv_slots)` and `first_tok` inside `[0, VOCAB_SIZE)`.
+    fn validate_draft_item(&self, stage: &str, seq_slot: i32, first_tok: u32) -> Result<()> {
+        ensure!(
+            seq_slot >= 0 && idx_usize(seq_slot) < self.scratch.max_kv_slots,
+            "{stage} seq_slot ({seq_slot}) out of bounds [0, {})",
+            self.scratch.max_kv_slots
+        );
+        ensure!(
+            id_usize(first_tok) < ds41::VOCAB_SIZE,
+            "{stage} first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
+            ds41::VOCAB_SIZE
+        );
+        Ok(())
+    }
+
     /// Generate 5 draft tokens in ONE parallel B=5 DSpark-5 CUDA graph launch!
     ///
     /// # Errors
@@ -1343,11 +1368,7 @@ impl Gb300ModelRunner {
         start_pos: i32,
         first_tok: u32,
     ) -> Result<[u32; 5]> {
-        ensure!(
-            id_usize(first_tok) < ds41::VOCAB_SIZE,
-            "dspark_draft_5 first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
-            ds41::VOCAB_SIZE
-        );
+        self.validate_draft_item("dspark_draft_5", seq_slot, first_tok)?;
         ensure!(self.dspark.is_some(), "dspark not loaded");
         ensure!(
             ds41::DSPARK_BLOCK_SIZE <= self.scratch.max_batch,
@@ -1442,11 +1463,8 @@ impl Gb300ModelRunner {
         ensure!(nb >= 1, "dspark_draft_batch_greedy requires nb >= 1");
         let ks = k_steps.clamp(1, ds41::DSPARK_BLOCK_SIZE);
         let block = super::dspark_batch_block_size(ks);
-        for &(_, _, tok) in items {
-            ensure!(
-                id_usize(tok) < ds41::VOCAB_SIZE,
-                "dspark_draft_batch_greedy first_tok ({tok:#x}) out of vocab bounds"
-            );
+        for &(seq_slot, _, tok) in items {
+            self.validate_draft_item("dspark_draft_batch_greedy", seq_slot, tok)?;
         }
         {
             let dsp = self.dspark.as_ref().context("dspark not loaded")?;
@@ -1535,7 +1553,7 @@ impl Gb300ModelRunner {
     /// Generate `k_steps` (1..=5) probabilistic draft tokens for `nb >= 2` concurrent streams in ONE
     /// batched `DSpark` CUDA graph launch (`b = nb * block`, where `block = (k_steps + 1).min(5)`),
     /// stashing each stream's `k_steps` Markov-augmented draft logits and exact `DsDistMeta` into
-    /// `dsp.draft_logits_batch` and `ws->meta[64..89]`.
+    /// `dsp.draft_logits_batch` and `ws->meta[64..128)`.
     #[expect(
         clippy::too_many_lines,
         reason = "one batched probabilistic draft launch plus its per-stream draft-logits and meta stash"
@@ -1553,14 +1571,12 @@ impl Gb300ModelRunner {
         ensure!(
             stash_base_stream + nb <= super::DSPARK_BATCH_MAX_STREAMS
                 && (stash_base_stream + nb) * ks <= super::DSPARK_BATCH_MAX_DRAFT_LOGITS
-                && nb * ks <= 32,
+                && nb * ks <= super::DSPARK_BATCH_MAX_DRAFT_LOGITS
+                && 128 + nb * ks <= 192,
             "dspark_draft_batch_prob stash bounds exceeded: base={stash_base_stream} nb={nb} ks={ks}"
         );
-        for &(_, _, tok, _, _, _) in items {
-            ensure!(
-                id_usize(tok) < ds41::VOCAB_SIZE,
-                "dspark_draft_batch_prob first_tok ({tok:#x}) out of vocab bounds"
-            );
+        for &(seq_slot, _, tok, _, _, _) in items {
+            self.validate_draft_item("dspark_draft_batch_prob", seq_slot, tok)?;
         }
         {
             let dsp = self.dspark.as_ref().context("dspark not loaded")?;
@@ -1630,7 +1646,7 @@ impl Gb300ModelRunner {
                 self.dspark_mut().draft_batch_prob_graphs.insert(key, graph);
             }
             // Stash each stream's `ks` Markov-augmented draft logit rows (transposing step-major
-            // `[ks, nb, vocab]` -> stream-major `[nb, ks, vocab]`) + transpose meta [96..+nb*ks] -> [64+base*ks..].
+            // `[ks, nb, vocab]` -> stream-major `[nb, ks, vocab]`) + transpose meta [128..+nb*ks] -> [64+base*ks..].
             // Only Rank 0 gathers full logits, computes `DsDistMeta`, and executes rejection sampling.
             if self.tp.rank == 0 {
                 let dsp = self.dspark();
@@ -1659,11 +1675,11 @@ impl Gb300ModelRunner {
                     }
                 }
                 check_cuda(
-                    // SAFETY: `[96..96+nb*ks)` and `[64+stash_base_stream*ks..+nb*ks)` are disjoint within `MB_MAX_ROWS=128`.
+                    // SAFETY: `[128..128+nb*ks)` and `[64+stash_base_stream*ks..+nb*ks)` are disjoint within `MB_MAX_ROWS=192`.
                     unsafe {
                         ffi::ds_dspark_stash_draft_meta_transpose(
                             count_i32(64 + stash_base_stream * ks),
-                            96,
+                            128,
                             count_i32(nb),
                             count_i32(ks),
                             self.stream.raw(),
@@ -1747,11 +1763,7 @@ impl Gb300ModelRunner {
         k_steps: usize,
         stash_batch_idx: Option<usize>,
     ) -> Result<[u32; 5]> {
-        ensure!(
-            id_usize(first_tok) < ds41::VOCAB_SIZE,
-            "dspark_draft_5_prob first_tok ({first_tok:#x}) out of vocab bounds [0, {})",
-            ds41::VOCAB_SIZE
-        );
+        self.validate_draft_item("dspark_draft_k_prob", seq_slot, first_tok)?;
         ensure!(self.dspark.is_some(), "dspark not loaded");
         ensure!(
             ds41::DSPARK_BLOCK_SIZE <= self.scratch.max_batch,
@@ -1810,6 +1822,13 @@ impl Gb300ModelRunner {
                 4 => 4,
                 _ => 5,
             };
+            if let Some(s_idx) = stash_batch_idx {
+                ensure!(
+                    (s_idx + 1).saturating_mul(ks) <= super::DSPARK_BATCH_MAX_DRAFT_LOGITS,
+                    "dspark_draft_k_prob stash_batch_idx={s_idx} ks={ks} exceeds DSPARK_BATCH_MAX_DRAFT_LOGITS ({})",
+                    super::DSPARK_BATCH_MAX_DRAFT_LOGITS
+                );
+            }
             let has_graph = {
                 let dsp = self.dspark();
                 match ks {
@@ -1825,34 +1844,28 @@ impl Gb300ModelRunner {
                 dsp.draft_prob_graph_for(ks).launch(&self.stream)?;
                 if self.tp.rank == 0 && let Some(s_idx) = stash_batch_idx {
                     let vocab = ds41::VOCAB_SIZE;
-                    // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                    // residency this runner holds for the whole step, so every pointer and shape is
-                    // live and no other writer races it.
+                    // SAFETY: `(s_idx + 1) * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS` was validated above.
                     let dst = unsafe {
-                        dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                        dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * ks * vocab)
                     };
                     check_cuda(
-                        // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                        // residency this runner holds for the whole step, so every pointer and shape is
-                        // live and no other writer races it.
+                        // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over live buffers sized for `ks <= 5`.
                         unsafe {
                             ffi::ds_cuda_memcpy_d2d(
                                 dst.cast(),
                                 dsp.draft_logits.as_ptr().cast(),
-                                k_steps * vocab * std::mem::size_of::<f32>(),
+                                ks * vocab * std::mem::size_of::<f32>(),
                                 self.stream.raw(),
                             )
                         },
                         "dspark_batch_save_draft_logits",
                     )?;
                     check_cuda(
-                        // SAFETY: `ds_dspark_stash_draft_meta` runs on the step stream over buffers whose
-                        // residency this runner holds for the whole step, so every pointer and shape is
-                        // live and no other writer races it.
+                        // SAFETY: `64 + (s_idx + 1) * ks <= 128 < MB_MAX_ROWS (192)`.
                         unsafe {
                             ffi::ds_dspark_stash_draft_meta(
-                                count_i32(64 + s_idx * k_steps),
-                                count_i32(k_steps),
+                                count_i32(64 + s_idx * ks),
+                                count_i32(ks),
                                 self.stream.raw(),
                             )
                         },
@@ -1889,34 +1902,28 @@ impl Gb300ModelRunner {
                 if self.tp.rank == 0 && let Some(s_idx) = stash_batch_idx {
                     let dsp = self.dspark();
                     let vocab = ds41::VOCAB_SIZE;
-                    // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                    // residency this runner holds for the whole step, so every pointer and shape is
-                    // live and no other writer races it.
+                    // SAFETY: `(s_idx + 1) * ks <= DSPARK_BATCH_MAX_DRAFT_LOGITS` was validated above.
                     let dst = unsafe {
-                        dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * k_steps * vocab)
+                        dsp.draft_logits_batch.as_ptr().cast_mut().add(s_idx * ks * vocab)
                     };
                     check_cuda(
-                        // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over buffers whose
-                        // residency this runner holds for the whole step, so every pointer and shape is
-                        // live and no other writer races it.
+                        // SAFETY: `ds_cuda_memcpy_d2d` runs on the step stream over live buffers sized for `ks <= 5`.
                         unsafe {
                             ffi::ds_cuda_memcpy_d2d(
                                 dst.cast(),
                                 dsp.draft_logits.as_ptr().cast(),
-                                k_steps * vocab * std::mem::size_of::<f32>(),
+                                ks * vocab * std::mem::size_of::<f32>(),
                                 self.stream.raw(),
                             )
                         },
                         "dspark_batch_save_draft_logits",
                     )?;
                     check_cuda(
-                        // SAFETY: `ds_dspark_stash_draft_meta` runs on the step stream over buffers whose
-                        // residency this runner holds for the whole step, so every pointer and shape is
-                        // live and no other writer races it.
+                        // SAFETY: `64 + (s_idx + 1) * ks <= 128 < MB_MAX_ROWS (192)`.
                         unsafe {
                             ffi::ds_dspark_stash_draft_meta(
-                                count_i32(64 + s_idx * k_steps),
-                                count_i32(k_steps),
+                                count_i32(64 + s_idx * ks),
+                                count_i32(ks),
                                 self.stream.raw(),
                             )
                         },
