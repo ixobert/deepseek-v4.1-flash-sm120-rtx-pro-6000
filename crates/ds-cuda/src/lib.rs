@@ -5753,7 +5753,7 @@ mod tests {
     }
 
     fn assert_p2p_fused_hc_5120_preconditions() {
-        // Verify range guards (`n_tokens == 0`, `n_tokens == 33`, `out_extra == 4`) with valid
+        // Verify range guards (`n_tokens == 0`, `n_tokens == 65`, `out_extra == 4`) with valid
         // non-null device pointers so range checks are tested independently of null checks.
         // SAFETY: device 0 is valid (`dev_count >= 4`).
         check_cuda(unsafe { ffi::ds_cuda_set_device(0) }, "set_device_0").expect("set_device 0");
@@ -5762,7 +5762,7 @@ mod tests {
         let idx_buf = DeviceBuf::<i32>::alloc(16).expect("alloc idx_buf");
         for &(n_tokens, out_extra, label) in &[
             (0i32, 0i32, "n_tokens=0"),
-            (33i32, 0i32, "n_tokens=33"),
+            (65i32, 0i32, "n_tokens=65"),
             (1i32, 4i32, "out_extra=4"),
         ] {
             // SAFETY: invalid range arguments return `cudaErrorInvalidValue` before launching any kernel.
@@ -5842,8 +5842,8 @@ mod tests {
 
         assert_p2p_fused_hc_5120_preconditions();
 
-        // Backbone shapes (`topk=6`): One-Shot (b=1), Two-Shot SYNC_STEPS=false (b=2,5,6), SYNC_STEPS=true (b=12).
-        for &b in &[1usize, 2usize, 5usize, 6usize, 12usize] {
+        // Backbone shapes (`topk=6`): One-Shot (b=1), Two-Shot flat (b=5,6), Two-Shot SMEM (b=2,12,32,48,64).
+        for &b in &[1usize, 2usize, 5usize, 6usize, 12usize, 32usize, 48usize, 64usize] {
             run_p2p_4gpu_fused_hc_5120_case(b, 6);
         }
         // DSpark shape (`b=5, topk=3`):
