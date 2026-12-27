@@ -399,7 +399,12 @@ impl Gb300ModelRunner {
         } else {
             self.scratch.max_seq_len
         };
-        validate_forward_step_inputs(token_ids, pos_ids, self.scratch.max_batch, max_pos_len)?;
+        validate_forward_step_inputs(
+            token_ids,
+            pos_ids,
+            self.scratch.max_batch.min(self.scratch.max_kv_slots),
+            max_pos_len,
+        )?;
         let b = token_ids.len();
         let mut next_tokens = if self.tp.rank == 0 {
             vec![0u32; b]
@@ -640,6 +645,10 @@ impl Gb300ModelRunner {
         clippy::too_many_lines,
         reason = "this is one linear launcher/allocator sequence for the stage, and spliting it would hide the stream order and the sizing invariants that keep it deadlock-free"
     )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "pre-existing internal decode step flag; preserved for TP4 parity"
+    )]
     pub(super) fn forward_real_step_impl(
         &mut self,
         token_ids: &[u32],
@@ -672,6 +681,7 @@ impl Gb300ModelRunner {
             temperatures,
             top_ps,
             self.scratch.max_batch,
+            self.scratch.max_kv_slots,
             self.scratch.max_seq_len,
         )?;
         let b = token_ids.len();
@@ -1136,6 +1146,7 @@ impl Gb300ModelRunner {
             &dummy_temps,
             &dummy_top_ps,
             self.scratch.max_batch,
+            self.scratch.max_kv_slots,
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
@@ -1431,6 +1442,7 @@ impl Gb300ModelRunner {
             &dummy_temps[..b.min(MAX_RUNNER_TOKENS)],
             &dummy_top_ps[..b.min(MAX_RUNNER_TOKENS)],
             self.scratch.max_batch,
+            self.scratch.max_kv_slots,
             self.scratch.max_seq_len,
         )?;
         self.flush_async_prefill()?;
@@ -1666,7 +1678,7 @@ impl Gb300ModelRunner {
             "dspark_main_norm",
         )?;
         for (m_lid, layer) in dsp.layers.iter().enumerate() {
-            let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+            let win_off = m_lid * self.scratch.max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM;
             check_cuda(
                 #[expect(
                     clippy::multiple_unsafe_ops_per_block,

@@ -7085,8 +7085,8 @@ int ds_moe_grouped_mxfp4_forward(
                     dst_add_bf16, sub_out_f32, hidden_dim);
             }
         }
-    } else if (m >= 8 && m <= 32 && hidden_dim == 5120 && inter_dim > 0 && inter_dim <= 2304) {
-        // Medium-Batch Single-Launch Native SM120 Hybrid MoE Decode (B=8..32):
+    } else if (m >= 8 && m <= 64 && hidden_dim == 5120 && inter_dim > 0 && inter_dim <= 2304) {
+        // Medium-Batch Single-Launch Native SM120 Hybrid MoE Decode (B=8..64):
         // - Runs count>=3 FP16 TC and count<=2 BW streamer CONCURRENTLY in 1 launch (zero wave-drain barrier!).
         // - W13: 256t N_TILE=64 (9 N-blocks, 2x s_a reuse, 24 warps/SM, fused BF16->FP16 input).
         // - W2:  256t N_TILE=64 (24 warps/SM, 0-barrier K_BLKS=18 TC + 4-lane BW, direct zero-atomic partials).

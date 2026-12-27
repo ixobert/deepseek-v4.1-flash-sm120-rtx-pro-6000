@@ -7,40 +7,49 @@
 #include <mutex>
 
 // =============================================================================
-// SM120 (RTX PRO 6000 Blackwell sm_120a) Zero-SplitK / Deterministic SplitK=4
+// SM120 (RTX PRO 6000 Blackwell sm_120a) Zero-SplitK / Deterministic SplitK={2,4}
 // Native MXFP8 (E4M3FN x E4M3FN, VEC32_UE8M0 Blackwell 128x4 swizzled scales)
-// Decode GEMM Family for m in [2, 32]
+// Decode GEMM Family for m in [2, 64]
 //
 // Key architectural invariants:
 //   - Native SM120 instruction:
 //       mma.sync.aligned.m16n8k32.row.col.kind::mxf8f6f4.block_scale.scale_vec::1X
 //         .f32.e4m3.e4m3.f32.ue8m0
-//   - N_TILE = 32 (4 warps = 128 threads, 1 warp = 8 N-rows, __launch_bounds__(128, 4)):
-//       * M_TILES = 1 (m in [2, 16]): 3-stage ring-buffered XOR-swizzled SMEM (~18.6 KiB -> 5 CTAs/SM),
-//         1 __syncthreads() per K-tile, 2 full K-tiles (8 KiB B) continuously in flight!
-//       * M_TILES = 2 (m in [17, 32]): 2-stage double-buffered XOR-swizzled SMEM (~16.9 KiB -> 5 CTAs/SM).
+//   - N_TILE = 32 (4 warps = 128 threads, 1 warp = 8 N-rows):
+//       * M_TILES = 1 (m in [ 2, 16]): 3-stage ring-buffered SMEM (19,024 B -> 5 CTAs/SM),
+//         __launch_bounds__(128, 4), 1 __syncthreads()/K-tile, 2 full K-tiles in flight.
+//       * M_TILES = 2 (m in [17, 32]): 2-stage double-buffered SMEM (16,912 B -> 5 CTAs/SM),
+//         __launch_bounds__(128, 4).
+//       * M_TILES = 3 (m in [33, 48]): 2-stage double-buffered SMEM (21,136 B -> 4 CTAs/SM),
+//         __launch_bounds__(128, 4).
+//       * M_TILES = 4 (m in [49, 64]): 2-stage double-buffered SMEM (25,360 B -> 3 CTAs/SM),
+//         __launch_bounds__(128, 3).
 //       * XOR swizzle `col_swz = col ^ (row & 7)` -> 0-way bank conflicts for both cp.async.16 and ldmatrix.x4.
 //   - Blackwell 128x4 scale factor swizzle contiguity:
 //       4 consecutive K-blocks c = cb*4 + {0,1,2,3} occupy 4 contiguous bytes at 4B-aligned
 //       swizzle_sf_idx(r, cb*4, pad_k) with exact +512B stride per K-tile (cb -> cb+1),
 //       loaded asynchronously via cp.async.ca.4 alongside A/B!
+//       For m <= 64, 32 + 16*M_TILES <= 96 <= 128 (at most one 4B cp.async per thread) and pad_m == 128.
 //   - Half-tile tail support (k % 128 == 64, e.g. shared_w2 K=576, k_blks=18, pad_k=20):
 //       Final K-tile copies ONLY cols 0..63 (uint4 cols 0..3) and executes ONLY KB=0,1 (zero OOB!).
-//   - Strictly deterministic in-kernel K_SPLIT=4 reduction (ZERO cublasLt::splitKreduce,
+//   - Strictly deterministic in-kernel K_SPLIT={2,4} reduction (ZERO cublasLt::splitKreduce,
 //     ZERO unordered atomicAdd, 100% CUDA-Graph safe, isolated main/aux workspace slots):
 //       st.global.cg.v2.f32 -> __threadfence() -> __syncthreads() ->
 //       tid==0 atom.global.acq_rel.gpu.add.u32 (last arriver resets counter to 0u) ->
-//       __syncthreads() -> 128-thread fixed-order pairwise ((p0+p1)+(p2+p3)) ld.global.cg.v2.f32 -> BF16.
+//       __syncthreads() -> 128-thread fixed-order reduction (p0+p1 or ((p0+p1)+(p2+p3))) -> BF16.
 // =============================================================================
 
 namespace {
 
+static constexpr int FP8D_MAX_M = 64;
+static constexpr int FP8D_MAX_SPLIT_K = 4;
 static constexpr int FP8D_MAX_SPLIT_TILES = 256;
-static constexpr int FP8D_SPLITK_THRESHOLD = 96; // Use K_SPLIT=4 when total_n_tiles <= 96
-static constexpr int FP8D_NUM_SLOTS = 2;         // 0 = main_stream, 1 = aux_stream
+static constexpr int FP8D_NUM_SLOTS = 2; // 0 = main_stream, 1 = aux_stream
+static constexpr size_t FP8D_PARTIAL_TILE_ELEMS =
+    static_cast<size_t>(FP8D_MAX_M) * 32ULL; // 64 x 32 = 2048 floats (8 KiB)
 
 struct Fp8DecodeWs {
-    float* partials[FP8D_NUM_SLOTS] = {};         // [FP8D_MAX_SPLIT_TILES * 4 * 32 * 32] per slot (4 MiB)
+    float* partials[FP8D_NUM_SLOTS] = {};         // [FP8D_MAX_SPLIT_TILES * 4 * 64 * 32] per slot (8 MiB)
     uint32_t* done_counters[FP8D_NUM_SLOTS] = {}; // [FP8D_MAX_SPLIT_TILES] per slot (1 KiB)
 };
 
@@ -76,7 +85,8 @@ static inline Fp8DecodeWs* try_get_fp8_decode_ws(cudaStream_t st) {
     if (ws != nullptr) return ws;
 
     constexpr size_t kSlotPartialsElems =
-        static_cast<size_t>(FP8D_MAX_SPLIT_TILES) * 4ULL * 32ULL * 32ULL;
+        static_cast<size_t>(FP8D_MAX_SPLIT_TILES) * static_cast<size_t>(FP8D_MAX_SPLIT_K)
+        * FP8D_PARTIAL_TILE_ELEMS;
     constexpr size_t kTotalPartialsBytes =
         static_cast<size_t>(FP8D_NUM_SLOTS) * kSlotPartialsElems * sizeof(float);
     constexpr size_t kSlotCountersElems = static_cast<size_t>(FP8D_MAX_SPLIT_TILES);
@@ -235,14 +245,14 @@ __device__ __forceinline__ void fp8d_st_u32_cg(uint32_t* ptr, uint32_t val) {
 
 template <int M_TILES, int STAGES>
 struct alignas(16) Sm120Fp8DecodeSmem {
-    uint4 s_a[STAGES][M_TILES * 16][8]; // 6,144 B (M1,S3) or 8,192 B (M2,S2)
-    uint4 s_b[STAGES][32][8];           // 12,288 B (M1,S3) or 8,192 B (M2,S2)
+    uint4 s_a[STAGES][M_TILES * 16][8];       // 6,144 B (M1,S3) | 8,192 B (M2,S2) | 12,288 B (M3,S2) | 16,384 B (M4,S2)
+    uint4 s_b[STAGES][32][8];                 // 12,288 B (M1,S3) | 8,192 B (M2..M4,S2)
     uint32_t s_sf[STAGES][32 + M_TILES * 16]; // [0..31] = b_sf, [32..32+16*M_TILES-1] = a_sf
     int s_is_last;
 };
 
 template <int M_TILES, int K_SPLIT>
-__global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
+__global__ void __launch_bounds__(128, (M_TILES <= 3) ? 4 : 3) sm120_mxfp8_decode_gemm_kernel(
     const uint8_t* __restrict__ a_fp8,
     const uint8_t* __restrict__ a_sf,
     const uint8_t* __restrict__ b_fp8,
@@ -255,8 +265,8 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
     int k,
     int c_row_stride,
     int c_batch_stride) {
-    static_assert(M_TILES == 1 || M_TILES == 2, "M_TILES must be 1 or 2");
-    static_assert(K_SPLIT == 1 || K_SPLIT == 4, "K_SPLIT must be 1 or 4");
+    static_assert(M_TILES >= 1 && M_TILES <= 4, "M_TILES must be in 1..4");
+    static_assert(K_SPLIT == 1 || K_SPLIT == 2 || K_SPLIT == 4, "K_SPLIT must be 1, 2, or 4");
     constexpr int STAGES = (M_TILES == 1) ? 3 : 2;
 
     const int n_tile = static_cast<int>(blockIdx.x);
@@ -287,7 +297,7 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
 
     // Batch pointers:
     //   a_fp8 batch stride = m * k
-    //   a_sf  batch stride = pad_m * pad_k = 128 * pad_k (since m <= 32 => pad_m == 128)
+    //   a_sf  batch stride = pad_m * pad_k = 128 * pad_k (since m <= 64 => pad_m == 128)
     //   b_fp8 batch stride = n * k
     //   b_sf  batch stride = n * pad_k (exact when batch == 1 or n % 128 == 0)
     const uint8_t* a_fp8_batch =
@@ -307,23 +317,19 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
     const int ld_col = tid & 7;                // 0..7 (uint4 col)
     const int ld_col_swz = ld_col ^ (ld_row & 7);
 
+    // Keep only single base pointers for B and A plus uniform 16-row stride to minimize
+    // live pointer registers across the K-loop (guarantees 0 spills for M_TILES = 3, 4).
+    const size_t stride16 = static_cast<size_t>(16) * static_cast<size_t>(k);
     const uint8_t* b_base0 =
         b_fp8_batch + static_cast<size_t>(n_base + ld_row) * k + (ld_col << 4);
-    const uint8_t* b_base1 = b_base0 + static_cast<size_t>(16) * k;
-
     const uint8_t* a_base0 = (ld_row < m)
         ? (a_fp8_batch + static_cast<size_t>(ld_row) * k + (ld_col << 4))
         : nullptr;
-    [[maybe_unused]] const uint8_t* a_base1 = (M_TILES == 2 && (ld_row + 16) < m)
-        ? (a_fp8_batch + static_cast<size_t>(ld_row + 16) * k + (ld_col << 4))
-        : nullptr;
-    if constexpr (M_TILES == 1) {
-        (void)a_base1;
-    }
+    [[maybe_unused]] const int a_rem_rows = m - ld_row;
 
     // 4-byte Blackwell swizzled scale factor source pointer:
-    //   warp 0 (tid 0..31)        -> b_sf for N-rows n_base + 0..31
-    //   warp 1 (tid 32..32+16M-1) -> a_sf for M-rows 0..min(m, 16M)-1
+    //   tid 0..31                  -> b_sf for N-rows n_base + 0..31
+    //   tid 32..32+16*M_TILES-1    -> a_sf for M-rows 0..min(m, 16*M_TILES)-1 (<= 95 < 128)
     const uint8_t* sf_base = nullptr;
     if (tid < 32) {
         sf_base = b_sf_batch + fp8d_swizzle_sf_idx(n_base + tid, 0, pad_k);
@@ -339,12 +345,10 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
         const uint4 z4 = make_uint4(0u, 0u, 0u, 0u);
 #pragma unroll
         for (int stg = 0; stg < STAGES; ++stg) {
-            if (ld_row >= m) {
-                sm.s_a[stg][ld_row][ld_col_swz] = z4;
-            }
-            if constexpr (M_TILES == 2) {
-                if (ld_row + 16 >= m) {
-                    sm.s_a[stg][ld_row + 16][ld_col_swz] = z4;
+#pragma unroll
+            for (int mt = 0; mt < M_TILES; ++mt) {
+                if (ld_row + mt * 16 >= m) {
+                    sm.s_a[stg][ld_row + mt * 16][ld_col_swz] = z4;
                 }
             }
         }
@@ -359,14 +363,20 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
     auto issue_full = [&](int cb, int buf) {
         const size_t k_off = static_cast<size_t>(cb) << 7;  // cb * 128 bytes
         const size_t sf_off = static_cast<size_t>(cb) << 9; // cb * 512 bytes
-        fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row][ld_col_swz], b_base0 + k_off);
-        fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row + 16][ld_col_swz], b_base1 + k_off);
+        const uint8_t* b_cur = b_base0 + k_off;
+        fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row][ld_col_swz], b_cur);
+        fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row + 16][ld_col_swz], b_cur + stride16);
         if (a_base0 != nullptr) {
-            fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row][ld_col_swz], a_base0 + k_off);
-        }
-        if constexpr (M_TILES == 2) {
-            if (a_base1 != nullptr) {
-                fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row + 16][ld_col_swz], a_base1 + k_off);
+            const uint8_t* a_cur = a_base0 + k_off;
+            fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row][ld_col_swz], a_cur);
+            if constexpr (M_TILES > 1) {
+#pragma unroll
+                for (int mt = 1; mt < M_TILES; ++mt) {
+                    if (a_rem_rows > mt * 16) {
+                        a_cur += stride16;
+                        fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row + mt * 16][ld_col_swz], a_cur);
+                    }
+                }
             }
         }
         if (sf_base != nullptr) {
@@ -380,14 +390,20 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
         const size_t sf_off = static_cast<size_t>(cb) << 9;
         // Final 64-byte tail (K % 128 == 64): strictly guard ld_col < 4 (zero OOB reads!).
         if (ld_col < 4) {
-            fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row][ld_col_swz], b_base0 + k_off);
-            fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row + 16][ld_col_swz], b_base1 + k_off);
+            const uint8_t* b_cur = b_base0 + k_off;
+            fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row][ld_col_swz], b_cur);
+            fp8d_cp_async_16_cg(&sm.s_b[buf][ld_row + 16][ld_col_swz], b_cur + stride16);
             if (a_base0 != nullptr) {
-                fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row][ld_col_swz], a_base0 + k_off);
-            }
-            if constexpr (M_TILES == 2) {
-                if (a_base1 != nullptr) {
-                    fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row + 16][ld_col_swz], a_base1 + k_off);
+                const uint8_t* a_cur = a_base0 + k_off;
+                fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row][ld_col_swz], a_cur);
+                if constexpr (M_TILES > 1) {
+#pragma unroll
+                    for (int mt = 1; mt < M_TILES; ++mt) {
+                        if (a_rem_rows > mt * 16) {
+                            a_cur += stride16;
+                            fp8d_cp_async_16_ca(&sm.s_a[buf][ld_row + mt * 16][ld_col_swz], a_cur);
+                        }
+                    }
                 }
             }
         }
@@ -407,6 +423,7 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
     const int a_lcol_0 = (lane >> 4) ^ (a_lrow & 7);
     const int b_lrow = n_warp_base + (lane & 7);
     const int b_lcol_01 = (lane >> 3) ^ (lane & 7);
+    const int a_sf_off = 32 + (c_in_r << 3) + r_in_w;
 
     float d[M_TILES][4];
 #pragma unroll
@@ -422,9 +439,7 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
         uint32_t sfa[M_TILES];
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
-            const int a_sf_base = 32 + mt * 16;
-            sfa[mt] = (c_in_r == 0) ? sm.s_sf[cur][a_sf_base + r_in_w]
-                    : ((c_in_r == 1) ? sm.s_sf[cur][a_sf_base + 8 + r_in_w] : 0x7f7f7f7fu);
+            sfa[mt] = (c_in_r < 2) ? sm.s_sf[cur][a_sf_off + mt * 16] : 0x7f7f7f7fu;
         }
 
         uint32_t b0, b1, b2, b3;
@@ -472,9 +487,7 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
         uint32_t sfa[M_TILES];
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
-            const int a_sf_base = 32 + mt * 16;
-            uint32_t raw = (c_in_r == 0) ? sm.s_sf[cur][a_sf_base + r_in_w]
-                         : ((c_in_r == 1) ? sm.s_sf[cur][a_sf_base + 8 + r_in_w] : 0x7f7f7f7fu);
+            uint32_t raw = (c_in_r < 2) ? sm.s_sf[cur][a_sf_off + mt * 16] : 0x7f7f7f7fu;
             sfa[mt] = (raw & 0x0000FFFFu) | 0x7f7f0000u;
         }
 
@@ -551,7 +564,7 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
             }
         }
     } else {
-        // 2-stage double buffer (M_TILES == 2): ~16.9 KiB SMEM -> 5 CTAs/SM!
+        // 2-stage double buffer (M_TILES in {2, 3, 4}): 16.9..25.4 KB SMEM -> 3..5 CTAs/SM!
 #pragma unroll 1
         for (int it = 0; it < n_full; ++it) {
             const int cur = it & 1;
@@ -586,8 +599,8 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
     }
 
     // Epilogue:
-    //   K_SPLIT == 1 -> direct 32-bit __nv_bfloat162 stores to c_bf16.
-    //   K_SPLIT == 4 -> strictly deterministic in-kernel last-arriver reduction via L2 (cg).
+    //   K_SPLIT == 1     -> direct 32-bit __nv_bfloat162 stores to c_bf16.
+    //   K_SPLIT in {2,4} -> strictly deterministic in-kernel last-arriver reduction via L2 (cg).
     const size_t c_batch_off =
         static_cast<size_t>(batch_idx) * static_cast<size_t>(c_batch_stride) + static_cast<size_t>(n_base);
     if constexpr (K_SPLIT == 1) {
@@ -611,7 +624,8 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
     } else {
         const int tile_linear = batch_idx * n_tiles_per_batch + n_tile;
         const int n_loc = n_warp_base + (c_in_r << 1);
-        float* p_dst = partials + static_cast<size_t>(tile_linear * K_SPLIT + k_split) * 1024ULL;
+        float* p_dst =
+            partials + static_cast<size_t>(tile_linear * K_SPLIT + k_split) * FP8D_PARTIAL_TILE_ELEMS;
 #pragma unroll
         for (int mt = 0; mt < M_TILES; ++mt) {
             const int m0 = mt * 16 + r_in_w;
@@ -641,22 +655,79 @@ __global__ void __launch_bounds__(128, 4) sm120_mxfp8_decode_gemm_kernel(
 
         if (sm.s_is_last) {
             // 16 consecutive threads per row x 2 floats/thread = 128B coalesced L2 read + 64B BF16 store!
-            const float* p_tile = partials + static_cast<size_t>(tile_linear * K_SPLIT) * 1024ULL;
+            const float* p_tile =
+                partials + static_cast<size_t>(tile_linear * K_SPLIT) * FP8D_PARTIAL_TILE_ELEMS;
             const int col2 = (tid & 15) << 1; // 0, 2, ..., 30
             const int row0 = tid >> 4;        // 0..7
             for (int r = row0; r < m; r += 8) {
                 const int off = r * 32 + col2;
-                float2 p0 = fp8d_ld_f32x2_cg(p_tile + 0 * 1024 + off);
-                float2 p1 = fp8d_ld_f32x2_cg(p_tile + 1 * 1024 + off);
-                float2 p2 = fp8d_ld_f32x2_cg(p_tile + 2 * 1024 + off);
-                float2 p3 = fp8d_ld_f32x2_cg(p_tile + 3 * 1024 + off);
-                // Strictly deterministic IEEE-754 pairwise reduction order across k_split = 0..3:
-                float s0 = __fadd_rn(__fadd_rn(p0.x, p1.x), __fadd_rn(p2.x, p3.x));
-                float s1 = __fadd_rn(__fadd_rn(p0.y, p1.y), __fadd_rn(p2.y, p3.y));
+                float s0, s1;
+                if constexpr (K_SPLIT == 2) {
+                    float2 p0 = fp8d_ld_f32x2_cg(p_tile + 0 * FP8D_PARTIAL_TILE_ELEMS + off);
+                    float2 p1 = fp8d_ld_f32x2_cg(p_tile + 1 * FP8D_PARTIAL_TILE_ELEMS + off);
+                    // Strictly deterministic IEEE-754 reduction order across k_split = 0..1:
+                    s0 = __fadd_rn(p0.x, p1.x);
+                    s1 = __fadd_rn(p0.y, p1.y);
+                } else {
+                    static_assert(K_SPLIT == 4, "K_SPLIT must be 2 or 4 in split-K epilogue");
+                    float2 p0 = fp8d_ld_f32x2_cg(p_tile + 0 * FP8D_PARTIAL_TILE_ELEMS + off);
+                    float2 p1 = fp8d_ld_f32x2_cg(p_tile + 1 * FP8D_PARTIAL_TILE_ELEMS + off);
+                    float2 p2 = fp8d_ld_f32x2_cg(p_tile + 2 * FP8D_PARTIAL_TILE_ELEMS + off);
+                    float2 p3 = fp8d_ld_f32x2_cg(p_tile + 3 * FP8D_PARTIAL_TILE_ELEMS + off);
+                    // Strictly deterministic IEEE-754 pairwise reduction order across k_split = 0..3:
+                    s0 = __fadd_rn(__fadd_rn(p0.x, p1.x), __fadd_rn(p2.x, p3.x));
+                    s1 = __fadd_rn(__fadd_rn(p0.y, p1.y), __fadd_rn(p2.y, p3.y));
+                }
                 uint16_t* dst = c_bf16 + static_cast<size_t>(r) * c_row_stride + c_batch_off + col2;
                 *reinterpret_cast<__nv_bfloat162*>(dst) = __floats2bfloat162_rn(s0, s1);
             }
         }
+    }
+}
+
+static inline int choose_k_split(int64_t total_n_tiles, int k_tiles, bool has_half, bool has_ws) {
+    if (has_half || !has_ws || total_n_tiles > FP8D_MAX_SPLIT_TILES) {
+        return 1;
+    }
+    if (total_n_tiles <= 96 && k_tiles >= 20) {
+        return 4;
+    }
+    return 1;
+}
+
+template <int M_TILES>
+static inline void launch_m_tiles(
+    int k_split,
+    int n_tiles_per_batch,
+    int batch_count,
+    const uint8_t* a_fp8,
+    const uint8_t* a_sf_swizzled,
+    const uint8_t* b_fp8,
+    const uint8_t* b_sf_swizzled,
+    uint16_t* c_bf16,
+    float* partials,
+    uint32_t* done_counters,
+    int m,
+    int n,
+    int k,
+    int c_row_stride,
+    int c_batch_stride,
+    cudaStream_t st) {
+    if (k_split == 4) {
+        dim3 grid(n_tiles_per_batch, 4, batch_count);
+        sm120_mxfp8_decode_gemm_kernel<M_TILES, 4><<<grid, 128, 0, st>>>(
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            partials, done_counters, m, n, k, c_row_stride, c_batch_stride);
+    } else if (k_split == 2) {
+        dim3 grid(n_tiles_per_batch, 2, batch_count);
+        sm120_mxfp8_decode_gemm_kernel<M_TILES, 2><<<grid, 128, 0, st>>>(
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            partials, done_counters, m, n, k, c_row_stride, c_batch_stride);
+    } else {
+        dim3 grid(n_tiles_per_batch, 1, batch_count);
+        sm120_mxfp8_decode_gemm_kernel<M_TILES, 1><<<grid, 128, 0, st>>>(
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            nullptr, nullptr, m, n, k, c_row_stride, c_batch_stride);
     }
 }
 
@@ -675,11 +746,11 @@ static int launch_sm120_mxfp8_decode_impl(
     int use_aux,
     ds_stream_t stream) {
     if (fp8_decode_disabled()) return -1;
-    if (m < 2 || m > 32) return -1;
-    if (batch_count < 1 || n <= 0 || k < 128) return -1;
+    if (m < 2 || m > FP8D_MAX_M) return -1;
+    if (batch_count < 1 || batch_count > 65535 || n <= 0 || k < 128) return -1;
     if ((n & 31) != 0 || (k & 63) != 0) return -1;
     if (batch_count > 1 && (n & 127) != 0) return -1;
-    if ((c_row_stride & 1) != 0 || (c_batch_stride & 1) != 0) return -1;
+    if (c_row_stride < n || c_batch_stride < 0 || (c_row_stride & 1) != 0 || (c_batch_stride & 1) != 0) return -1;
     if (a_fp8 == nullptr || a_sf_swizzled == nullptr || b_fp8 == nullptr
         || b_sf_swizzled == nullptr || c_bf16 == nullptr) {
         return -1;
@@ -694,51 +765,42 @@ static int launch_sm120_mxfp8_decode_impl(
 
     auto st = static_cast<cudaStream_t>(stream);
     // Warm workspace eagerly on any non-capture call (even K_SPLIT==1) so future captured
-    // K_SPLIT==4 launches always observe a ready, zeroed done_counters buffer.
+    // K_SPLIT={2,4} launches always observe a ready, zeroed done_counters buffer.
     Fp8DecodeWs* ws = try_get_fp8_decode_ws(st);
 
     const int n_tiles_per_batch = n >> 5;
     const int64_t total_n_tiles_64 =
         static_cast<int64_t>(batch_count) * static_cast<int64_t>(n_tiles_per_batch);
     if (total_n_tiles_64 <= 0 || total_n_tiles_64 > INT32_MAX) return -1;
-    const bool want_splitk4 = (total_n_tiles_64 <= FP8D_SPLITK_THRESHOLD)
-        && (total_n_tiles_64 <= FP8D_MAX_SPLIT_TILES)
-        && ((k & 127) == 0)
-        && ((k >> 7) >= 4);
 
-    if (want_splitk4 && ws == nullptr) {
-        // Workspace unavailable during stream capture: cleanly fall back to cuBLASLt.
-        return -1;
-    }
+    const int k_tiles = k >> 7;
+    const bool has_half = (k & 127) != 0;
+    const int k_split = choose_k_split(total_n_tiles_64, k_tiles, has_half, ws != nullptr);
 
     const int slot = (use_aux != 0) ? 1 : 0;
-    float* partials = (want_splitk4 && ws != nullptr) ? ws->partials[slot] : nullptr;
-    uint32_t* done_counters = (want_splitk4 && ws != nullptr) ? ws->done_counters[slot] : nullptr;
+    float* partials = (k_split > 1 && ws != nullptr) ? ws->partials[slot] : nullptr;
+    uint32_t* done_counters = (k_split > 1 && ws != nullptr) ? ws->done_counters[slot] : nullptr;
 
     if (m <= 16) {
-        if (want_splitk4) {
-            dim3 grid(n_tiles_per_batch, 4, batch_count);
-            sm120_mxfp8_decode_gemm_kernel<1, 4><<<grid, 128, 0, st>>>(
-                a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
-                partials, done_counters, m, n, k, c_row_stride, c_batch_stride);
-        } else {
-            dim3 grid(n_tiles_per_batch, 1, batch_count);
-            sm120_mxfp8_decode_gemm_kernel<1, 1><<<grid, 128, 0, st>>>(
-                a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
-                nullptr, nullptr, m, n, k, c_row_stride, c_batch_stride);
-        }
+        launch_m_tiles<1>(
+            k_split, n_tiles_per_batch, batch_count,
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            partials, done_counters, m, n, k, c_row_stride, c_batch_stride, st);
+    } else if (m <= 32) {
+        launch_m_tiles<2>(
+            k_split, n_tiles_per_batch, batch_count,
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            partials, done_counters, m, n, k, c_row_stride, c_batch_stride, st);
+    } else if (m <= 48) {
+        launch_m_tiles<3>(
+            k_split, n_tiles_per_batch, batch_count,
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            partials, done_counters, m, n, k, c_row_stride, c_batch_stride, st);
     } else {
-        if (want_splitk4) {
-            dim3 grid(n_tiles_per_batch, 4, batch_count);
-            sm120_mxfp8_decode_gemm_kernel<2, 4><<<grid, 128, 0, st>>>(
-                a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
-                partials, done_counters, m, n, k, c_row_stride, c_batch_stride);
-        } else {
-            dim3 grid(n_tiles_per_batch, 1, batch_count);
-            sm120_mxfp8_decode_gemm_kernel<2, 1><<<grid, 128, 0, st>>>(
-                a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
-                nullptr, nullptr, m, n, k, c_row_stride, c_batch_stride);
-        }
+        launch_m_tiles<4>(
+            k_split, n_tiles_per_batch, batch_count,
+            a_fp8, a_sf_swizzled, b_fp8, b_sf_swizzled, c_bf16,
+            partials, done_counters, m, n, k, c_row_stride, c_batch_stride, st);
     }
     return static_cast<int>(cudaGetLastError());
 }

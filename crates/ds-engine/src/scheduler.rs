@@ -490,11 +490,12 @@ impl EngineHandle {
         let metrics_thread = Arc::clone(&metrics);
         let max_batch = max_num_seqs.max(1);
         // Decouple active concurrent KV slots (`max_batch`, e.g. 16) from DSpark verify scratch
-        // token capacity (`runner_max_batch`, >= 32 for Gb300Full) so C=1..16 specialist mode keeps
-        // full batched DSpark verification (up to 32 verify tokens/step) while only prefaulting
-        // & admitting `max_batch` KV slots in GDDR7.
+        // token capacity (`runner_max_batch`, default >= 48 for Gb300Full, overridable via
+        // `DS_VERIFY_MAX_BATCH` in `max_batch..=MAX_RUNNER_TOKENS`) so C=1..16 specialist mode
+        // gets deep batched DSpark verification (`B <= 48/64`) while allocating & prefaulting
+        // only `max_batch` KV slots in GDDR7.
         let runner_max_batch = if matches!(mode, EngineMode::Gb300Full) {
-            max_batch.max(32)
+            configured_verify_max_batch(max_batch)
         } else {
             max_batch
         };
@@ -1736,15 +1737,19 @@ impl EngineHandle {
                                 }
 
                                 // Batched multi-stream exact DSpark speculative decode across
-                                // `B in 2..=16` (`total_toks <= 32` when `runner_max_batch >= 32`:
-                                //  B=2..5 -> k=5, B=6 -> k=4, B=7..8 -> k=3, B=9..10 -> k=2,
-                                //  B=11..16 -> k=1; falls back to `B in 2..=6` for `runner_max_batch < 32`).
+                                // `B in 2..=16` (scaled by `runner_max_batch`: 64 -> C=2..10 k=5,
+                                // C=11..12 k=4, C=13..16 k=3; 48 -> C=2..8 k=5, C=9 k=4,
+                                // C=10..11 k=3, C=12..16 k=2; 32 -> C=2..5 k=5 .. C=11..16 k=1;
+                                // optionally capped via `DS_DSPARK_BATCH_K_MAX`).
                                 let nb = decode_indices.len();
                                 if !any_constrained
                                     && r.has_dspark()
                                     && nb <= dspark_batch_max_streams
                                     && let Some(k_drafts) =
-                                        super::model::dspark_batch_k_drafts(nb, runner_max_batch)
+                                        super::model::dspark_batch_k_drafts(
+                                            nb,
+                                            runner_max_batch,
+                                        )
                                 {
                                     let all_eligible = decode_indices.iter().all(|&idx| {
                                         let s = &active[idx];
@@ -1903,8 +1908,11 @@ impl EngineHandle {
                                 } else if !r.has_dspark() {
                                     Some("no_dspark")
                                 } else if nb > dspark_batch_max_streams
-                                    || super::model::dspark_batch_k_drafts(nb, runner_max_batch)
-                                        .is_none()
+                                    || super::model::dspark_batch_k_drafts(
+                                        nb,
+                                        runner_max_batch,
+                                    )
+                                    .is_none()
                                 {
                                     Some("batch_gt_dspark_max")
                                 } else if trace_dspark_synced < nb {
@@ -2817,6 +2825,34 @@ fn configured_host_mem_floor_bytes() -> u64 {
         }
         HOST_MEM_AVAILABLE_FLOOR_BYTES
     })
+}
+
+/// Default `DSpark` verify scratch token budget for `Gb300Full` (`64` tokens/step lifts
+/// batched `DSpark` to `C=2..=5 k=5`, `C=6 k=4`, `C=7..=16 k=3` while keeping
+/// per-KV-slot VRAM decoupled at `max_num_seqs`).
+const DEFAULT_VERIFY_MAX_BATCH: usize = 64;
+
+/// Resolve the `Gb300Full` verify scratch token budget from an optional `DS_VERIFY_MAX_BATCH`
+/// string (defaults to `max_batch.max(DEFAULT_VERIFY_MAX_BATCH)`, clamped to
+/// `max_batch..=MAX_RUNNER_TOKENS`). Values with `max_batch >= MAX_RUNNER_TOKENS` pass through
+/// untouched so the caller's explicit `ensure!(runner_max_batch <= MAX_RUNNER_TOKENS)` reports
+/// the error cleanly without panicking.
+#[inline]
+fn parse_verify_max_batch(raw: Option<&str>, max_batch: usize) -> usize {
+    let floor = max_batch.max(16);
+    if floor >= MAX_RUNNER_TOKENS {
+        return floor;
+    }
+    let default_val = DEFAULT_VERIFY_MAX_BATCH.clamp(floor, MAX_RUNNER_TOKENS);
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
+        .map_or(default_val, |v| v.clamp(floor, MAX_RUNNER_TOKENS))
+}
+
+/// Read optional `DS_VERIFY_MAX_BATCH` for `Gb300Full` A/B benchmarking (`32` / `48` / `64`).
+#[inline]
+fn configured_verify_max_batch(max_batch: usize) -> usize {
+    let env_val = std::env::var("DS_VERIFY_MAX_BATCH").ok();
+    parse_verify_max_batch(env_val.as_deref(), max_batch)
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -4994,6 +5030,60 @@ mod tests {
             parse_meminfo_available_bytes("MemTotal: 1024 kB\n"),
             None,
             "missing MemAvailable line must return None"
+        );
+    }
+
+    #[test]
+    fn test_parse_verify_max_batch() {
+        assert_eq!(
+            parse_verify_max_batch(None, 16),
+            64,
+            "default Gb300Full verify_max_batch at max_num_seqs=16 must be 64"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("32"), 16),
+            32,
+            "DS_VERIFY_MAX_BATCH=32 must select 32"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some(" 48 "), 16),
+            48,
+            "DS_VERIFY_MAX_BATCH=48 must select 48"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("64"), 16),
+            64,
+            "DS_VERIFY_MAX_BATCH=64 must select 64"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("8"), 8),
+            16,
+            "DS_VERIFY_MAX_BATCH below 16 must clamp up to 16 matching load_full_rank_shard"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("8"), 16),
+            16,
+            "DS_VERIFY_MAX_BATCH below max_num_seqs must clamp up to max_num_seqs"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("128"), 16),
+            MAX_RUNNER_TOKENS,
+            "DS_VERIFY_MAX_BATCH above MAX_RUNNER_TOKENS must clamp to MAX_RUNNER_TOKENS"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("invalid"), 16),
+            64,
+            "unparseable DS_VERIFY_MAX_BATCH must fall back to default 64"
+        );
+        assert_eq!(
+            parse_verify_max_batch(None, 64),
+            64,
+            "max_num_seqs=64 must keep runner_max_batch=64"
+        );
+        assert_eq!(
+            parse_verify_max_batch(Some("32"), 80),
+            80,
+            "max_num_seqs > MAX_RUNNER_TOKENS must pass through without panicking so ensure! fails cleanly"
         );
     }
 }

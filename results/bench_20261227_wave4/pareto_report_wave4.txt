@@ -1,0 +1,435 @@
+
+================================================================================================
+1. C=1 Greedy Decode (B=6 warm graph, short ctx)  [p1_c1_decode.sqlite]
+================================================================================================
+Rank-0 GPU Span: 627.7 ms | Union Busy: 2.0 ms (0.3%) | Sum Kernels: 2.0 ms (overlap=1.00x) | Kernels: 272 (eager=272, graphed=0) | Memcpy: 0.0 ms (0) | Memset: 0.0 ms (0) | cudaGraphLaunch API calls: 536
+Top Rank-0 Streams: st68=2.0ms(272)
+
+--- ALL RANK-0 KERNELS (n=272, sum_kern=2.03ms, union_busy=2.03ms, span=627.72ms) ---
+  [Category Breakdown]
+    Engram GPU Cache / Wait            |     2.03 ms | 100.0% |    272 calls | avg=    7.4 us
+  [Top 18 Kernels]
+    <unnamed>::engram_cache_gather_dequant_bf16_kernel             |     1.65 ms |  81.2% |   136x | avg=   12.1 us | Engram GPU Cache
+    <unnamed>::engram_cache_insert_kernel                          |     0.38 ms |  18.8% |   136x | avg=    2.8 us | Engram GPU Cache
+
+================================================================================================
+2A. C=8 Decode (6K warm prefix, eager + warm graphs)  [p2a_c8_decode.sqlite]
+================================================================================================
+Rank-0 GPU Span: 1810.3 ms | Union Busy: 157.0 ms (8.7%) | Sum Kernels: 179.5 ms (overlap=1.14x) | Kernels: 10504 (eager=10504, graphed=0) | Memcpy: 3.4 ms (2437) | Memset: 0.0 ms (0) | cudaGraphLaunch API calls: 664
+Top Rank-0 Streams: st54=147.7ms(7805), st56=26.5ms(2359), st68=5.0ms(340)
+
+--- ALL RANK-0 KERNELS (n=10504, sum_kern=179.55ms, union_busy=153.63ms, span=1810.34ms) ---
+  [Category Breakdown]
+    Routed MoE MXFP4 (W13+W2+Prep)     |    70.11 ms |  39.0% |   1534 calls | avg=   45.7 us
+    P2P AllReduce / Barrier            |    36.68 ms |  20.4% |    829 calls | avg=   44.2 us
+    Dense FP8/MXFP8/BF16 GEMMs         |    26.05 ms |  14.5% |   3400 calls | avg=    7.7 us
+    HC / Norm / RoPE / Megakernel      |    22.89 ms |  12.7% |   1888 calls | avg=   12.1 us
+    MLA Attention (NVFP4+Win+KV)       |     9.62 ms |   5.4% |   1139 calls | avg=    8.4 us
+    DSpark / Sampling / Argmax         |     6.67 ms |   3.7% |   1074 calls | avg=    6.2 us
+    Engram GPU Cache / Wait            |     5.04 ms |   2.8% |    356 calls | avg=   14.2 us
+    Lightning Indexer (MXFP4+TopK)     |     2.41 ms |   1.3% |    235 calls | avg=   10.3 us
+    Other / Misc                       |     0.08 ms |   0.0% |     49 calls | avg=    1.6 us
+  [Top 18 Kernels]
+    moe_grouped_w13_swiglu_sm120_decode_kernel<                    |    32.51 ms |  18.1% |   298x | avg=  109.1 us | Routed MoE MXFP4
+    p2p_allreduce_twoshot_hc_5120_kernel<                          |    20.58 ms |  11.5% |   504x | avg=   40.8 us | P2P AllReduce / 
+    moe_grouped_w2_sm120_decode_kernel<                            |    17.39 ms |   9.7% |   298x | avg=   58.4 us | Routed MoE MXFP4
+    hc_mixes_sinkhorn_fused_32_tc_kernel                           |    17.10 ms |   9.5% |   516x | avg=   33.1 us | HC / Norm / RoPE
+    moe_prefill_w13_swiglu_sm120_kernel                            |     6.75 ms |   3.8% |    40x | avg=  168.6 us | Routed MoE MXFP4
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)2, (int)1>(const u... |     5.66 ms |   3.2% |   691x | avg=    8.2 us | Dense FP8/MXFP8/
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)2, (int)4>(const u... |     5.56 ms |   3.1% |   651x | avg=    8.5 us | Dense FP8/MXFP8/
+    p2p_allreduce_twoshot_flat_hc_5120_kernel<                     |     4.83 ms |   2.7% |   156x | avg=   31.0 us | P2P AllReduce / 
+    p2p_allreduce_twoshot_f32_kernel<                              |     4.70 ms |   2.6% |    40x | avg=  117.5 us | P2P AllReduce / 
+    sparse_mla_tc_splitkv_stage1_kernel<                           |     4.51 ms |   2.5% |   338x | avg=   13.3 us | MLA Attention (N
+    <unnamed>::engram_cache_gather_dequant_bf16_prefill_kernel     |     4.31 ms |   2.4% |   160x | avg=   27.0 us | Engram GPU Cache
+    moe_gate_topk_group_1024_kernel                                |     3.44 ms |   1.9% |   280x | avg=   12.3 us | Routed MoE MXFP4
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)1, (int)1>(const u... |     3.35 ms |   1.9% |   411x | avg=    8.1 us | Dense FP8/MXFP8/
+    moe_prefill_w2_sm120_kernel                                    |     3.28 ms |   1.8% |    40x | avg=   82.0 us | Routed MoE MXFP4
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)1, (int)4>(const u... |     2.97 ms |   1.7% |   387x | avg=    7.7 us | Dense FP8/MXFP8/
+    p2p_allreduce_twoshot_bf16_kernel<                             |     2.79 ms |   1.6% |    40x | avg=   69.6 us | P2P AllReduce / 
+    p2p_gather_logits_rank0_f32_kernel<                            |     2.67 ms |   1.5% |    35x | avg=   76.4 us | P2P AllReduce / 
+    sparse_mla_tc_fused_kernel<                                    |     2.67 ms |   1.5% |    38x | avg=   70.4 us | MLA Attention (N
+
+================================================================================================
+2B. C=16 Decode (6K warm prefix, eager + warm graphs)  [p2b_c16_decode.sqlite]
+================================================================================================
+Rank-0 GPU Span: 2673.3 ms | Union Busy: 218.0 ms (8.2%) | Sum Kernels: 241.2 ms (overlap=1.11x) | Kernels: 11485 (eager=11485, graphed=0) | Memcpy: 5.0 ms (4657) | Memset: 0.0 ms (0) | cudaGraphLaunch API calls: 780
+Top Rank-0 Streams: st54=200.6ms(8408), st56=29.1ms(2679), st68=11.2ms(398)
+
+--- ALL RANK-0 KERNELS (n=11485, sum_kern=241.24ms, union_busy=212.97ms, span=2673.29ms) ---
+  [Category Breakdown]
+    Routed MoE MXFP4 (W13+W2+Prep)     |    97.28 ms |  40.3% |   1654 calls | avg=   58.8 us
+    P2P AllReduce / Barrier            |    50.67 ms |  21.0% |    900 calls | avg=   56.3 us
+    Dense FP8/MXFP8/BF16 GEMMs         |    33.95 ms |  14.1% |   3743 calls | avg=    9.1 us
+    HC / Norm / RoPE / Megakernel      |    23.89 ms |   9.9% |   2074 calls | avg=   11.5 us
+    MLA Attention (NVFP4+Win+KV)       |    12.63 ms |   5.2% |   1264 calls | avg=   10.0 us
+    Engram GPU Cache / Wait            |    11.29 ms |   4.7% |    416 calls | avg=   27.1 us
+    DSpark / Sampling / Argmax         |     8.36 ms |   3.5% |   1123 calls | avg=    7.4 us
+    Lightning Indexer (MXFP4+TopK)     |     3.00 ms |   1.2% |    260 calls | avg=   11.5 us
+    Other / Misc                       |     0.16 ms |   0.1% |     51 calls | avg=    3.1 us
+  [Top 18 Kernels]
+    moe_grouped_w13_swiglu_sm120_decode_kernel<                    |    46.14 ms |  19.1% |   295x | avg=  156.4 us | Routed MoE MXFP4
+    p2p_allreduce_twoshot_hc_5120_kernel<                          |    26.17 ms |  10.8% |   576x | avg=   45.4 us | P2P AllReduce / 
+    moe_grouped_w2_sm120_decode_kernel<                            |    24.29 ms |  10.1% |   295x | avg=   82.3 us | Routed MoE MXFP4
+    hc_mixes_sinkhorn_fused_32_tc_kernel                           |    16.44 ms |   6.8% |   590x | avg=   27.9 us | HC / Norm / RoPE
+    <unnamed>::engram_cache_gather_dequant_bf16_prefill_kernel     |    10.00 ms |   4.1% |   164x | avg=   61.0 us | Engram GPU Cache
+    p2p_allreduce_twoshot_f32_kernel<                              |     9.85 ms |   4.1% |    40x | avg=  246.3 us | P2P AllReduce / 
+    moe_prefill_w13_swiglu_sm120_kernel                            |     8.02 ms |   3.3% |    40x | avg=  200.5 us | Routed MoE MXFP4
+    sparse_mla_tc_splitkv_stage1_kernel<                           |     6.74 ms |   2.8% |   378x | avg=   17.8 us | MLA Attention (N
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)1, (int)1>(const u... |     5.39 ms |   2.2% |   533x | avg=   10.1 us | Dense FP8/MXFP8/
+    p2p_allreduce_twoshot_bf16_kernel<                             |     5.38 ms |   2.2% |    40x | avg=  134.6 us | P2P AllReduce / 
+    p2p_gather_logits_rank0_f32_kernel<                            |     4.69 ms |   1.9% |    30x | avg=  156.2 us | P2P AllReduce / 
+    moe_gate_topk_group_1024_kernel                                |     4.67 ms |   1.9% |   280x | avg=   16.7 us | Routed MoE MXFP4
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)4, (int)4>(const u... |     4.35 ms |   1.8% |   396x | avg=   11.0 us | Dense FP8/MXFP8/
+    moe_prefill_w2_sm120_kernel                                    |     4.17 ms |   1.7% |    40x | avg=  104.1 us | Routed MoE MXFP4
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)4, (int)1>(const u... |     4.16 ms |   1.7% |   420x | avg=    9.9 us | Dense FP8/MXFP8/
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<(int)1, (int)4>(const u... |     3.92 ms |   1.6% |   501x | avg=    7.8 us | Dense FP8/MXFP8/
+    moe_grouped_w13_swiglu_bf_stream_kernel<                       |     3.89 ms |   1.6% |    83x | avg=   46.9 us | Routed MoE MXFP4
+    p2p_allreduce_twoshot_flat_hc_5120_kernel<                     |     3.18 ms |   1.3% |   162x | avg=   19.6 us | P2P AllReduce / 
+
+================================================================================================
+3. 64K Cold Prefill (k=8192 micro-batched, 100% eager)  [p3_64k_prefill.sqlite]
+================================================================================================
+Rank-0 GPU Span: 4447.4 ms | Union Busy: 3877.2 ms (87.2%) | Sum Kernels: 6982.3 ms (overlap=1.80x) | Kernels: 19189 (eager=19189, graphed=0) | Memcpy: 63.1 ms (6253) | Memset: 1.7 ms (561) | cudaGraphLaunch API calls: 20
+Top Rank-0 Streams: st54=3480.0ms(2714), st55=2970.2ms(13928), st69=351.6ms(30), st56=154.0ms(2503), st68=7.5ms(14)
+
+--- ALL RANK-0 KERNELS (n=19189, sum_kern=6982.28ms, union_busy=3875.27ms, span=4447.35ms) ---
+  [Category Breakdown]
+    P2P AllReduce / Barrier            |  3454.91 ms |  49.5% |   1913 calls | avg= 1806.0 us
+    Routed MoE MXFP4 (W13+W2+Prep)     |  1251.68 ms |  17.9% |   3510 calls | avg=  356.6 us
+    Dense FP8/MXFP8/BF16 GEMMs         |   666.96 ms |   9.6% |   6080 calls | avg=  109.7 us
+    HC / Norm / RoPE / Megakernel      |   618.53 ms |   8.9% |   5416 calls | avg=  114.2 us
+    MLA Attention (NVFP4+Win+KV)       |   546.38 ms |   7.8% |   1221 calls | avg=  447.5 us
+    Engram GPU Cache / Wait            |   359.09 ms |   5.1% |     44 calls | avg= 8161.2 us
+    Lightning Indexer (MXFP4+TopK)     |    58.80 ms |   0.8% |    375 calls | avg=  156.8 us
+    Other / Misc                       |    25.92 ms |   0.4% |    630 calls | avg=   41.1 us
+  [Top 18 Kernels]
+    p2p_allreduce_twoshot_f32_kernel<                              |  2179.54 ms |  31.2% |   585x | avg= 3725.7 us | P2P AllReduce / 
+    p2p_allreduce_twoshot_bf16_kernel<                             |  1211.07 ms |  17.3% |   585x | avg= 2070.2 us | P2P AllReduce / 
+    moe_prefill_w13_swiglu_sm120_kernel                            |   686.91 ms |   9.8% |   585x | avg= 1174.2 us | Routed MoE MXFP4
+    moe_prefill_w2_sm120_kernel                                    |   513.74 ms |   7.4% |   585x | avg=  878.2 us | Routed MoE MXFP4
+    sparse_mla_tc_fused_kernel<                                    |   513.45 ms |   7.4% |   555x | avg=  925.1 us | MLA Attention (N
+    cutlass3x_sm120_bstensorop_s16832gemm_block_scaled_ue8m0xe4m3_ue8... |   381.99 ms |   5.5% |  2199x | avg=  173.7 us | Dense FP8/MXFP8/
+    <unnamed>::engram_cache_gather_dequant_bf16_prefill_kernel     |   357.22 ms |   5.1% |    16x | avg=22326.6 us | Engram GPU Cache
+    hc_mixes_dot_sq_sm120_kernel<                                  |   174.82 ms |   2.5% |  1170x | avg=  149.4 us | HC / Norm / RoPE
+    hc_post_pre_rmsnorm_5120_prefill_640_mxfp8_kernel              |   158.85 ms |   2.3% |   585x | avg=  271.5 us | HC / Norm / RoPE
+    hc_post_prefill_f32_5120_kernel                                |   137.87 ms |   2.0% |   585x | avg=  235.7 us | HC / Norm / RoPE
+    nvjet_sm120_qqtst_mma_128x128x128_2_64x32x128_tmaAB_alignCD4_bz_v... |    82.93 ms |   1.2% |   586x | avg=  141.5 us | Dense FP8/MXFP8/
+    nvjet_sm120_qqtst_mma_128x256x64_3_32x128x64_tmaAB_alignCD4_bz_ve... |    81.33 ms |   1.2% |   658x | avg=  123.6 us | Dense FP8/MXFP8/
+    hc_pre_rmsnorm_5120_kernel<                                    |    79.58 ms |   1.1% |   600x | avg=  132.6 us | HC / Norm / RoPE
+    nvjet_sm120_tss_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_splitK_TNNN |    61.25 ms |   0.9% |   546x | avg=  112.2 us | Dense FP8/MXFP8/
+    indexer_score_mxfp4_qtiled_32x128_kernel<                      |    35.45 ms |   0.5% |   120x | avg=  295.5 us | Lightning Indexe
+    p2p_engram_gate_sharded_multi_bf16_kernel<                     |    31.40 ms |   0.4% |    30x | avg= 1046.7 us | P2P AllReduce / 
+    embed_expand_hc_vec8_kernel<                                   |    30.84 ms |   0.4% |     8x | avg= 3854.5 us | HC / Norm / RoPE
+    kv_norm_rope_scatter_strided_bf16_kernel                       |    27.03 ms |   0.4% |   606x | avg=   44.6 us | MLA Attention (N
+
+================================================================================================
+4A. 512K Cold Prefill (0..512K, 100% eager)  [p4a_512k_prefill.sqlite]
+================================================================================================
+Rank-0 GPU Span: 34748.1 ms | Union Busy: 34345.5 ms (98.8%) | Sum Kernels: 62056.6 ms (overlap=1.81x) | Kernels: 156522 (eager=156522, graphed=0) | Memcpy: 125.3 ms (15275) | Memset: 15.2 ms (4807) | cudaGraphLaunch API calls: 20
+Top Rank-0 Streams: st54=29920.0ms(10746), st55=27173.8ms(123966), st69=3461.3ms(242), st56=1332.0ms(21556), st68=7.4ms(12)
+
+--- ALL RANK-0 KERNELS (n=156522, sum_kern=62056.60ms, union_busy=34334.55ms, span=34748.07ms) ---
+  [Category Breakdown]
+    P2P AllReduce / Barrier            | 29986.01 ms |  48.3% |  15571 calls | avg= 1925.8 us
+    Routed MoE MXFP4 (W13+W2+Prep)     | 10690.24 ms |  17.2% |  28548 calls | avg=  374.5 us
+    Dense FP8/MXFP8/BF16 GEMMs         |  5701.44 ms |   9.2% |  47837 calls | avg=  119.2 us
+    HC / Norm / RoPE / Megakernel      |  5301.15 ms |   8.5% |  43985 calls | avg=  120.5 us
+    MLA Attention (NVFP4+Win+KV)       |  4733.13 ms |   7.6% |   9885 calls | avg=  478.8 us
+    Engram GPU Cache / Wait            |  3468.69 ms |   5.6% |    254 calls | avg=13656.3 us
+    Lightning Indexer (MXFP4+TopK)     |  1953.48 ms |   3.1% |   5318 calls | avg=  367.3 us
+    Other / Misc                       |   222.46 ms |   0.4% |   5124 calls | avg=   43.4 us
+  [Top 18 Kernels]
+    p2p_allreduce_twoshot_f32_kernel<                              | 19063.65 ms |  30.7% |  4758x | avg= 4006.7 us | P2P AllReduce / 
+    p2p_allreduce_twoshot_bf16_kernel<                             | 10304.33 ms |  16.6% |  4758x | avg= 2165.7 us | P2P AllReduce / 
+    moe_prefill_w13_swiglu_sm120_kernel                            |  5876.12 ms |   9.5% |  4758x | avg= 1235.0 us | Routed MoE MXFP4
+    sparse_mla_tc_fused_kernel<                                    |  4422.41 ms |   7.1% |  4514x | avg=  979.7 us | MLA Attention (N
+    moe_prefill_w2_sm120_kernel                                    |  4383.84 ms |   7.1% |  4758x | avg=  921.4 us | Routed MoE MXFP4
+    <unnamed>::engram_cache_gather_dequant_bf16_prefill_kernel     |  3454.79 ms |   5.6% |   122x | avg=28318.0 us | Engram GPU Cache
+    cutlass3x_sm120_bstensorop_s16832gemm_block_scaled_ue8m0xe4m3_ue8... |  3317.86 ms |   5.3% | 19169x | avg=  173.1 us | Dense FP8/MXFP8/
+    hc_mixes_dot_sq_sm120_kernel<                                  |  1493.26 ms |   2.4% |  9516x | avg=  156.9 us | HC / Norm / RoPE
+    hc_post_pre_rmsnorm_5120_prefill_640_mxfp8_kernel              |  1362.68 ms |   2.2% |  4758x | avg=  286.4 us | HC / Norm / RoPE
+    hc_post_prefill_f32_5120_kernel                                |  1186.66 ms |   1.9% |  4758x | avg=  249.4 us | HC / Norm / RoPE
+    indexer_score_mxfp4_qtiled_32x128_kernel<                      |  1172.88 ms |   1.9% |  1905x | avg=  615.7 us | Lightning Indexe
+    nvjet_sm120_qqtst_mma_128x128x128_2_64x32x128_tmaAB_alignCD4_bz_v... |   715.58 ms |   1.2% |  4760x | avg=  150.3 us | Dense FP8/MXFP8/
+    nvjet_sm120_qqtst_mma_128x256x64_3_32x128x64_tmaAB_alignCD4_bz_ve... |   690.30 ms |   1.1% |  5640x | avg=  122.4 us | Dense FP8/MXFP8/
+    hc_pre_rmsnorm_5120_kernel<                                    |   686.47 ms |   1.1% |  4880x | avg=  140.7 us | HC / Norm / RoPE
+    indexer_topk_radix12_v2_kernel<                                |   526.48 ms |   0.8% |  1905x | avg=  276.4 us | Lightning Indexe
+    nvjet_sm120_tss_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_splitK_TNNN |   486.92 ms |   0.8% |  4680x | avg=  104.0 us | Dense FP8/MXFP8/
+    p2p_allgather_rows_i32_kernel<                                 |   282.68 ms |   0.5% |   965x | avg=  292.9 us | P2P AllReduce / 
+    p2p_engram_gate_sharded_multi_bf16_kernel<                     |   269.08 ms |   0.4% |   244x | avg= 1102.8 us | P2P AllReduce / 
+
+--- 512K PREFILL EARLY WINDOW (first ~15%, ~0..75K ctx) (n=22613, sum_kern=9045.59ms, union_busy=4927.98ms, span=5212.35ms) ---
+  [Category Breakdown]
+    P2P AllReduce / Barrier            |  4434.14 ms |  49.0% |   2243 calls | avg= 1976.9 us
+    Routed MoE MXFP4 (W13+W2+Prep)     |  1576.30 ms |  17.4% |   4194 calls | avg=  375.8 us
+    Dense FP8/MXFP8/BF16 GEMMs         |   857.30 ms |   9.5% |   7014 calls | avg=  122.2 us
+    HC / Norm / RoPE / Megakernel      |   789.34 ms |   8.7% |   6459 calls | avg=  122.2 us
+    MLA Attention (NVFP4+Win+KV)       |   695.20 ms |   7.7% |   1452 calls | avg=  478.8 us
+    Engram GPU Cache / Wait            |   588.78 ms |   6.5% |     42 calls | avg=14018.5 us
+    Lightning Indexer (MXFP4+TopK)     |    71.62 ms |   0.8% |    456 calls | avg=  157.1 us
+    Other / Misc                       |    32.92 ms |   0.4% |    753 calls | avg=   43.7 us
+  [Top 18 Kernels]
+    p2p_allreduce_twoshot_f32_kernel<                              |  2811.86 ms |  31.1% |   698x | avg= 4028.4 us | P2P AllReduce / 
+    p2p_allreduce_twoshot_bf16_kernel<                             |  1533.40 ms |  17.0% |   700x | avg= 2190.6 us | P2P AllReduce / 
+    moe_prefill_w13_swiglu_sm120_kernel                            |   863.97 ms |   9.6% |   699x | avg= 1236.0 us | Routed MoE MXFP4
+    sparse_mla_tc_fused_kernel<                                    |   656.15 ms |   7.3% |   664x | avg=  988.2 us | MLA Attention (N
+    moe_prefill_w2_sm120_kernel                                    |   648.14 ms |   7.2% |   699x | avg=  927.2 us | Routed MoE MXFP4
+    <unnamed>::engram_cache_gather_dequant_bf16_prefill_kernel     |   584.96 ms |   6.5% |    21x | avg=27855.0 us | Engram GPU Cache
+    cutlass3x_sm120_bstensorop_s16832gemm_block_scaled_ue8m0xe4m3_ue8... |   491.32 ms |   5.4% |  2815x | avg=  174.5 us | Dense FP8/MXFP8/
+    hc_mixes_dot_sq_sm120_kernel<                                  |   219.79 ms |   2.4% |  1397x | avg=  157.3 us | HC / Norm / RoPE
+    hc_post_pre_rmsnorm_5120_prefill_640_mxfp8_kernel              |   203.94 ms |   2.3% |   699x | avg=  291.8 us | HC / Norm / RoPE
+    hc_post_prefill_f32_5120_kernel                                |   177.19 ms |   2.0% |   698x | avg=  253.9 us | HC / Norm / RoPE
+    nvjet_sm120_qqtst_mma_128x128x128_2_64x32x128_tmaAB_alignCD4_bz_v... |   106.94 ms |   1.2% |   700x | avg=  152.8 us | Dense FP8/MXFP8/
+    nvjet_sm120_qqtst_mma_128x256x64_3_32x128x64_tmaAB_alignCD4_bz_ve... |   102.42 ms |   1.1% |   843x | avg=  121.5 us | Dense FP8/MXFP8/
+    hc_pre_rmsnorm_5120_kernel<                                    |   102.13 ms |   1.1% |   716x | avg=  142.6 us | HC / Norm / RoPE
+    nvjet_sm120_tss_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_splitK_TNNN |    78.31 ms |   0.9% |   699x | avg=  112.0 us | Dense FP8/MXFP8/
+    indexer_score_mxfp4_qtiled_32x128_kernel<                      |    51.57 ms |   0.6% |   146x | avg=  353.2 us | Lightning Indexe
+    p2p_engram_gate_sharded_multi_bf16_kernel<                     |    42.86 ms |   0.5% |    36x | avg= 1190.7 us | P2P AllReduce / 
+    embed_expand_hc_vec8_kernel<                                   |    38.71 ms |   0.4% |     9x | avg= 4300.6 us | HC / Norm / RoPE
+    p2p_allgather_rows_i32_kernel<                                 |    36.87 ms |   0.4% |   133x | avg=  277.2 us | P2P AllReduce / 
+
+--- 512K PREFILL LATE WINDOW (last ~15%, ~435K..512K ctx) (n=24586, sum_kern=8995.61ms, union_busy=5090.50ms, span=5211.97ms) ---
+  [Category Breakdown]
+    P2P AllReduce / Barrier            |  4253.12 ms |  47.3% |   2417 calls | avg= 1759.7 us
+    Routed MoE MXFP4 (W13+W2+Prep)     |  1575.93 ms |  17.5% |   4410 calls | avg=  357.4 us
+    Dense FP8/MXFP8/BF16 GEMMs         |   829.06 ms |   9.2% |   7491 calls | avg=  110.7 us
+    HC / Norm / RoPE / Megakernel      |   753.90 ms |   8.4% |   6798 calls | avg=  110.9 us
+    MLA Attention (NVFP4+Win+KV)       |   686.23 ms |   7.6% |   1527 calls | avg=  449.4 us
+    Lightning Indexer (MXFP4+TopK)     |   475.34 ms |   5.3% |   1114 calls | avg=  426.7 us
+    Engram GPU Cache / Wait            |   389.81 ms |   4.3% |     40 calls | avg= 9745.3 us
+    Other / Misc                       |    32.21 ms |   0.4% |    789 calls | avg=   40.8 us
+  [Top 18 Kernels]
+    p2p_allreduce_twoshot_f32_kernel<                              |  2691.78 ms |  29.9% |   735x | avg= 3662.3 us | P2P AllReduce / 
+    p2p_allreduce_twoshot_bf16_kernel<                             |  1472.78 ms |  16.4% |   734x | avg= 2006.5 us | P2P AllReduce / 
+    moe_prefill_w13_swiglu_sm120_kernel                            |   870.61 ms |   9.7% |   735x | avg= 1184.5 us | Routed MoE MXFP4
+    moe_prefill_w2_sm120_kernel                                    |   641.36 ms |   7.1% |   735x | avg=  872.6 us | Routed MoE MXFP4
+    sparse_mla_tc_fused_kernel<                                    |   640.18 ms |   7.1% |   698x | avg=  917.2 us | MLA Attention (N
+    cutlass3x_sm120_bstensorop_s16832gemm_block_scaled_ue8m0xe4m3_ue8... |   478.94 ms |   5.3% |  2972x | avg=  161.2 us | Dense FP8/MXFP8/
+    <unnamed>::engram_cache_gather_dequant_bf16_prefill_kernel     |   388.82 ms |   4.3% |    15x | avg=25921.1 us | Engram GPU Cache
+    indexer_score_mxfp4_qtiled_32x128_kernel<                      |   268.38 ms |   3.0% |   418x | avg=  642.1 us | Lightning Indexe
+    hc_mixes_dot_sq_sm120_kernel<                                  |   211.07 ms |   2.3% |  1470x | avg=  143.6 us | HC / Norm / RoPE
+    hc_post_pre_rmsnorm_5120_prefill_640_mxfp8_kernel              |   194.59 ms |   2.2% |   734x | avg=  265.1 us | HC / Norm / RoPE
+    hc_post_prefill_f32_5120_kernel                                |   168.95 ms |   1.9% |   736x | avg=  229.6 us | HC / Norm / RoPE
+    indexer_topk_radix12_v2_kernel<                                |   149.64 ms |   1.7% |   418x | avg=  358.0 us | Lightning Indexe
+    nvjet_sm120_qqtst_mma_128x128x128_2_64x32x128_tmaAB_alignCD4_bz_v... |   103.28 ms |   1.1% |   736x | avg=  140.3 us | Dense FP8/MXFP8/
+    nvjet_sm120_qqtst_mma_128x256x64_3_32x128x64_tmaAB_alignCD4_bz_ve... |    99.48 ms |   1.1% |   793x | avg=  125.4 us | Dense FP8/MXFP8/
+    hc_pre_rmsnorm_5120_kernel<                                    |    97.75 ms |   1.1% |   754x | avg=  129.6 us | HC / Norm / RoPE
+    nvjet_sm120_tss_mma_128x160x64_2_64x40x64_tmaAB_alignCD4_splitK_TNNN |    69.16 ms |   0.8% |   657x | avg=  105.3 us | Dense FP8/MXFP8/
+    p2p_allgather_rows_i32_kernel<                                 |    41.97 ms |   0.5% |   152x | avg=  276.1 us | P2P AllReduce / 
+    kv_norm_rope_scatter_strided_bf16_kernel                       |    39.14 ms |   0.4% |   757x | avg=   51.7 us | MLA Attention (N
+
+================================================================================================
+4B. 512K Warm Decode (T=0.6: isolated B=6 40L vs B=1 eager + warm steps)  [p4b_512k_decode.sqlite]
+================================================================================================
+Rank-0 GPU Span: 580.4 ms | Union Busy: 6.9 ms (1.2%) | Sum Kernels: 8.2 ms (overlap=1.19x) | Kernels: 1034 (eager=1034, graphed=0) | Memcpy: 0.4 ms (47) | Memset: 0.0 ms (0) | cudaGraphLaunch API calls: 476
+Top Rank-0 Streams: st54=4.6ms(513), st56=1.9ms(281), st68=1.7ms(240)
+
+--- ALL RANK-0 KERNELS (n=1034, sum_kern=8.23ms, union_busy=6.45ms, span=580.40ms) ---
+  [Category Breakdown]
+    Dense FP8/MXFP8/BF16 GEMMs         |     2.53 ms |  30.8% |    280 calls | avg=    9.0 us
+    Engram GPU Cache / Wait            |     1.72 ms |  20.9% |    242 calls | avg=    7.1 us
+    Routed MoE MXFP4 (W13+W2+Prep)     |     1.49 ms |  18.1% |    120 calls | avg=   12.4 us
+    P2P AllReduce / Barrier            |     0.87 ms |  10.5% |     83 calls | avg=   10.4 us
+    HC / Norm / RoPE / Megakernel      |     0.86 ms |  10.5% |    146 calls | avg=    5.9 us
+    MLA Attention (NVFP4+Win+KV)       |     0.46 ms |   5.6% |    125 calls | avg=    3.7 us
+    Lightning Indexer (MXFP4+TopK)     |     0.28 ms |   3.4% |     30 calls | avg=    9.3 us
+    DSpark / Sampling / Argmax         |     0.03 ms |   0.3% |      8 calls | avg=    3.3 us
+  [Top 18 Kernels]
+    fp8_block32_gemv_bf_m1_kernel<                                 |     1.39 ms |  16.9% |   130x | avg=   10.7 us | Dense FP8/MXFP8/
+    <unnamed>::engram_cache_gather_dequant_bf16_kernel             |     1.38 ms |  16.8% |   120x | avg=   11.5 us | Engram GPU Cache
+    p2p_allreduce_oneshot_hc_5120_kernel<                          |     0.79 ms |   9.6% |    78x | avg=   10.1 us | P2P AllReduce / 
+    hc_mixes_sinkhorn_fused_kernel<                                |     0.79 ms |   9.6% |    80x | avg=    9.8 us | HC / Norm / RoPE
+    moe_routed_w13_swiglu_bf_m1_kernel                             |     0.76 ms |   9.2% |    40x | avg=   19.0 us | Routed MoE MXFP4
+    moe_routed_w2_bf_m1_4lane_18_kernel                            |     0.36 ms |   4.4% |    40x | avg=    9.1 us | Routed MoE MXFP4
+    ffn_router_hc_megakernel<                                      |     0.36 ms |   4.4% |    40x | avg=    9.1 us | Routed MoE MXFP4
+    <unnamed>::engram_cache_insert_kernel                          |     0.33 ms |   4.0% |   120x | avg=    2.7 us | Engram GPU Cache
+    fp8_wqa_160t_kernel<                                           |     0.29 ms |   3.6% |    40x | avg=    7.3 us | Dense FP8/MXFP8/
+    grouped_wo_a_fp8_bf_m1_kernel                                  |     0.28 ms |   3.4% |    40x | avg=    7.0 us | Dense FP8/MXFP8/
+    sparse_mla_tc_splitkv_stage1_kernel<                           |     0.24 ms |   3.0% |    40x | avg=    6.1 us | MLA Attention (N
+    std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int,... |     0.21 ms |   2.6% |     1x | avg=  212.9 us | Dense FP8/MXFP8/
+    fp8_block32_gemm_hfma2_kernel<(int)1>(const unsigned short *, con... |     0.20 ms |   2.5% |    40x | avg=    5.1 us | Dense FP8/MXFP8/
+    kv_norm_rope_scatter_strided_bf16_kernel                       |     0.11 ms |   1.4% |    43x | avg=    2.6 us | MLA Attention (N
+    sparse_mla_tc_splitkv_merge_kernel<                            |     0.10 ms |   1.2% |    40x | avg=    2.6 us | MLA Attention (N
+    indexer_topk_radix12_v2_kernel<                                |     0.08 ms |   0.9% |     4x | avg=   19.4 us | Lightning Indexe
+    indexer_score_mxfp4_32x128_kernel                              |     0.07 ms |   0.8% |     4x | avg=   16.8 us | Lightning Indexe
+    indexer_topk_radix12_split_emit_kernel<                        |     0.06 ms |   0.7% |     4x | avg=   13.9 us | Lightning Indexe
+
+--- p4b_512k_decode ISOLATED EAGER CLUSTERS (count=79, gap_thresh=0.5ms) ---
+  Cluster #0: t=+   0.00ms | SMALL EAGER CLUSTER (n=2)                    | n=   2 | union=  0.03ms | span=  0.04ms | sum=  0.03ms
+  Cluster #1: t=+   0.96ms | SMALL EAGER CLUSTER (n=2)                    | n=   2 | union=  0.02ms | span=  0.03ms | sum=  0.02ms
+  Cluster #2: t=+  14.58ms | SMALL EAGER CLUSTER (n=4)                    | n=   4 | union=  0.03ms | span=  0.45ms | sum=  0.03ms
+  Cluster #3: t=+  22.09ms | SMALL EAGER CLUSTER (n=2)                    | n=   2 | union=  0.01ms | span=  0.02ms | sum=  0.01ms
+  Cluster #4: t=+  22.62ms | SMALL EAGER CLUSTER (n=2)                    | n=   2 | union=  0.01ms | span=  0.02ms | sum=  0.01ms
+  Cluster #5: t=+  27.85ms | ISOLATED B=1 EAGER 40L SEED/DECODE CLUSTER   | n= 790 | union=  4.72ms | span=  5.38ms | sum=  6.50ms
+  Cluster #6: t=+  43.10ms | SMALL EAGER CLUSTER (n=8)                    | n=   8 | union=  0.03ms | span=  0.05ms | sum=  0.03ms
+  Cluster #7: t=+  45.37ms | SMALL EAGER CLUSTER (n=4)                    | n=   4 | union=  0.03ms | span=  0.52ms | sum=  0.03ms
+  Cluster #8: t=+  55.07ms | SMALL EAGER CLUSTER (n=2)                    | n=   2 | union=  0.02ms | span=  0.03ms | sum=  0.02ms
+  Cluster #9: t=+  55.61ms | SMALL EAGER CLUSTER (n=2)                    | n=   2 | union=  0.01ms | span=  0.01ms | sum=  0.01ms
+  Cluster #10: t=+  64.83ms | SMALL EAGER CLUSTER (n=4)                    | n=   4 | union=  0.02ms | span=  0.44ms | sum=  0.02ms
+  Cluster #11: t=+  74.48ms | SMALL EAGER CLUSTER (n=4)                    | n=   4 | union=  0.01ms | span=  0.43ms | sum=  0.01ms
+
+--- Cluster #5: ISOLATED B=1 EAGER 40L SEED/DECODE CLUSTER (n=790, sum_kern=6.50ms, union_busy=4.72ms, span=5.38ms) ---
+  [Category Breakdown]
+    Dense FP8/MXFP8/BF16 GEMMs         |     2.53 ms |  38.9% |    280 calls | avg=    9.0 us
+    Routed MoE MXFP4 (W13+W2+Prep)     |     1.49 ms |  22.9% |    120 calls | avg=   12.4 us
+    P2P AllReduce / Barrier            |     0.87 ms |  13.3% |     83 calls | avg=   10.4 us
+    HC / Norm / RoPE / Megakernel      |     0.86 ms |  13.3% |    146 calls | avg=    5.9 us
+    MLA Attention (NVFP4+Win+KV)       |     0.46 ms |   7.1% |    125 calls | avg=    3.7 us
+    Lightning Indexer (MXFP4+TopK)     |     0.28 ms |   4.3% |     30 calls | avg=    9.3 us
+    Engram GPU Cache / Wait            |     0.01 ms |   0.2% |      6 calls | avg=    2.3 us
+  [Top 22 Kernels]
+    fp8_block32_gemv_bf_m1_kernel<                                 |     1.39 ms |  21.4% |   130x | avg=   10.7 us | Dense FP8/MXFP8/
+    p2p_allreduce_oneshot_hc_5120_kernel<                          |     0.79 ms |  12.1% |    78x | avg=   10.1 us | P2P AllReduce / 
+    hc_mixes_sinkhorn_fused_kernel<                                |     0.79 ms |  12.1% |    80x | avg=    9.8 us | HC / Norm / RoPE
+    moe_routed_w13_swiglu_bf_m1_kernel                             |     0.76 ms |  11.7% |    40x | avg=   19.0 us | Routed MoE MXFP4
+    moe_routed_w2_bf_m1_4lane_18_kernel                            |     0.36 ms |   5.6% |    40x | avg=    9.1 us | Routed MoE MXFP4
+    ffn_router_hc_megakernel<                                      |     0.36 ms |   5.6% |    40x | avg=    9.1 us | Routed MoE MXFP4
+    fp8_wqa_160t_kernel<                                           |     0.29 ms |   4.5% |    40x | avg=    7.3 us | Dense FP8/MXFP8/
+    grouped_wo_a_fp8_bf_m1_kernel                                  |     0.28 ms |   4.3% |    40x | avg=    7.0 us | Dense FP8/MXFP8/
+    sparse_mla_tc_splitkv_stage1_kernel<                           |     0.24 ms |   3.8% |    40x | avg=    6.1 us | MLA Attention (N
+    std::enable_if<!T7, void>::type internal::gemvx::kernel<int, int,... |     0.21 ms |   3.3% |     1x | avg=  212.9 us | Dense FP8/MXFP8/
+    fp8_block32_gemm_hfma2_kernel<(int)1>(const unsigned short *, con... |     0.20 ms |   3.1% |    40x | avg=    5.1 us | Dense FP8/MXFP8/
+    kv_norm_rope_scatter_strided_bf16_kernel                       |     0.11 ms |   1.7% |    43x | avg=    2.6 us | MLA Attention (N
+    sparse_mla_tc_splitkv_merge_kernel<                            |     0.10 ms |   1.6% |    40x | avg=    2.6 us | MLA Attention (N
+    indexer_topk_radix12_v2_kernel<                                |     0.08 ms |   1.2% |     4x | avg=   19.4 us | Lightning Indexe
+    indexer_score_mxfp4_32x128_kernel                              |     0.07 ms |   1.0% |     4x | avg=   16.8 us | Lightning Indexe
+    indexer_topk_radix12_split_emit_kernel<                        |     0.06 ms |   0.9% |     4x | avg=   13.9 us | Lightning Indexe
+    nvjet_sm120_qqtst_mma_256x32x128_2_64x32x128_tmaAB_alignCD4_split... |     0.05 ms |   0.8% |     1x | avg=   53.6 us | Dense FP8/MXFP8/
+    bf16_small_n_320t_5120_f32_kernel<                             |     0.04 ms |   0.7% |     7x | avg=    6.2 us | Dense FP8/MXFP8/
+    p2p_gather_logits_rank0_f32_kernel<                            |     0.04 ms |   0.6% |     1x | avg=   38.3 us | P2P AllReduce / 
+    indexer_select_cand_radix12_split_emit_kernel                  |     0.04 ms |   0.6% |     1x | avg=   36.2 us | Lightning Indexe
+    swiglu_stacked_w13_bf16_kernel                                 |     0.03 ms |   0.5% |    40x | avg=    0.9 us | HC / Norm / RoPE
+    p2p_allreduce_oneshot_bf16_moe_partials_kernel<                |     0.02 ms |   0.3% |     2x | avg=   10.6 us | P2P AllReduce / 
+
+
+================================================================================================
+5. UNCOLLAPSED EAGER B=32 / B=48 / B=64 40L VERIFY PARETO (DS_DISABLE_CUDA_GRAPHS=1, T=1.0, C=16 6K)
+================================================================================================
+
+================================================================================================
+TAG=eager_b32 | target_B=32 | n_steps=1 | n_kerns=915 | union=12.23ms | span=25.60ms | sum=15.39ms
+================================================================================================
+  [Category Breakdown]
+    Routed MoE MXFP4                 |    5.13 ms |  41.9% |   160x | avg=  32.0 us
+    P2P AllReduce / Gather           |    3.66 ms |  29.9% |    83x | avg=  44.1 us
+    HC / Norm / RoPE / Megakernel    |    2.54 ms |  20.8% |   178x | avg=  14.3 us
+    Dense FP8/BF16 GEMMs             |    2.53 ms |  20.7% |   321x | avg=   7.9 us
+    MLA Attention                    |    1.01 ms |   8.3% |   125x | avg=   8.1 us
+    Lightning Indexer                |    0.40 ms |   3.3% |    25x | avg=  16.0 us
+    Sampling / Rejection / DSpark    |    0.06 ms |   0.5% |     9x | avg=   6.2 us
+    Other                            |    0.05 ms |   0.4% |    12x | avg=   4.4 us
+    Engram                           |    0.00 ms |   0.0% |     2x | avg=   1.9 us
+  [Top 22 Kernels]
+    p2p_allreduce_twoshot_hc_5120_kernel<                            |   3.21 ms |  26.3% |   78x | avg=  41.2 us
+    moe_grouped_w13_swiglu_sm120_decode_kernel<                      |   2.83 ms |  23.2% |   40x | avg=  70.8 us
+    hc_mixes_sinkhorn_fused_32_tc_kernel                             |   2.32 ms |  19.0% |   80x | avg=  29.0 us
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<                       |   2.17 ms |  17.7% |  254x | avg=   8.5 us
+    moe_grouped_w2_sm120_decode_kernel<                              |   1.49 ms |  12.1% |   40x | avg=  37.1 us
+    sparse_mla_tc_splitkv_stage1_kernel<                             |   0.77 ms |   6.3% |   40x | avg=  19.3 us
+    moe_gate_topk_group_1024_kernel                                  |   0.53 ms |   4.3% |   40x | avg=  13.3 us
+    p2p_gather_logits_rank0_f32_kernel<                              |   0.30 ms |   2.5% |    1x | avg= 301.2 us
+    indexer_score_mxfp4_qtiled_32x128_kernel<                        |   0.28 ms |   2.3% |    8x | avg=  35.6 us
+    ffn_router_tc_gemm_kernel<                                       |   0.28 ms |   2.3% |   40x | avg=   6.9 us
+    nvjet_sm120_tss_mma_64x104x64_4_16x104x64_tmaAB_alignCD4_bz_TNNN |   0.24 ms |   2.0% |    1x | avg= 238.8 us
+    kv_norm_rope_scatter_strided_bf16_kernel                         |   0.13 ms |   1.0% |   43x | avg=   2.9 us
+    sparse_mla_tc_splitkv_merge_kernel<                              |   0.11 ms |   0.9% |   40x | avg=   2.8 us
+    indexer_topk_radix12_v2_kernel<                                  |   0.10 ms |   0.8% |    8x | avg=  12.1 us
+    p2p_allreduce_twoshot_bf16_moe_partials_kernel<                  |   0.09 ms |   0.7% |    2x | avg=  45.6 us
+    embed_expand_hc_vec8_kernel<                                     |   0.08 ms |   0.7% |    1x | avg=  81.0 us
+    nvjet_sm120_tss_mma_64x32x128_4_16x32x128_tmaAB_alignCD4_splitK_... |   0.06 ms |   0.5% |    7x | avg=   8.8 us
+    swiglu_stacked_w13_mxfp8_swizzled_kernel                         |   0.06 ms |   0.5% |   40x | avg=   1.4 us
+    p2p_engram_gate_sharded_multi_bf16_kernel<                       |   0.05 ms |   0.4% |    2x | avg=  26.5 us
+    act_quant_mxfp8_swizzled_kernel                                  |   0.05 ms |   0.4% |   52x | avg=   1.0 us
+    rmsnorm_act_quant_mxfp8_1280_v160_kernel                         |   0.04 ms |   0.3% |   32x | avg=   1.2 us
+    bf16_small_n_640t_5120_f32_kernel<                               |   0.04 ms |   0.3% |    8x | avg=   4.9 us
+
+================================================================================================
+TAG=eager_b48 | target_B=48 | n_steps=1 | n_kerns=923 | union=14.84ms | span=28.09ms | sum=17.87ms
+================================================================================================
+  [Category Breakdown]
+    Routed MoE MXFP4                 |    6.56 ms |  44.2% |   160x | avg=  41.0 us
+    P2P AllReduce / Gather           |    4.27 ms |  28.7% |    83x | avg=  51.4 us
+    Dense FP8/BF16 GEMMs             |    2.91 ms |  19.6% |   341x | avg=   8.5 us
+    HC / Norm / RoPE / Megakernel    |    2.37 ms |  16.0% |   178x | avg=  13.3 us
+    MLA Attention                    |    1.30 ms |   8.8% |   125x | avg=  10.4 us
+    Lightning Indexer                |    0.40 ms |   2.7% |    25x | avg=  15.9 us
+    Sampling / Rejection / DSpark    |    0.06 ms |   0.4% |     9x | avg=   6.6 us
+    Engram                           |    0.00 ms |   0.0% |     2x | avg=   2.2 us
+  [Top 22 Kernels]
+    p2p_allreduce_twoshot_hc_5120_kernel<                            |   3.67 ms |  24.7% |   78x | avg=  47.0 us
+    moe_grouped_w13_swiglu_sm120_decode_kernel<                      |   3.66 ms |  24.6% |   40x | avg=  91.4 us
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<                       |   2.45 ms |  16.5% |  254x | avg=   9.6 us
+    hc_mixes_sinkhorn_fused_32_tc_kernel                             |   2.11 ms |  14.2% |   80x | avg=  26.3 us
+    moe_grouped_w2_sm120_decode_kernel<                              |   1.85 ms |  12.4% |   40x | avg=  46.2 us
+    sparse_mla_tc_splitkv_stage1_kernel<                             |   1.05 ms |   7.1% |   40x | avg=  26.3 us
+    moe_gate_topk_group_1024_kernel                                  |   0.73 ms |   4.9% |   40x | avg=  18.3 us
+    p2p_gather_logits_rank0_f32_kernel<                              |   0.45 ms |   3.0% |    1x | avg= 447.5 us
+    ffn_router_tc_gemm_kernel<                                       |   0.32 ms |   2.2% |   40x | avg=   8.0 us
+    indexer_score_mxfp4_qtiled_32x128_kernel<                        |   0.28 ms |   1.9% |    8x | avg=  35.2 us
+    nvjet_sm120_tss_mma_96x128x64_3_96x16x64_tmaAB_alignCD4_bz_TNNN  |   0.24 ms |   1.6% |    1x | avg= 241.6 us
+    sparse_mla_tc_splitkv_merge_kernel<                              |   0.13 ms |   0.9% |   40x | avg=   3.3 us
+    kv_norm_rope_scatter_strided_bf16_kernel                         |   0.12 ms |   0.8% |   43x | avg=   2.7 us
+    embed_expand_hc_vec8_kernel<                                     |   0.12 ms |   0.8% |    1x | avg= 115.8 us
+    indexer_topk_radix12_v2_kernel<                                  |   0.09 ms |   0.6% |    8x | avg=  11.9 us
+    p2p_allreduce_twoshot_bf16_moe_partials_kernel<                  |   0.09 ms |   0.6% |    2x | avg=  47.1 us
+    nvjet_sm120_tss_mma_64x64x64_6_64x16x64_tmaAB_alignCD4_splitK_TN... |   0.07 ms |   0.5% |    7x | avg=  10.0 us
+    act_quant_mxfp8_swizzled_kernel                                  |   0.06 ms |   0.4% |   52x | avg=   1.1 us
+    p2p_engram_gate_sharded_multi_bf16_kernel<                       |   0.06 ms |   0.4% |    2x | avg=  29.5 us
+    swiglu_stacked_w13_mxfp8_swizzled_kernel                         |   0.06 ms |   0.4% |   40x | avg=   1.5 us
+    rmsnorm_act_quant_mxfp8_1280_v160_kernel                         |   0.04 ms |   0.3% |   32x | avg=   1.3 us
+    nvjet_sm120_tss_mma_16x32x128_8_16x8x128_tmaAB_alignCD4_splitK_T... |   0.04 ms |   0.3% |    8x | avg=   4.9 us
+
+================================================================================================
+TAG=eager_b64 | target_B=64 | n_steps=1 | n_kerns=926 | union=18.19ms | span=28.56ms | sum=21.27ms
+================================================================================================
+  [Category Breakdown]
+    Routed MoE MXFP4                 |    9.07 ms |  49.8% |   160x | avg=  56.7 us
+    P2P AllReduce / Gather           |    4.98 ms |  27.3% |    83x | avg=  59.9 us
+    Dense FP8/BF16 GEMMs             |    3.07 ms |  16.9% |   341x | avg=   9.0 us
+    HC / Norm / RoPE / Megakernel    |    2.36 ms |  13.0% |   178x | avg=  13.3 us
+    MLA Attention                    |    1.37 ms |   7.5% |   125x | avg=  11.0 us
+    Lightning Indexer                |    0.36 ms |   2.0% |    25x | avg=  14.2 us
+    Sampling / Rejection / DSpark    |    0.07 ms |   0.4% |     9x | avg=   7.6 us
+    Other                            |    0.00 ms |   0.0% |     3x | avg=   1.4 us
+    Engram                           |    0.00 ms |   0.0% |     2x | avg=   2.1 us
+  [Top 22 Kernels]
+    moe_grouped_w13_swiglu_sm120_decode_kernel<                      |   5.28 ms |  29.0% |   40x | avg= 132.1 us
+    p2p_allreduce_twoshot_hc_5120_kernel<                            |   4.17 ms |  22.9% |   78x | avg=  53.5 us
+    <unnamed>::sm120_mxfp8_decode_gemm_kernel<                       |   2.64 ms |  14.5% |  254x | avg=  10.4 us
+    moe_grouped_w2_sm120_decode_kernel<                              |   2.63 ms |  14.4% |   40x | avg=  65.6 us
+    hc_mixes_sinkhorn_fused_32_tc_kernel                             |   2.12 ms |  11.6% |   80x | avg=  26.5 us
+    sparse_mla_tc_splitkv_stage1_kernel<                             |   1.08 ms |   5.9% |   40x | avg=  26.9 us
+    moe_gate_topk_group_1024_kernel                                  |   0.79 ms |   4.4% |   40x | avg=  19.9 us
+    p2p_gather_logits_rank0_f32_kernel<                              |   0.63 ms |   3.5% |    1x | avg= 628.7 us
+    ffn_router_tc_gemm_kernel<                                       |   0.37 ms |   2.0% |   40x | avg=   9.1 us
+    indexer_score_mxfp4_qtiled_32x128_kernel<                        |   0.24 ms |   1.3% |    8x | avg=  30.2 us
+    nvjet_sm120_tss_mma_64x104x64_4_16x104x64_tmaAB_alignCD4_bz_TNNN |   0.23 ms |   1.3% |    1x | avg= 234.4 us
+    sparse_mla_tc_splitkv_merge_kernel<                              |   0.15 ms |   0.8% |   40x | avg=   3.6 us
+    kv_norm_rope_scatter_strided_bf16_kernel                         |   0.15 ms |   0.8% |   43x | avg=   3.4 us
+    p2p_allreduce_twoshot_bf16_moe_partials_kernel<                  |   0.11 ms |   0.6% |    2x | avg=  53.9 us
+    indexer_topk_radix12_v2_kernel<                                  |   0.09 ms |   0.5% |    8x | avg=  11.7 us
+    embed_expand_hc_vec8_kernel<                                     |   0.09 ms |   0.5% |    1x | avg=  89.2 us
+    p2p_engram_gate_sharded_multi_bf16_kernel<                       |   0.07 ms |   0.4% |    2x | avg=  33.0 us
+    nvjet_sm120_tss_mma_64x64x64_6_64x16x64_tmaAB_alignCD4_splitK_TN... |   0.06 ms |   0.3% |    7x | avg=   8.6 us
+    swiglu_stacked_w13_mxfp8_swizzled_kernel                         |   0.06 ms |   0.3% |   40x | avg=   1.5 us
+    act_quant_mxfp8_swizzled_kernel                                  |   0.05 ms |   0.3% |   52x | avg=   1.0 us
+    rmsnorm_act_quant_mxfp8_1280_v160_kernel                         |   0.05 ms |   0.3% |   32x | avg=   1.4 us
+    cublasLt::splitKreduce_kernel<(int)32, (int)16, int, float, floa... |   0.03 ms |   0.2% |   15x | avg=   2.2 us
+
+================================================================================================
+SIDE-BY-SIDE CATEGORY COMPARISON (ms per 40L verify + gather + reject step)
+================================================================================================
+Category                         |    eager_b32 |    eager_b48 |    eager_b64
+-----------------------------------------------------------------------------
+Dense FP8/BF16 GEMMs             |      2.53 ms |      2.91 ms |      3.07 ms
+Engram                           |      0.00 ms |      0.00 ms |      0.00 ms
+HC / Norm / RoPE / Megakernel    |      2.54 ms |      2.37 ms |      2.36 ms
+Lightning Indexer                |      0.40 ms |      0.40 ms |      0.36 ms
+MLA Attention                    |      1.01 ms |      1.30 ms |      1.37 ms
+Other                            |      0.05 ms |      0.00 ms |      0.00 ms
+P2P AllReduce / Gather           |      3.66 ms |      4.27 ms |      4.98 ms
+Routed MoE MXFP4                 |      5.13 ms |      6.56 ms |      9.07 ms
+Sampling / Rejection / DSpark    |      0.06 ms |      0.06 ms |      0.07 ms
+-----------------------------------------------------------------------------
+UNION GPU BUSY                   |     12.23 ms |     14.84 ms |     18.19 ms
+WALL SPAN (eager)                |     25.60 ms |     28.09 ms |     28.56 ms

@@ -246,7 +246,7 @@ impl Gb300ModelRunner {
 
         // 2. ONE contention-free stacked wq_a_kv [1792, 5120] GEMM (B=1: 160t FP8 ~4.8us; B>=2: pre-quantized cuBLASLt!),
         //    then FORK aux_stream for fused 1.4us kv_norm+rope+write (ev_join_kv) + hc_attn_mixes behind MLA+wo_a+wo_b!
-        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let win_layer_off = lid * self.scratch.max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM;
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if real_kv && layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
@@ -421,7 +421,7 @@ impl Gb300ModelRunner {
                             }
                             KvDtype::Fp4 => {
                                 // SAFETY: all FP4/SF UVM slabs were allocated for `kv_dtype == Fp4` with
-                                // `[max_batch, max_comp_len]` positions and outlive `self.aux_stream`.
+                                // `[max_kv_slots, max_comp_len]` positions and outlive `self.aux_stream`.
                                 unsafe {
                                     ffi::ds_indexer_append_k_and_rope_latent_fp4(
                                         self.scratch.idx_k_raw_f32.as_ptr(),
@@ -641,7 +641,7 @@ impl Gb300ModelRunner {
                     }
                     KvDtype::Fp4 => {
                         // SAFETY: `index_k_fp4`/`index_k_sf` and scratch slabs are live and sized for
-                        // `max_batch` / `max_comp_len`, queued on `s`.
+                        // `max_kv_slots` / `max_comp_len`, queued on `s`.
                         unsafe {
                             ffi::ds_indexer_score_topk_candidates_ring_mxfp4(
                                 self.scratch.idx_q_bf16.as_ptr(),
@@ -913,7 +913,7 @@ impl Gb300ModelRunner {
             )]
             // SAFETY: the kernel only touches the live devic/`UVa` ranges built above, which outlive the call and were sized for this shape, and every lauch stays on the stream they were created on.
             unsafe {
-                if b <= 32 {
+                if b <= 64 {
                     ffi::ds_hc_mixes_sinkhorn_fused_bf16(
                         h_a,
                         layer.hc_attn_fn.as_ptr(),
@@ -1019,11 +1019,11 @@ impl Gb300ModelRunner {
             "wo_b",
         )?;
         let n_loaded = count_i32(layer.n_routed_experts);
-        let use_router_hc_mega = b <= 32 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
+        let use_router_hc_mega = b <= 64 && n_loaded == count_i32(ds41::N_ROUTED_EXPERTS);
 
         // 4+5. Fused P2P AllReduce + hc_post_attn + hc_pre_ffn_norm on TP=4 when use_router_hc_mega
         // (eliminates 40 launches + 40x sub_out GDDR7 write+read round-trips per step!).
-        if self.tp.world_size == 4 && use_router_hc_mega && (1..=32).contains(&b) {
+        if self.tp.world_size == 4 && use_router_hc_mega && (1..=64).contains(&b) {
             // Wait for hc_attn_mixes (finished ~28us ago!) before fused P2P AllReduce + hc_post_attn.
             self.ev_join_attn.wait_on(stream)?;
             check_cuda(
@@ -1440,11 +1440,11 @@ impl Gb300ModelRunner {
                 )?;
             }
         }
-        // On TP>1 (both TP=4 sharded MoE `<= 192` groups and EP=4 `<= 107` groups fit cleanly inside
+        // On TP>1 (both TP=4 sharded MoE `<= 384` groups and EP=4 fit cleanly inside
         // `DS_MOE_GROUP_WS_STRIDE = 384`), zero-atomic direct partials (`bf_stream` + fused
-        // `ds_p2p_allreduce_bf16_moe_partials*`) are lossless and faster across all `b <= 32`; on TP=1
+        // `ds_p2p_allreduce_bf16_moe_partials*`) are lossless and faster across all `b <= 64`; on TP=1
         // keep `b <= 16` so `m * 6 <= 96 <= 128`.
-        let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 32);
+        let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 64);
         if self.tp.world_size > 1 && !use_direct_partials {
             check_cuda(
                 // SAFETY: zeroing live `sub_out_f32` range on `stream` before EP-rank accumulation.
@@ -1545,12 +1545,12 @@ impl Gb300ModelRunner {
         let is_last = lid + 1 == self.layers.len();
         let fuse_next_attn = !(is_last || (real_kv && self.layers[lid + 1].engram.is_some()));
         let tp_ffn_ar_f32 = self.tp.world_size > 1 && decode_ffn_ar_f32();
-        let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 32);
+        let use_direct_partials = b <= 16 || (self.tp.world_size > 1 && b <= 64);
 
         if self.tp.world_size == 4
             && !tp_ffn_ar_f32
             && use_direct_partials
-            && (1..=32).contains(&b)
+            && (1..=64).contains(&b)
             && (is_last || fuse_next_attn)
         {
             let norm_w = if is_last {
@@ -1787,8 +1787,8 @@ impl Gb300ModelRunner {
 
         if is_last {
             // Overlap DSpark-5 KV seeding on aux_stream completely behind Layer 39 lm_head!
-            // Enabled for all b in 1..=max_batch so B=3..16 batched DSpark verify (`total_toks <= 32`)
-            // and transient C=17..32 bursts keep DSpark KV 100% synced at all times!
+            // Enabled for all b in 1..=max_batch so B=2..16 batched DSpark verify (`total_toks <= 64`)
+            // and transient high-concurrency bursts keep DSpark KV 100% synced at all times!
             let overlap_dspark_seed = real_kv && self.real_step_overlaps_dspark_seed(b);
             if overlap_dspark_seed {
                 let dsp = self.dspark.as_ref().expect("dspark checked loaded above");                let aux = self.aux_stream.raw();
@@ -1826,7 +1826,7 @@ impl Gb300ModelRunner {
                     "dspark_main_norm_aux",
                 )?;
                 for (m_lid, dlayer) in dsp.layers.iter().enumerate() {
-                    let win_off = m_lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+                    let win_off = m_lid * self.scratch.max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM;
                     check_cuda(
                         #[expect(
                             clippy::multiple_unsafe_ops_per_block,
@@ -2250,7 +2250,7 @@ impl Gb300ModelRunner {
             )?;
         }
 
-        let win_layer_off = lid * self.scratch.max_batch * WINDOW_RING_CAP * ds41::HEAD_DIM;
+        let win_layer_off = lid * self.scratch.max_kv_slots * WINDOW_RING_CAP * ds41::HEAD_DIM;
         let qr_kv_stride = count_i32(ds41::Q_LORA_RANK + ds41::HEAD_DIM);
         let rope_ptr = if layer.compress_ratio == 0 {
             self.rope_cos_sin_sw.as_ptr()
