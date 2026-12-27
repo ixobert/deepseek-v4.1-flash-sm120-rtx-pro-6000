@@ -4,11 +4,11 @@ Native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/DeepSeek-V
 
 ## Highlights
 
-- **Native NVFP4/MXFP4 KV (`v20261226`):** Official `fp4` KV (`890 B/tok`, **3.6× smaller** than BF16) puts **7.07M KV tokens** directly in GDDR7 on one unified `C=16` profile (up to **7× full 1M contexts** simultaneously with zero UVM overflow) while retaining the 36 GiB GPU Engram cache. `DS_KV_DTYPE=bf16` remains available for lossless BF16 KV.
-- **Faster than vLLM — and 8.9× faster at 1M:** Up to **2.09×** faster `C=1` decode (`358 tok/s`), **`1,037 tok/s`** at `C=8` (**+45%**), **3.4–6.8×** lower TTFT, **15.9×** faster cold boot (`79s` vs. `21m`), and **`85.8s` cold ~1M prefill** (`11.6k tok/s`) with **`0.90s` warm TTFT** and **`396–402 tok/s` decode** at ~1M tokens.
-- **Audited quality & vision:** **85.5% MMLU-Pro** (`171/200`, `T=1.0`, `effort=low`, 0 errors — within 1σ of BF16 `86.0–87.5%`), **10/10 needles at ~1M tokens**, 100% bit-exact greedy repeatability, SM120 Tensor-Core ViT SDPA (`222 ms` cold / `20 ms` cached `896×896`), DSML tool parsing, and 262K default output cap.
+- **Native NVFP4/MXFP4 KV (`v20261226-wave3`):** Official `fp4` KV (`890 B/tok`, **3.6× smaller** than BF16) puts **7.07M KV tokens** directly in GDDR7 on one unified `C=16` profile (up to **7× full 1M contexts** simultaneously with zero UVM overflow) while retaining the 36 GiB GPU Engram cache. `DS_KV_DTYPE=bf16` remains available for lossless BF16 KV.
+- **2.75× faster than vLLM — and 10.3× faster at 1M:** **`471 tok/s`** `C=1` decode (`7.79 ms` verify), **`1,402 tok/s`** `C=8` greedy (**1.96×**), **`1,250 tok/s`** `c16_6k` (**+52%**), **`807 tok/s`** `c8_128k` (**+101%**), **3.4–7.7×** lower TTFT, **15.9×** faster cold boot (`79s` vs. `21m`), and **`74.5s` cold ~1M prefill** (`13.4k tok/s`) with **`0.94s` warm TTFT** and **`515–555 tok/s` decode** at ~1M tokens.
+- **Audited quality & vision:** **84.5–87.0% MMLU-Pro** (`200q`, `T=1.0`, `effort=high`, `C=8` at **`774 tok/s`**, `0` errors), **10/10 needles at ~1M tokens**, 100% bit-exact greedy repeatability, SM120 Tensor-Core ViT SDPA (`204–222 ms` cold / `19.5 ms` cached), DSML tool parsing, and 262K default output cap.
 - **Production-hardened runtime:** State-machine audited across TP4 collectives and CUDA graphs, MoE hot-swap stream fencing, KV prefix ownership, fail-closed HTTP/SSE streams, and clean `SIGTERM` drain (`3.05s`, exit `0`).
-- **Zero Python runtime:** Self-contained ~5.2 GB CUDA 13.4 Docker image (`6.3 GiB` idle / `14.4 GiB` peak host RAM after 1M sweep) serving `/v1/chat/completions`, `/v1/responses`, and `/metrics`.
+- **Zero Python runtime:** Self-contained ~5.2 GB CUDA 13.4 Docker image (`6.3 GiB` idle / `14.4 GiB` peak host RAM, `0 MiB` swap) serving `/v1/chat/completions`, `/v1/responses`, and `/metrics`.
 
 ![Vanilla vLLM vs. SM120 Optimization Ladder](assets/progression_ladder.svg)
 
@@ -22,35 +22,35 @@ Native **Rust + CUDA (`sm_120a`)** inference engine for [`deepseek-ai/DeepSeek-V
 
 Throughput bars are shown above; this table covers boot time, quality, TTFT, cold prefill, and 1M context on `4× RTX PRO 6000` (125 GiB DDR5, PCIe Gen5 NVMe).
 
-| Metric | Vanilla vLLM LIL* | `ds-sm120` (`v20261226`)† | Delta |
+| Metric | Vanilla vLLM LIL* | `ds-sm120` (`Wave 3`)† | Delta |
 |---|---:|---:|---:|
 | Cold boot time | 20m 54s (1,254s) | **79s** | **15.9× faster** |
-| Greedy repeatability | Fail (98/807 chars) | **Pass (827/827)** | **Bit-exact** |
+| Greedy repeatability | Fail (98/807 chars) | **Pass (762/762)** | **Bit-exact** |
 | Max context / GDDR7 KV | 262K (FP8 KV) | **1M (NVFP4/MXFP4, 7.07M tok)** | **4× ctx, 3.6× denser** |
-| Stratified MMLU-Pro (200q) | — | **85.5% (171/200)** | `T=1.0`, `effort=low` (BF16: 86–87.5%) |
-| Host RAM (idle / post-1M) | 40.5 GiB | **6.3 GiB / 14.4 GiB** | **-64% peak RAM** |
-| 6K warm prefix TTFT | 263.2 ms | **46.2 ms** | **5.7× lower** |
-| `c1_6k` / `c16_6k` TTFT | 258.6 ms p50 / 1.45s p95 | **44.7 ms p50 / 214 ms p95** | **5.8× / 6.8× lower** |
-| `c8_64k` / `c8_128k` p50 TTFT | 793 ms / 1.83s | **236 ms / 419 ms** | **3.4× / 4.4× lower** |
-| `c4_256k` p50 TTFT | 1.61s | **449 ms** | **3.6× lower** |
-| Cold prefill (`4K` / `64K`) | 7.7k / 12.2k tok/s | **11.2k / 13.0k tok/s** | **+46% / +6.4%** |
-| Cold prefill (`128K` / `256K`) | 12.3k / 12.1k tok/s | **13.0k / 12.8k tok/s** | **+5.6% / +6.2%** |
-| 1M cold prefill (`996K` tok) | Unsupported | **85.8s (11.6k tok/s)** | **8.9× faster** vs. BF16 UVM (`764s`) |
-| 1M warm TTFT / decode (`996K`) | Unsupported | **0.90s / 396–402 tok/s** | **4.2× lower / 3.5× faster** vs. BF16 UVM |
+| Stratified MMLU-Pro (200q) | — | **84.5–87.0% @ 774 tok/s** | `T=1.0`, `effort=high`, `C=8`, 0 err |
+| Host RAM / swap | 40.5 GiB / 2.2 GiB | **6.3–14.4 GiB / 0 MiB** | **-64% peak RAM, 0 swap** |
+| 6K warm prefix TTFT | 263.2 ms | **37.3 ms** | **7.1× lower** |
+| `c1_6k` / `c16_6k` TTFT | 258.6 ms p50 / 1.45s p95 | **41.3 ms p50 / 189 ms p95** | **6.3× / 7.7× lower** |
+| `c8_64k` / `c8_128k` p50 TTFT | 793 ms / 1.83s | **236 ms / 356 ms** | **3.4× / 5.2× lower** |
+| `c4_256k` p50 TTFT | 1.61s | **427 ms** | **3.8× lower** |
+| Cold prefill (`4K` / `64K`) | 7.7k / 12.2k tok/s | **12.9k / 14.6k tok/s** | **+67% / +19.3%** |
+| Cold prefill (`128K` / `256K`) | 12.3k / 12.1k tok/s | **14.5k / 14.4k tok/s** | **+18.0% / +19.1%** |
+| 1M cold prefill (`996K` tok) | Unsupported | **74.5s (13.4k tok/s)** | **10.3× faster** vs. BF16 UVM (`764s`) |
+| 1M warm TTFT / decode (`996K`) | Unsupported | **0.94s / 515–555 tok/s** | **4.1× lower / 4.7× faster** vs. BF16 UVM |
 | 1M 10-needle (`996K–997K`) | Unsupported | **10/10 exact** | Exact sum `5,060,698`‡ |
 
 *\*Unpatched `ghcr.io/local-inference-lab/vllm:release-10152026` (B12X, FP8 KV, `max-model-len 262144`, [results/scale_vllm_lil_baseline.json](results/scale_vllm_lil_baseline.json)). Upstream vLLM cannot boot this checkpoint on SM120 yet (`#62238`, `#58910`).*
-*†Live production receipts in [results/bench_20261226/](results/bench_20261226/) (`5,683–6,951 MiB` free VRAM per GPU post-1M sweep). ‡Turn 1 cold==warm (`308/308` chars) and Turn 3 (`192/192` chars) bit-exact; Turn 2 uncached `k=191` tie-break tracked in `EXP #16`.*
+*†Live production receipts in [results/bench_20261226_wave3/](results/bench_20261226_wave3/) (`5,783–7,049 MiB` free VRAM per GPU post-1M sweep, `0 MiB` swap). Wave 3 MMLU-Pro `169/200` (`84.5% ± 2.6%`); Waves 1–3 range `84.5–87.0%` at `T=1.0`, `effort=high`. ‡Turn 1 cold==warm (`308/308` chars) and Turn 3 (`192/192` chars) bit-exact; Turn 2 uncached `k=191` tie-break tracked in `EXP #16`.*
 
 ---
 
 ## How It Works
 
-- **Official NVFP4/MXFP4 KV cache:** Compresses MLA KV latents + RoPE keys to `890 B/tok` (3.6× smaller than BF16) with fused SM120 quantize/dequantize decode & prefill kernels, fitting **7.07M tokens** in GDDR7 with zero UVM spillover up to 1M context.
-- **TP=4 sharded MoE & Engram:** Shards all 384 experts (`384×576`/GPU) and Engram projections across all 4 GPUs to remove EP stragglers and save 243 MiB/GPU.
+- **Official NVFP4/MXFP4 KV cache:** Compresses MLA KV latents + RoPE keys to `890 B/tok` (3.6× smaller than BF16) with single-barrier SM120 `cvt.rn.f16x2.e2m1x2` unpack and SplitKV MLA kernels, fitting **7.07M tokens** in GDDR7 with zero UVM spillover up to 1M context.
+- **Native SM120 TC decode kernels:** Single-launch hybrid FP16 Tensor-Core + bandwidth MoE decode (`384×576`/GPU TP=4 sharded), Zero-SplitK `m16n8k32` MXFP8 decode GEMMs, 24-way parallel TC router + single-pass top-k, TC Hyper-Connections mixes, and GDDR7-resident step metadata.
 - **PCIe Gen5 ring-bijection P2P:** Reaches 44.3 GB/s/GPU without NVLink, fuses decode AllReduces with residual RMSNorm, and overlaps prefill compute with AllReduce.
 - **36 GiB GPU Hot-Engram cache:** Holds the hottest 146M n-gram rows in GDDR7 and uses zero-fault `pread` for cold NVMe misses.
-- **TP=4 batched DSpark-5 drafting:** Runs speculative decoding up to `C=16` with fast integer sampling and a single-barrier rank-0 logits gather.
+- **TP=4 batched DSpark-5 drafting:** Compact block-sized speculative drafting up to `C=16` with fast integer sampling and a single-barrier rank-0 logits gather.
 - **SM120 TC ViT & prefix reuse:** Runs 0-spill Tensor-Core ViT SDPA on the coolest GPU with a bounded host vision LRU cache, and restores cached prefixes via GDDR7 D2D copy + sparse long-context checkpoints.
 
 ---

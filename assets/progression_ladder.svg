@@ -18,7 +18,7 @@
   </defs>
   <rect class="bg" width="1160" height="392" rx="10" />
   <text class="title" x="24" y="30">Vanilla vLLM vs. SM120 Optimization Ladder (4× RTX PRO 6000)</text>
-  <text class="sub" x="24" y="49">DeepSeek-V4.1-Flash-1214 · Greedy throughput (tok/s) &amp; 4K needle prefill (÷10) · v20261226: 1,037 tok/s C=8 (+45% vs. vLLM) · 7.07M GDDR7 FP4 KV</text>
+  <text class="sub" x="24" y="49">DeepSeek-V4.1-Flash-1214 · Greedy throughput (tok/s) &amp; 4K prefill (÷10) · Wave 3 hits 471 C=1 (2.75×) &amp; 1,402 C=8 (1.96× vs. vLLM)</text>
   <rect x="24" y="62" width="11" height="11" rx="2" fill="#58a6ff" />
   <text class="sub" x="40" y="72">C=1 Decode</text>
   <rect x="136" y="62" width="11" height="11" rx="2" fill="#3fb950" />
@@ -30,84 +30,86 @@
   <rect class="hi" x="974" y="92" width="150" height="282" rx="8" />
   <line class="axis" x1="56" y1="308" x2="1136" y2="308" />
   <text class="mono" x="48" y="312" text-anchor="end">0</text>
-  <line class="grid" x1="56" y1="260" x2="1136" y2="260" />
-  <text class="mono" x="48" y="264" text-anchor="end">300</text>
-  <line class="grid" x1="56" y1="212" x2="1136" y2="212" />
-  <text class="mono" x="48" y="216" text-anchor="end">600</text>
-  <line class="grid" x1="56" y1="164" x2="1136" y2="164" />
-  <text class="mono" x="48" y="168" text-anchor="end">900</text>
+  <line class="grid" x1="56" y1="270" x2="1136" y2="270" />
+  <text class="mono" x="48" y="274" text-anchor="end">300</text>
+  <line class="grid" x1="56" y1="231" x2="1136" y2="231" />
+  <text class="mono" x="48" y="235" text-anchor="end">600</text>
+  <line class="grid" x1="56" y1="193" x2="1136" y2="193" />
+  <text class="mono" x="48" y="197" text-anchor="end">900</text>
+  <line class="grid" x1="56" y1="154" x2="1136" y2="154" />
+  <text class="mono" x="48" y="158" text-anchor="end">1200</text>
   <line class="grid" x1="56" y1="116" x2="1136" y2="116" />
-  <text class="mono" x="48" y="120" text-anchor="end">1200</text>
+  <text class="mono" x="48" y="120" text-anchor="end">1500</text>
   <line class="div" x1="205" y1="96" x2="205" y2="368" />
-  <rect x="72" y="281" width="23" height="27" rx="3" fill="#58a6ff" />
-  <text class="val" x="83.5" y="275" text-anchor="middle">171</text>
-  <rect x="102" y="232" width="23" height="76" rx="3" fill="#3fb950" />
-  <text class="val" x="113.5" y="226" text-anchor="middle">476</text>
-  <rect x="132" y="194" width="23" height="114" rx="3" fill="#d29922" />
-  <text class="val" x="143.5" y="188" text-anchor="middle">714</text>
-  <rect x="162" y="185" width="23" height="123" rx="3" fill="#bc8cff" />
-  <text class="val" x="173.5" y="179" text-anchor="middle">7.7k</text>
+  <rect x="72" y="286" width="23" height="22" rx="3" fill="#58a6ff" />
+  <text class="val" x="83.5" y="280" text-anchor="middle">171</text>
+  <rect x="102" y="247" width="23" height="61" rx="3" fill="#3fb950" />
+  <text class="val" x="113.5" y="241" text-anchor="middle">476</text>
+  <rect x="132" y="217" width="23" height="91" rx="3" fill="#d29922" />
+  <text class="val" x="143.5" y="211" text-anchor="middle">714</text>
+  <rect x="162" y="209" width="23" height="99" rx="3" fill="#bc8cff" />
+  <text class="val" x="173.5" y="203" text-anchor="middle">7.7k</text>
   <text class="lbl" x="128" y="332" text-anchor="middle">Vanilla vLLM</text>
   <text class="warn" x="128" y="349" text-anchor="middle">LIL B12X · K7</text>
-  <rect x="226" y="275" width="23" height="33" rx="3" fill="#58a6ff" />
-  <text class="val" x="237.5" y="269" text-anchor="middle">205</text>
-  <rect x="256" y="297" width="23" height="11" rx="3" fill="#3fb950" />
-  <text class="val" x="267.5" y="291" text-anchor="middle">69</text>
-  <rect x="286" y="279" width="23" height="29" rx="3" fill="#d29922" />
-  <text class="val" x="297.5" y="273" text-anchor="middle">181</text>
-  <rect x="316" y="298" width="23" height="10" rx="3" fill="#bc8cff" />
-  <text class="val" x="327.5" y="292" text-anchor="middle">0.6k</text>
+  <rect x="226" y="282" width="23" height="26" rx="3" fill="#58a6ff" />
+  <text class="val" x="237.5" y="276" text-anchor="middle">205</text>
+  <rect x="256" y="299" width="23" height="9" rx="3" fill="#3fb950" />
+  <text class="val" x="267.5" y="293" text-anchor="middle">69</text>
+  <rect x="286" y="285" width="23" height="23" rx="3" fill="#d29922" />
+  <text class="val" x="297.5" y="279" text-anchor="middle">181</text>
+  <rect x="316" y="300" width="23" height="8" rx="3" fill="#bc8cff" />
+  <text class="val" x="327.5" y="294" text-anchor="middle">0.6k</text>
   <text class="lbl" x="282" y="332" text-anchor="middle">Base Port</text>
   <text class="mono" x="282" y="349" text-anchor="middle">56b3560</text>
-  <rect x="378" y="256" width="23" height="52" rx="3" fill="#58a6ff" />
-  <text class="val" x="389.5" y="250" text-anchor="middle">322</text>
-  <rect x="408" y="225" width="23" height="83" rx="3" fill="#3fb950" />
-  <text class="val" x="419.5" y="219" text-anchor="middle">520</text>
-  <rect x="438" y="219" width="23" height="89" rx="3" fill="#d29922" />
-  <text class="val" x="449.5" y="213" text-anchor="middle">559</text>
-  <rect x="468" y="218" width="23" height="90" rx="3" fill="#bc8cff" />
-  <text class="val" x="479.5" y="212" text-anchor="middle">5.6k</text>
-  <text class="lbl" x="434" y="332" text-anchor="middle">EXP #1–#6</text>
-  <text class="mono" x="434" y="349" text-anchor="middle">Ring P2P+MoE</text>
-  <rect x="530" y="258" width="23" height="50" rx="3" fill="#58a6ff" />
-  <text class="val" x="541.5" y="252" text-anchor="middle">314</text>
-  <rect x="560" y="222" width="23" height="86" rx="3" fill="#3fb950" />
-  <text class="val" x="571.5" y="216" text-anchor="middle">539</text>
-  <rect x="590" y="193" width="23" height="115" rx="3" fill="#d29922" />
-  <text class="val" x="601.5" y="187" text-anchor="middle">716</text>
-  <rect x="620" y="174" width="23" height="134" rx="3" fill="#bc8cff" />
-  <text class="val" x="631.5" y="168" text-anchor="middle">8.4k</text>
-  <text class="lbl" x="586" y="332" text-anchor="middle">EXP #9–#11</text>
-  <text class="mono" x="586" y="349" text-anchor="middle">36G Engram</text>
-  <rect x="682" y="255" width="23" height="53" rx="3" fill="#58a6ff" />
-  <text class="val" x="693.5" y="249" text-anchor="middle">333</text>
-  <rect x="712" y="206" width="23" height="102" rx="3" fill="#3fb950" />
-  <text class="val" x="723.5" y="200" text-anchor="middle">635</text>
-  <rect x="742" y="161" width="23" height="147" rx="3" fill="#d29922" />
-  <text class="val" x="753.5" y="155" text-anchor="middle">919</text>
-  <rect x="772" y="122" width="23" height="186" rx="3" fill="#bc8cff" />
-  <text class="val" x="783.5" y="116" text-anchor="middle">11.6k</text>
-  <text class="lbl" x="738" y="332" text-anchor="middle">EXP #12–#13</text>
-  <text class="mono" x="738" y="349" text-anchor="middle">Autoresearch</text>
-  <rect x="834" y="247" width="23" height="61" rx="3" fill="#58a6ff" />
-  <text class="val" x="845.5" y="241" text-anchor="middle">382</text>
-  <rect x="864" y="197" width="23" height="111" rx="3" fill="#3fb950" />
-  <text class="val" x="875.5" y="191" text-anchor="middle">696</text>
-  <rect x="894" y="146" width="23" height="162" rx="3" fill="#d29922" />
-  <text class="val" x="905.5" y="140" text-anchor="middle">1012</text>
-  <rect x="924" y="124" width="23" height="184" rx="3" fill="#bc8cff" />
-  <text class="val" x="935.5" y="118" text-anchor="middle">11.5k</text>
-  <text class="lbl" x="890" y="332" text-anchor="middle">v20261222</text>
-  <text class="mono" x="890" y="349" text-anchor="middle">BF16 KV · TP4</text>
-  <rect x="990" y="251" width="23" height="57" rx="3" fill="#58a6ff" />
-  <text class="val" x="1001.5" y="245" text-anchor="middle">358</text>
-  <rect x="1020" y="192" width="23" height="116" rx="3" fill="#3fb950" />
-  <text class="val" x="1031.5" y="186" text-anchor="middle">725</text>
-  <rect x="1050" y="142" width="23" height="166" rx="3" fill="#d29922" />
-  <text class="val" x="1061.5" y="136" text-anchor="middle">1037</text>
-  <rect x="1080" y="128" width="23" height="180" rx="3" fill="#bc8cff" />
-  <text class="val" x="1091.5" y="122" text-anchor="middle">11.2k</text>
-  <text class="lbls" x="1046" y="332" text-anchor="middle">v20261226 ★</text>
-  <text class="badge" x="1046" y="349" text-anchor="middle">FP4 KV · 7.07M</text>
-  <text class="badge" x="1046" y="365" text-anchor="middle">2.09× C=1 · +45% C=8</text>
+  <rect x="378" y="268" width="23" height="40" rx="3" fill="#58a6ff" />
+  <text class="val" x="389.5" y="262" text-anchor="middle">314</text>
+  <rect x="408" y="239" width="23" height="69" rx="3" fill="#3fb950" />
+  <text class="val" x="419.5" y="233" text-anchor="middle">539</text>
+  <rect x="438" y="216" width="23" height="92" rx="3" fill="#d29922" />
+  <text class="val" x="449.5" y="210" text-anchor="middle">716</text>
+  <rect x="468" y="200" width="23" height="108" rx="3" fill="#bc8cff" />
+  <text class="val" x="479.5" y="194" text-anchor="middle">8.4k</text>
+  <text class="lbl" x="434" y="332" text-anchor="middle">EXP #1–#11</text>
+  <text class="mono" x="434" y="349" text-anchor="middle">P2P+36G Eng</text>
+  <rect x="530" y="265" width="23" height="43" rx="3" fill="#58a6ff" />
+  <text class="val" x="541.5" y="259" text-anchor="middle">333</text>
+  <rect x="560" y="227" width="23" height="81" rx="3" fill="#3fb950" />
+  <text class="val" x="571.5" y="221" text-anchor="middle">635</text>
+  <rect x="590" y="190" width="23" height="118" rx="3" fill="#d29922" />
+  <text class="val" x="601.5" y="184" text-anchor="middle">919</text>
+  <rect x="620" y="160" width="23" height="148" rx="3" fill="#bc8cff" />
+  <text class="val" x="631.5" y="154" text-anchor="middle">11.6k</text>
+  <text class="lbl" x="586" y="332" text-anchor="middle">EXP #12–#13</text>
+  <text class="mono" x="586" y="349" text-anchor="middle">Autoresearch</text>
+  <rect x="682" y="259" width="23" height="49" rx="3" fill="#58a6ff" />
+  <text class="val" x="693.5" y="253" text-anchor="middle">382</text>
+  <rect x="712" y="219" width="23" height="89" rx="3" fill="#3fb950" />
+  <text class="val" x="723.5" y="213" text-anchor="middle">696</text>
+  <rect x="742" y="178" width="23" height="130" rx="3" fill="#d29922" />
+  <text class="val" x="753.5" y="172" text-anchor="middle">1012</text>
+  <rect x="772" y="161" width="23" height="147" rx="3" fill="#bc8cff" />
+  <text class="val" x="783.5" y="155" text-anchor="middle">11.5k</text>
+  <text class="lbl" x="738" y="332" text-anchor="middle">v20261222</text>
+  <text class="mono" x="738" y="349" text-anchor="middle">BF16 KV · TP4</text>
+  <rect x="834" y="262" width="23" height="46" rx="3" fill="#58a6ff" />
+  <text class="val" x="845.5" y="256" text-anchor="middle">358</text>
+  <rect x="864" y="215" width="23" height="93" rx="3" fill="#3fb950" />
+  <text class="val" x="875.5" y="209" text-anchor="middle">725</text>
+  <rect x="894" y="175" width="23" height="133" rx="3" fill="#d29922" />
+  <text class="val" x="905.5" y="169" text-anchor="middle">1037</text>
+  <rect x="924" y="164" width="23" height="144" rx="3" fill="#bc8cff" />
+  <text class="val" x="935.5" y="158" text-anchor="middle">11.2k</text>
+  <text class="lbl" x="890" y="332" text-anchor="middle">v20261226</text>
+  <text class="mono" x="890" y="349" text-anchor="middle">FP4 KV · 7.07M</text>
+  <rect x="990" y="248" width="23" height="60" rx="3" fill="#58a6ff" />
+  <text class="val" x="1001.5" y="242" text-anchor="middle">471</text>
+  <rect x="1020" y="189" width="23" height="119" rx="3" fill="#3fb950" />
+  <text class="val" x="1031.5" y="183" text-anchor="middle">928</text>
+  <rect x="1050" y="129" width="23" height="179" rx="3" fill="#d29922" />
+  <text class="val" x="1061.5" y="123" text-anchor="middle">1402</text>
+  <rect x="1080" y="143" width="23" height="165" rx="3" fill="#bc8cff" />
+  <text class="val" x="1091.5" y="137" text-anchor="middle">12.9k</text>
+  <text class="lbls" x="1046" y="332" text-anchor="middle">Wave 3 ★</text>
+  <text class="badge" x="1046" y="349" text-anchor="middle">SM120 TC · FP4</text>
+  <text class="badge" x="1046" y="365" text-anchor="middle">2.75× C=1 · 1.96× C=8</text>
 </svg>
