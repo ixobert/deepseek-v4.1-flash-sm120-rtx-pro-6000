@@ -1,0 +1,44 @@
+{
+  "samples": 200,
+  "wall_s": 373.1,
+  "total_input_tokens": 36075,
+  "total_cached_tokens": 14687,
+  "total_output_tokens": 237420,
+  "total_reasoning_tokens": 236620,
+  "total_answer_tokens": 800,
+  "agg_output_tps": 636.3,
+  "agg_total_tps": 733.0,
+  "output_tokens_per_q": {
+    "mean": 1187.1,
+    "p50": 169.0,
+    "p90": 1937.0,
+    "p99": 20104.0,
+    "max": 33571
+  },
+  "reasoning_tokens_per_q": {
+    "mean": 1183.1,
+    "p50": 165.0,
+    "p90": 1933.0,
+    "max": 33567
+  },
+  "mean_out_tokens_correct": 612.7,
+  "mean_out_tokens_wrong": 4442.1,
+  "per_sample_latency_s": {
+    "mean": 10.86,
+    "p50": 1.55,
+    "p90": 19.04,
+    "max": 232.5
+  },
+  "per_sample_tps": {
+    "mean": 102.7,
+    "p50": 102.65,
+    "p90": 124.48
+  },
+  "dspark_real_workload": {
+    "requests_logged": 186,
+    "total_steps": 92090,
+    "weighted_avg_tok_per_step": 2.42,
+    "median_draft_ms": 1.63,
+    "median_verify_ms": 20.08
+  }
+}

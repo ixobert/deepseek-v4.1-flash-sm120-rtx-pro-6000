@@ -1,0 +1,17 @@
+    Finished `release` profile [optimized] target(s) in 0.03s
+     Running unittests src/lib.rs (target/release/build/ds-cuda/dcb93ae0119a9d59/out/ds_cuda-dcb93ae0119a9d59)
+
+running 4 tests
+test tests::test_wave4_fp8_decode_sm120_b48_b64_parity ... ok
+test tests::test_wave4_mb192_reject_sample_b48_b64_t10_p10_parity ... ok
+test tests::test_wave4_megakernel_b48_b64_parity ... ok
+test tests::test_wave4_mla_splitkv_and_moe_b48_b64_parity ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 34 filtered out; finished in 4.02s
+
+   Doc-tests ds_cuda
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
