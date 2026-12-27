@@ -1224,6 +1224,32 @@ int ds_cublaslt_grouped_wo_a_mxfp8(
     int group_in_dim,
     ds_stream_t stream);
 
+// Native SM120 zero-splitK / deterministic splitK=4 MXFP8 decode GEMM (m in [2, 32]).
+// Returns 0 on launch success, -1 if ineligible/fallback to cuBLASLt, or >0 CUDA error code.
+int ds_sm120_mxfp8_decode_warmup(ds_stream_t stream);
+int ds_sm120_mxfp8_decode_gemm_bf16(
+    const uint8_t* a_fp8,
+    const uint8_t* a_sf_swizzled,
+    const uint8_t* b_fp8,
+    const uint8_t* b_sf_swizzled,
+    uint16_t* c_bf16,
+    int m,
+    int n,
+    int k,
+    int use_aux,
+    ds_stream_t stream);
+int ds_sm120_mxfp8_decode_grouped_wo_a_bf16(
+    const uint8_t* a_fp8_grouped,
+    const uint8_t* a_sf_grouped,
+    const uint8_t* wo_a_fp8,
+    const uint8_t* wo_a_sf_swizzled,
+    uint16_t* out_bf16,
+    int m,
+    int o_groups,
+    int o_lora_rank,
+    int group_in_dim,
+    ds_stream_t stream);
+
 int ds_argmax_f32(
     const float* logits, // [M, vocab]
     uint32_t* out_ids,   // [M]
