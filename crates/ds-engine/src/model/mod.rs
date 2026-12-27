@@ -938,10 +938,16 @@ pub struct ScratchBuffers {
     pub d_sample_rng_u: UvaPinnedBuf<f32>,
     /// `[B, ceil(VOCAB_SIZE / 32)]` optional structured-output allowed-token bitmask (Grace UVA, 0 HBM).
     pub d_logit_mask: UvaPinnedBuf<u32>,
-    /// `[B]`
+    /// `[B]` host-pinned staging for token IDs (copied to `d_token_ids_dev` at step start)
     pub d_token_ids: UvaPinnedBuf<u32>,
-    /// `[B]`
+    /// `[B]` host-pinned staging for position IDs (copied to `d_pos_ids_dev` at step start)
     pub d_pos_ids: UvaPinnedBuf<i32>,
+    /// `[B]` GDDR7 device mirror of `d_token_ids` (zero `PCIe` reads across 40 layers on SM120)
+    pub d_token_ids_dev: DeviceBuf<u32>,
+    /// `[B]` GDDR7 device mirror of `d_pos_ids` (zero `PCIe` reads across 40 layers on SM120)
+    pub d_pos_ids_dev: DeviceBuf<i32>,
+    /// `[B]` GDDR7 device mirror of `d_seq_slots` (zero `PCIe` reads across 40 layers on SM120)
+    pub d_seq_slots_dev: DeviceBuf<i32>,
     /// `[B, 4]`
     pub d_init_pre: DeviceBuf<f32>,
     /// `[B, 8]`
@@ -1129,6 +1135,9 @@ impl ScratchBuffers {
             )?,
             d_token_ids: UvaPinnedBuf::alloc(max_batch)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_batch)?,
+            d_token_ids_dev: DeviceBuf::alloc(max_batch)?,
+            d_pos_ids_dev: DeviceBuf::alloc(max_batch)?,
+            d_seq_slots_dev: DeviceBuf::alloc(max_batch)?,
             d_init_pre: DeviceBuf::alloc(max_batch * hc)?,
             d_win_idxs: DeviceBuf::alloc(max_batch * 8)?,
             d_layer_uva_miss: {
@@ -1198,6 +1207,80 @@ impl ScratchBuffers {
         }
         self.engram_emb_uva[eng_idx].as_ptr()
     }
+
+    /// Stages `[token_ids, pos_ids]` from pinned host staging into GDDR7 device mirrors on
+    /// `stream` (100% CUDA Graph capturable; eliminates uncached multi-GPU `PCIe` reads across
+    /// all 40 layers on SM120).
+    ///
+    /// # Errors
+    /// Propagates any CUDA async H2D memcpy error or bounds mismatch.
+    pub fn stage_step_meta_to_dev(&self, b: usize, stream: &CudaStream) -> Result<()> {
+        ensure!(
+            b <= self.d_token_ids.len() && b <= self.d_pos_ids.len(),
+            "stage_step_meta_to_dev b={b} exceeds scratch capacity {}",
+            self.d_token_ids.len()
+        );
+        let bytes = b * 4;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let s = stream.raw();
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 device mirror are both live and sized `>= b`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_token_ids_dev.as_ptr().cast_mut().cast(),
+                    self.d_token_ids.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "stage_token_ids_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 device mirror are both live and sized `>= b`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_pos_ids_dev.as_ptr().cast_mut().cast(),
+                    self.d_pos_ids.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "stage_pos_ids_h2d",
+        )?;
+        Ok(())
+    }
+
+    /// Stages `[token_ids, pos_ids, seq_slots]` into GDDR7 device mirrors on `stream`.
+    ///
+    /// # Errors
+    /// Propagates any CUDA async H2D memcpy error or bounds mismatch.
+    pub fn stage_real_step_meta_to_dev(&self, b: usize, stream: &CudaStream) -> Result<()> {
+        self.stage_step_meta_to_dev(b, stream)?;
+        ensure!(
+            b <= self.d_seq_slots.len(),
+            "stage_real_step_meta_to_dev b={b} exceeds seq_slots capacity {}",
+            self.d_seq_slots.len()
+        );
+        let bytes = b * 4;
+        if bytes == 0 {
+            return Ok(());
+        }
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 device mirror are both live and sized `>= b`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_seq_slots_dev.as_ptr().cast_mut().cast(),
+                    self.d_seq_slots.as_ptr().cast(),
+                    bytes,
+                    stream.raw(),
+                )
+            },
+            "stage_seq_slots_h2d",
+        )?;
+        Ok(())
+    }
 }
 
 /// Double-buffered Grace UVA pinned input bank for zero-bubble pipelined large-chunk prefill (0 HBM).
@@ -1209,6 +1292,12 @@ pub struct PrefillInputBank {
     pub d_pos_ids: UvaPinnedBuf<i32>,
     /// [`max_m`]
     pub d_seq_slots: UvaPinnedBuf<i32>,
+    /// [`max_m`] GDDR7 device mirror of `d_token_ids` (zero `PCIe` reads across 40 prefill layers)
+    pub d_token_ids_dev: DeviceBuf<u32>,
+    /// [`max_m`] GDDR7 device mirror of `d_pos_ids` (zero `PCIe` reads across 40 prefill layers)
+    pub d_pos_ids_dev: DeviceBuf<i32>,
+    /// [`max_m`] GDDR7 device mirror of `d_seq_slots` (zero `PCIe` reads across 40 prefill layers)
+    pub d_seq_slots_dev: DeviceBuf<i32>,
     /// [`max_m` * 6144] x 2 (pinned UVA fallback; `None` when GPU Engram cache is active -> saves 1.50 GiB pinned RAM)
     pub engram_emb_uva: Option<[UvaPinnedBuf<u16>; 2]>,
     /// [`max_m` * 6144] x 2 (local 1.8 TB/s GDDR7 target for Sharded Hot-Engram Cache)
@@ -1235,6 +1324,9 @@ impl PrefillInputBank {
             d_token_ids: UvaPinnedBuf::alloc(max_m)?,
             d_pos_ids: UvaPinnedBuf::alloc(max_m)?,
             d_seq_slots: UvaPinnedBuf::alloc(max_m)?,
+            d_token_ids_dev: DeviceBuf::alloc(max_m)?,
+            d_pos_ids_dev: DeviceBuf::alloc(max_m)?,
+            d_seq_slots_dev: DeviceBuf::alloc(max_m)?,
             engram_emb_uva,
             engram_emb_dev: None,
             done_ev: CudaEvent::new()?,
@@ -1242,6 +1334,62 @@ impl PrefillInputBank {
             in_flight: false,
             in_flight_images: Vec::new(),
         })
+    }
+
+    /// Stages `[token_ids, pos_ids, seq_slots]` for `k` tokens into GDDR7 device mirrors on `stream`.
+    ///
+    /// # Errors
+    /// Propagates any CUDA async H2D memcpy error or bounds mismatch.
+    pub fn stage_meta_to_dev(&self, k: usize, stream: &CudaStream) -> Result<()> {
+        ensure!(
+            k <= self.d_token_ids.len()
+                && k <= self.d_pos_ids.len()
+                && k <= self.d_seq_slots.len(),
+            "stage_meta_to_dev k={k} exceeds PrefillInputBank capacity {}",
+            self.d_token_ids.len()
+        );
+        let bytes = k * 4;
+        if bytes == 0 {
+            return Ok(());
+        }
+        let s = stream.raw();
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 device mirror are both live and sized `>= k`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_token_ids_dev.as_ptr().cast_mut().cast(),
+                    self.d_token_ids.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "prefill_stage_token_ids_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 device mirror are both live and sized `>= k`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_pos_ids_dev.as_ptr().cast_mut().cast(),
+                    self.d_pos_ids.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "prefill_stage_pos_ids_h2d",
+        )?;
+        check_cuda(
+            // SAFETY: pinned host staging and GDDR7 device mirror are both live and sized `>= k`.
+            unsafe {
+                ffi::ds_cuda_memcpy_h2d(
+                    self.d_seq_slots_dev.as_ptr().cast_mut().cast(),
+                    self.d_seq_slots.as_ptr().cast(),
+                    bytes,
+                    s,
+                )
+            },
+            "prefill_stage_seq_slots_h2d",
+        )?;
+        Ok(())
     }
 
     /// Ensure the pinned UVA Engram fallback buffers exist (used when GPU Engram cache is inactive).
@@ -1913,6 +2061,18 @@ pub struct DsparkState {
     pub d_draft_slots: UvaPinnedBuf<i32>,
     /// `[max_draft_streams]`
     pub d_start_pos: UvaPinnedBuf<i32>,
+    /// [`max_batch`] GDDR7 mirror of `d_seed_pos`
+    pub d_seed_pos_dev: DeviceBuf<i32>,
+    /// [`max_batch`] GDDR7 mirror of `d_seed_slots`
+    pub d_seed_slots_dev: DeviceBuf<i32>,
+    /// `[max_draft_b]` GDDR7 mirror of `d_draft_tids`
+    pub d_draft_tids_dev: DeviceBuf<u32>,
+    /// `[max_draft_b]` GDDR7 mirror of `d_draft_pos`
+    pub d_draft_pos_dev: DeviceBuf<i32>,
+    /// `[max_draft_b]` GDDR7 mirror of `d_draft_slots`
+    pub d_draft_slots_dev: DeviceBuf<i32>,
+    /// `[max_draft_streams]` GDDR7 mirror of `d_start_pos`
+    pub d_start_pos_dev: DeviceBuf<i32>,
     /// `[max_draft_b, 128 + 5]`
     pub d_topk_idxs: DeviceBuf<i32>,
     /// `[6, max_draft_streams]`: row `0`=`first_tok`, rows `1..=5`=draft`[0..5]`
@@ -4508,6 +4668,12 @@ impl DsparkState {
             d_draft_pos: UvaPinnedBuf::alloc(max_draft_b)?,
             d_draft_slots: UvaPinnedBuf::alloc(max_draft_b)?,
             d_start_pos: UvaPinnedBuf::alloc(max_draft_streams)?,
+            d_seed_pos_dev: DeviceBuf::alloc(max_batch)?,
+            d_seed_slots_dev: DeviceBuf::alloc(max_batch)?,
+            d_draft_tids_dev: DeviceBuf::alloc(max_draft_b)?,
+            d_draft_pos_dev: DeviceBuf::alloc(max_draft_b)?,
+            d_draft_slots_dev: DeviceBuf::alloc(max_draft_b)?,
+            d_start_pos_dev: DeviceBuf::alloc(max_draft_streams)?,
             d_topk_idxs: DeviceBuf::alloc(
                 max_draft_b * (ds41::SLIDING_WINDOW + ds41::DSPARK_BLOCK_SIZE),
             )?,
